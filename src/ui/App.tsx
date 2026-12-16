@@ -1,173 +1,789 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  DEFAULT_INITIAL_GENERATION_CONFIG,
+  generateInitialState,
+  type GeneratedInitialState,
+  type InitialGenerationConfig,
+} from '../core/init/index.ts';
 import { createSphereGrid } from '../core/grid.ts';
-import { createNoise } from '../core/noise.ts';
-import { deriveSeed } from '../core/rng.ts';
+import type { SphereGrid } from '../core/grid.ts';
 import {
   PARAMETER_RANGES,
-  PLANET_DEFAULTS,
-  PREVIEW_NOISE_DEFAULTS,
   RENDER_DEFAULTS,
   SIMULATION_DEFAULTS,
 } from '../config/defaults.ts';
-import { createGlobe, ELEVATION_COLOR_LEGEND } from '../render/globe.ts';
-import type { Globe } from '../render/globe.ts';
+import {
+  createGlobe,
+  ELEVATION_COLOR_LEGEND,
+  type Globe,
+} from '../render/globe.ts';
+import {
+  createMap2D,
+  type DisplayLayer,
+  type Map2D,
+  type MapOverlays,
+  type MapProjection,
+} from '../render/map2d.ts';
 
-interface Configuration {
+interface GenerationRequest {
+  generation: number;
   subdivision: number;
   seed: number;
-  generation: number;
+  config: InitialGenerationConfig;
 }
 
-const INITIAL_CONFIGURATION: Configuration = {
-  subdivision: SIMULATION_DEFAULTS.subdivision,
-  seed: 1,
-  generation: 0,
+interface WorldState {
+  grid: SphereGrid;
+  initial: GeneratedInitialState;
+  seed: number;
+}
+
+type SettingsTab = 'crust' | 'plates' | 'motion';
+type ViewMode = '3d' | '2d';
+
+const INITIAL_OVERLAYS: MapOverlays = {
+  boundaries: true,
+  velocity: true,
+  graticule: false,
 };
 
+const LAYER_LABELS: Record<DisplayLayer, string> = {
+  elevation: '標高',
+  plateId: 'プレートID',
+  crustType: '地殻タイプ',
+  thickness: '地殻厚さ',
+  age: '海洋地殻の年齢',
+  boundaryType: '境界タイプ',
+};
+
+const PROJECTION_LABELS: Record<MapProjection, string> = {
+  equirectangular: '正距円筒',
+  robinson: 'ロビンソン',
+  mollweide: 'モルワイデ',
+  orthographic: '正射図法',
+};
+
+const TAB_LABELS: Record<SettingsTab, string> = {
+  crust: '地殻',
+  plates: 'プレート形状',
+  motion: 'プレート運動',
+};
+
+const INITIAL_CONFIG = DEFAULT_INITIAL_GENERATION_CONFIG;
+
+function makeRequest(
+  generation: number,
+  subdivision: number,
+  seed: number,
+  crust: InitialGenerationConfig['initial']['crust'],
+  plates: InitialGenerationConfig['initial']['plates'],
+  motion: InitialGenerationConfig['initial']['motion'],
+): GenerationRequest {
+  return {
+    generation,
+    subdivision,
+    seed,
+    config: {
+      planet: INITIAL_CONFIG.planet,
+      initial: { crust, plates, motion },
+    },
+  };
+}
+
+interface SliderProps {
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  unit?: string;
+  formatValue?: (value: number) => string;
+  onChange: (value: number) => void;
+}
+
+function Slider({
+  label,
+  min,
+  max,
+  step,
+  value,
+  unit,
+  formatValue,
+  onChange,
+}: SliderProps) {
+  return (
+    <label className="slider-field">
+      <span>{label}</span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(event) => onChange(Number(event.target.value))}
+      />
+      <output>
+        {formatValue ? formatValue(value) : `${value}${unit ?? ''}`}
+      </output>
+    </label>
+  );
+}
+
+function getLegend(layer: DisplayLayer) {
+  if (layer === 'elevation') return ELEVATION_COLOR_LEGEND;
+  if (layer === 'plateId') {
+    return [
+      { label: 'プレートごとに異なる色', color: '#5488b4' },
+      { label: '境界', color: '#f5604d' },
+    ];
+  }
+  if (layer === 'crustType') {
+    return [
+      { label: '海洋地殻', color: '#2f7ab1' },
+      { label: '大陸地殻', color: '#d59d53' },
+    ];
+  }
+  if (layer === 'thickness') {
+    return [
+      { label: '薄い 7 km', color: '#286ed7' },
+      { label: '厚い 70 km', color: '#f5c13c' },
+    ];
+  }
+  if (layer === 'age') {
+    return [
+      { label: '若い 0 Myr', color: '#26b4dc' },
+      { label: '古い 100 Myr', color: '#ee433d' },
+    ];
+  }
+  return [
+    { label: 'プレート内部', color: '#242939' },
+    { label: 'プレート境界', color: '#f5604d' },
+  ];
+}
+
 export default function App() {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const globeContainerRef = useRef<HTMLDivElement>(null);
+  const mapContainerRef = useRef<HTMLDivElement>(null);
   const globeRef = useRef<Globe | null>(null);
+  const mapRef = useRef<Map2D | null>(null);
+  const gridCacheRef = useRef(new Map<number, SphereGrid>());
+  const [tab, setTab] = useState<SettingsTab>('crust');
+  const [viewMode, setViewMode] = useState<ViewMode>('3d');
   const [subdivision, setSubdivision] = useState<number>(
     SIMULATION_DEFAULTS.subdivision,
   );
   const [seedText, setSeedText] = useState('1');
+  const [landFraction, setLandFraction] = useState(
+    INITIAL_CONFIG.initial.crust.landFraction,
+  );
+  const [continentCount, setContinentCount] = useState(
+    INITIAL_CONFIG.initial.crust.continentCount,
+  );
+  const [continentVariation, setContinentVariation] = useState(
+    INITIAL_CONFIG.initial.crust.sizeVariation,
+  );
+  const [coastRoughness, setCoastRoughness] = useState(
+    INITIAL_CONFIG.initial.crust.coastRoughness,
+  );
+  const [plateCountMin, setPlateCountMin] = useState(
+    INITIAL_CONFIG.initial.plates.plateCountMin,
+  );
+  const [plateCountMax, setPlateCountMax] = useState(
+    INITIAL_CONFIG.initial.plates.plateCountMax,
+  );
+  const [plateVariation, setPlateVariation] = useState(
+    INITIAL_CONFIG.initial.plates.sizeVariation,
+  );
+  const [plateMinFraction, setPlateMinFraction] = useState(
+    INITIAL_CONFIG.initial.plates.minFraction,
+  );
+  const [plateMaxFraction, setPlateMaxFraction] = useState(
+    INITIAL_CONFIG.initial.plates.maxFraction,
+  );
+  const [minSpeedCmYr, setMinSpeedCmYr] = useState(
+    INITIAL_CONFIG.initial.motion.minSpeedCmYr,
+  );
+  const [maxSpeedCmYr, setMaxSpeedCmYr] = useState(
+    INITIAL_CONFIG.initial.motion.maxSpeedCmYr,
+  );
   const [exaggeration, setExaggeration] = useState<number>(
     RENDER_DEFAULTS.elevationExaggeration,
   );
-  const [configuration, setConfiguration] = useState(INITIAL_CONFIGURATION);
+  const [layer, setLayer] = useState<DisplayLayer>('elevation');
+  const [projection, setProjection] =
+    useState<MapProjection>('equirectangular');
+  const [overlays, setOverlays] = useState(INITIAL_OVERLAYS);
+  const [centerLatitude, setCenterLatitude] = useState(0);
+  const [centerLongitude, setCenterLongitude] = useState(0);
+  const [selectedCell, setSelectedCell] = useState<number | null>(null);
+  const [world, setWorld] = useState<WorldState | null>(null);
+  const [request, setRequest] = useState<GenerationRequest>(() =>
+    makeRequest(
+      0,
+      SIMULATION_DEFAULTS.subdivision,
+      1,
+      INITIAL_CONFIG.initial.crust,
+      INITIAL_CONFIG.initial.plates,
+      INITIAL_CONFIG.initial.motion,
+    ),
+  );
   const [fps, setFps] = useState<number | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const seed = Number(seedText);
+  const parsedSeed = Number(seedText);
   const seedIsValid =
     seedText.trim().length > 0 &&
-    Number.isInteger(seed) &&
-    seed >= 0 &&
-    seed <= 0xffff_ffff;
+    Number.isInteger(parsedSeed) &&
+    parsedSeed >= 0 &&
+    parsedSeed <= 0xffff_ffff;
+
+  const onSelectCell = useCallback((cell: number) => {
+    setSelectedCell(cell);
+  }, []);
 
   useEffect(() => {
-    const container = containerRef.current;
-    if (container === null) return;
+    let active = true;
+    try {
+      setIsGenerating(true);
+      setError(null);
+      let grid = gridCacheRef.current.get(request.subdivision);
+      if (grid === undefined) {
+        grid = createSphereGrid(request.subdivision);
+        gridCacheRef.current.set(request.subdivision, grid);
+      }
+      const initial = generateInitialState(grid, request.config, request.seed);
+      if (active) {
+        setWorld({ grid, initial, seed: request.seed });
+        setSelectedCell((current) =>
+          current !== null && current < grid.cellCount ? current : null,
+        );
+        setIsGenerating(false);
+      }
+    } catch (caught) {
+      if (active) {
+        setError(caught instanceof Error ? caught.message : String(caught));
+        setIsGenerating(false);
+      }
+    }
+    return () => {
+      active = false;
+    };
+  }, [request]);
 
+  useEffect(() => {
+    if (world === null || globeContainerRef.current === null) {
+      return;
+    }
     let globe: Globe | null = null;
     try {
       setError(null);
       setFps(null);
-      const grid = createSphereGrid(configuration.subdivision);
-      const noise = createNoise(
-        deriveSeed(configuration.seed, 'preview-elevation'),
-      );
-      const elevationM = new Float32Array(grid.cellCount);
-      for (let cell = 0; cell < grid.cellCount; cell += 1) {
-        const offset = cell * 3;
-        elevationM[cell] =
-          noise.fbm(
-            grid.positions[offset]!,
-            grid.positions[offset + 1]!,
-            grid.positions[offset + 2]!,
-            PREVIEW_NOISE_DEFAULTS.octaves,
-            PREVIEW_NOISE_DEFAULTS.frequency,
-            PREVIEW_NOISE_DEFAULTS.gain,
-          ) * PREVIEW_NOISE_DEFAULTS.elevationAmplitudeM;
-      }
-
-      globe = createGlobe(container, grid, {
-        radiusKm: PLANET_DEFAULTS.radiusKm,
+      globe = createGlobe(globeContainerRef.current, world.grid, {
+        radiusKm: INITIAL_CONFIG.planet.radiusKm,
         exaggeration,
         onFps: setFps,
+        onSelectCell,
       });
+      globe.updateState(world.initial);
+      globe.setLayer(layer);
+      globe.setOverlays(overlays);
+      if (selectedCell !== null) globe.setSelectedCell(selectedCell);
       globeRef.current = globe;
-      globe.updateElevation(elevationM);
     } catch (caught) {
       globe?.dispose();
-      globeRef.current = null;
       setError(caught instanceof Error ? caught.message : String(caught));
+      globeRef.current = null;
     }
 
     return () => {
       globe?.dispose();
-      if (globeRef.current === globe) {
-        globeRef.current = null;
-      }
+      mapRef.current?.dispose();
+      if (globeRef.current === globe) globeRef.current = null;
+      mapRef.current = null;
     };
-  }, [configuration]);
+  }, [world]);
 
+  useEffect(() => {
+    if (
+      world === null ||
+      viewMode !== '2d' ||
+      mapRef.current !== null ||
+      mapContainerRef.current === null
+    ) {
+      return;
+    }
+    try {
+      const map = createMap2D(
+        mapContainerRef.current,
+        world.grid,
+        world.initial,
+        {
+          layer,
+          projection,
+          overlays,
+          onSelectCell,
+          onCenterChange: (latitude, longitude) => {
+            setCenterLatitude(latitude);
+            setCenterLongitude(longitude);
+          },
+        },
+      );
+      map.setCenter(centerLatitude, centerLongitude);
+      if (selectedCell !== null) map.setSelectedCell(selectedCell);
+      mapRef.current = map;
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  }, [world, viewMode]);
+
+  useEffect(() => {
+    globeRef.current?.setVisible(viewMode === '3d');
+  }, [viewMode]);
   useEffect(() => {
     globeRef.current?.setExaggeration(exaggeration);
   }, [exaggeration]);
+  useEffect(() => {
+    globeRef.current?.setLayer(layer);
+    mapRef.current?.setLayer(layer);
+  }, [layer]);
+  useEffect(() => {
+    globeRef.current?.setOverlays(overlays);
+    mapRef.current?.setOverlays(overlays);
+  }, [overlays]);
+  useEffect(() => {
+    mapRef.current?.setProjection(projection);
+  }, [projection]);
+  useEffect(() => {
+    mapRef.current?.setCenter(centerLatitude, centerLongitude);
+  }, [centerLatitude, centerLongitude]);
+  useEffect(() => {
+    globeRef.current?.setSelectedCell(selectedCell);
+    mapRef.current?.setSelectedCell(selectedCell);
+  }, [selectedCell]);
 
   const handleGenerate = (): void => {
-    if (!seedIsValid) return;
-    setConfiguration((current) => ({
-      subdivision,
-      seed,
-      generation: current.generation + 1,
-    }));
+    if (!seedIsValid || isGenerating) return;
+    const nextSeed = parsedSeed;
+    setRequest(
+      makeRequest(
+        request.generation + 1,
+        subdivision,
+        nextSeed,
+        {
+          landFraction,
+          continentCount,
+          sizeVariation: continentVariation,
+          coastRoughness,
+        },
+        {
+          plateCountMin,
+          plateCountMax,
+          sizeVariation: plateVariation,
+          minFraction: plateMinFraction,
+          maxFraction: plateMaxFraction,
+        },
+        { minSpeedCmYr, maxSpeedCmYr },
+      ),
+    );
   };
+
+  const handleRerollSeed = (): void => {
+    const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
+    setSeedText(String(nextSeed));
+  };
+
+  const updateOverlay = (key: keyof MapOverlays, value: boolean): void => {
+    setOverlays((current) => ({ ...current, [key]: value }));
+  };
+
+  const activeCell =
+    world !== null && selectedCell !== null
+      ? {
+          latitude: (world.grid.lat[selectedCell]! * 180) / Math.PI,
+          longitude: (world.grid.lon[selectedCell]! * 180) / Math.PI,
+          elevation: world.initial.elevationM[selectedCell]!,
+          plate: world.initial.plateId[selectedCell]!,
+          crust: world.initial.crustType[selectedCell] === 1 ? '大陸' : '海洋',
+          thickness: world.initial.thickness[selectedCell]!,
+          age: world.initial.age[selectedCell]!,
+        }
+      : null;
 
   return (
     <main className="globe-app">
-      <div className="globe-canvas" ref={containerRef} />
-      <header className="control-panel">
+      <div
+        className={`viewer-surface ${viewMode === '3d' ? 'viewer-active' : 'viewer-hidden'}`}
+        ref={globeContainerRef}
+        aria-hidden={viewMode !== '3d'}
+      />
+      <div
+        className={`viewer-surface ${viewMode === '2d' ? 'viewer-active' : 'viewer-hidden'}`}
+        ref={mapContainerRef}
+        aria-hidden={viewMode !== '2d'}
+      />
+
+      <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M1</span>
-          <h1>球面グリッド</h1>
+          <span className="eyebrow">TECTOSIM · M2</span>
+          <h1>プレート地形の初期生成</h1>
         </div>
-        <label>
-          <span>細分割 n</span>
-          <select
-            value={subdivision}
-            onChange={(event) => setSubdivision(Number(event.target.value))}
+
+        <div className="view-switch" role="group" aria-label="表示モード">
+          <button
+            type="button"
+            className={viewMode === '3d' ? 'selected' : ''}
+            onClick={() => setViewMode('3d')}
           >
-            <option value={6}>6 · 40,962 セル</option>
-            <option value={7}>7 · 163,842 セル</option>
-            <option value={8}>8 · 655,362 セル</option>
-          </select>
-        </label>
-        <label className="seed-control">
-          <span>シード</span>
-          <input
-            type="number"
-            min="0"
-            max="4294967295"
-            step="1"
-            value={seedText}
-            aria-invalid={!seedIsValid}
-            onChange={(event) => setSeedText(event.target.value)}
-          />
-        </label>
-        <label className="exaggeration-control">
-          <span>標高の誇張率</span>
-          <input
-            type="range"
-            min={PARAMETER_RANGES.elevationExaggeration.min}
-            max={PARAMETER_RANGES.elevationExaggeration.max}
-            value={exaggeration}
-            onChange={(event) => setExaggeration(Number(event.target.value))}
-          />
-          <output>{exaggeration}×</output>
-        </label>
-        <button type="button" disabled={!seedIsValid} onClick={handleGenerate}>
-          再生成
-        </button>
-        <div className="fps-readout" role="status" aria-live="polite">
-          {fps === null ? '--' : fps} FPS
+            3D
+          </button>
+          <button
+            type="button"
+            className={viewMode === '2d' ? 'selected' : ''}
+            onClick={() => setViewMode('2d')}
+          >
+            2D
+          </button>
         </div>
-      </header>
-      <aside className="legend" aria-label="標高の凡例">
-        <strong>標高</strong>
-        {ELEVATION_COLOR_LEGEND.map((entry) => (
+
+        <section className="generation-section" aria-label="初期状態の自動生成">
+          <div className="section-heading">
+            <h2>初期状態</h2>
+            <span>{isGenerating ? '生成中…' : world ? '生成済み' : '未生成'}</span>
+          </div>
+          <label className="compact-field">
+            <span>細分割 n</span>
+            <select
+              value={subdivision}
+              onChange={(event) => setSubdivision(Number(event.target.value))}
+            >
+              <option value={6}>6 · 40,962 セル</option>
+              <option value={7}>7 · 163,842 セル</option>
+              <option value={8}>8 · 655,362 セル</option>
+            </select>
+          </label>
+          <label className="compact-field seed-field">
+            <span>シード</span>
+            <div className="seed-input-row">
+              <input
+                type="number"
+                min="0"
+                max="4294967295"
+                step="1"
+                value={seedText}
+                aria-invalid={!seedIsValid}
+                onChange={(event) => setSeedText(event.target.value)}
+              />
+              <button type="button" className="secondary-button" onClick={handleRerollSeed}>
+                再抽選
+              </button>
+            </div>
+          </label>
+
+          <div className="settings-tabs" role="tablist" aria-label="自動生成レイヤー">
+            {(Object.keys(TAB_LABELS) as SettingsTab[]).map((item) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === item}
+                className={tab === item ? 'selected' : ''}
+                key={item}
+                onClick={() => setTab(item)}
+              >
+                {TAB_LABELS[item]}
+              </button>
+            ))}
+          </div>
+          <div className="mode-indicators">
+            <span className="mode-auto">自動</span>
+            <span className="mode-manual" aria-disabled="true">
+              手動 · M7
+            </span>
+          </div>
+
+          <div className="tab-content">
+            {tab === 'crust' && (
+              <>
+                <Slider
+                  label="陸地比率"
+                  min={PARAMETER_RANGES.landFraction.min}
+                  max={PARAMETER_RANGES.landFraction.max}
+                  step={0.01}
+                  value={landFraction}
+                  formatValue={(value) => `${Math.round(value * 100)}%`}
+                  onChange={setLandFraction}
+                />
+                <Slider
+                  label="大陸の数"
+                  min={PARAMETER_RANGES.continentCount.min}
+                  max={PARAMETER_RANGES.continentCount.max}
+                  step={1}
+                  value={continentCount}
+                  onChange={setContinentCount}
+                />
+                <Slider
+                  label="大陸サイズのばらつき"
+                  min={PARAMETER_RANGES.crustVariation.min}
+                  max={PARAMETER_RANGES.crustVariation.max}
+                  step={0.01}
+                  value={continentVariation}
+                  onChange={setContinentVariation}
+                />
+                <Slider
+                  label="海岸線の粗さ"
+                  min={PARAMETER_RANGES.crustVariation.min}
+                  max={PARAMETER_RANGES.crustVariation.max}
+                  step={0.01}
+                  value={coastRoughness}
+                  onChange={setCoastRoughness}
+                />
+              </>
+            )}
+            {tab === 'plates' && (
+              <>
+                <Slider
+                  label="プレート数の最小"
+                  min={PARAMETER_RANGES.plateCount.min}
+                  max={Math.min(
+                    PARAMETER_RANGES.plateCount.max,
+                    plateCountMax,
+                  )}
+                  step={1}
+                  value={plateCountMin}
+                  onChange={setPlateCountMin}
+                />
+                <Slider
+                  label="プレート数の最大"
+                  min={Math.max(PARAMETER_RANGES.plateCount.min, plateCountMin)}
+                  max={PARAMETER_RANGES.plateCount.max}
+                  step={1}
+                  value={plateCountMax}
+                  onChange={setPlateCountMax}
+                />
+                <Slider
+                  label="サイズのばらつき σ"
+                  min={PARAMETER_RANGES.plateSizeVariation.min}
+                  max={PARAMETER_RANGES.plateSizeVariation.max}
+                  step={0.05}
+                  value={plateVariation}
+                  onChange={setPlateVariation}
+                />
+                <Slider
+                  label="最小面積比"
+                  min={PARAMETER_RANGES.plateMinFraction.min}
+                  max={Math.min(
+                    PARAMETER_RANGES.plateMinFraction.max,
+                    1 / plateCountMax,
+                  )}
+                  step={0.005}
+                  value={plateMinFraction}
+                  onChange={setPlateMinFraction}
+                />
+                <Slider
+                  label="最大面積比"
+                  min={Math.max(
+                    PARAMETER_RANGES.plateMaxFraction.min,
+                    1 / plateCountMin,
+                  )}
+                  max={PARAMETER_RANGES.plateMaxFraction.max}
+                  step={0.01}
+                  value={plateMaxFraction}
+                  onChange={setPlateMaxFraction}
+                />
+              </>
+            )}
+            {tab === 'motion' && (
+              <>
+                <Slider
+                  label="最小表面速度"
+                  min={PARAMETER_RANGES.plateSpeed.min}
+                  max={maxSpeedCmYr}
+                  step={0.1}
+                  value={minSpeedCmYr}
+                  unit=" cm/yr"
+                  onChange={setMinSpeedCmYr}
+                />
+                <Slider
+                  label="最大表面速度"
+                  min={minSpeedCmYr}
+                  max={PARAMETER_RANGES.plateSpeed.max}
+                  step={0.1}
+                  value={maxSpeedCmYr}
+                  unit=" cm/yr"
+                  onChange={setMaxSpeedCmYr}
+                />
+                <p className="field-note">
+                  極は球面上で一様に選び、速度は対数一様で抽選します。
+                </p>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="generate-button"
+            disabled={!seedIsValid || isGenerating}
+            onClick={handleGenerate}
+          >
+            {isGenerating ? '生成中…' : '初期状態を生成'}
+          </button>
+        </section>
+
+        <section className="display-section" aria-label="表示設定">
+          <h2>表示レイヤー</h2>
+          <label className="compact-field">
+            <span>基本レイヤー</span>
+            <select
+              value={layer}
+              onChange={(event) => setLayer(event.target.value as DisplayLayer)}
+            >
+              {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map((item) => (
+                <option key={item} value={item}>
+                  {LAYER_LABELS[item]}
+                </option>
+              ))}
+            </select>
+          </label>
+          {viewMode === '2d' && (
+            <>
+              <label className="compact-field">
+                <span>図法</span>
+                <select
+                  value={projection}
+                  onChange={(event) =>
+                    setProjection(event.target.value as MapProjection)
+                  }
+                >
+                  {(Object.keys(PROJECTION_LABELS) as MapProjection[]).map(
+                    (item) => (
+                      <option key={item} value={item}>
+                        {PROJECTION_LABELS[item]}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </label>
+              <div className="map-center-fields">
+                <label className="compact-field">
+                  <span>中心緯度 °</span>
+                  <input
+                    type="number"
+                    min="-90"
+                    max="90"
+                    value={centerLatitude}
+                    onChange={(event) =>
+                      setCenterLatitude(
+                        Math.max(-90, Math.min(90, Number(event.target.value))),
+                      )
+                    }
+                  />
+                </label>
+                <label className="compact-field">
+                  <span>中心経度 °</span>
+                  <input
+                    type="number"
+                    value={centerLongitude}
+                    onChange={(event) =>
+                      setCenterLongitude(Number(event.target.value))
+                    }
+                  />
+                </label>
+              </div>
+              <p className="field-note">地図をドラッグしてパンできます。</p>
+            </>
+          )}
+          {viewMode === '3d' && (
+            <Slider
+              label="標高の誇張率"
+              min={PARAMETER_RANGES.elevationExaggeration.min}
+              max={PARAMETER_RANGES.elevationExaggeration.max}
+              step={1}
+              value={exaggeration}
+              unit="×"
+              onChange={setExaggeration}
+            />
+          )}
+          <div className="overlay-options">
+            <strong>オーバーレイ</strong>
+            <label>
+              <input
+                type="checkbox"
+                checked={overlays.boundaries}
+                onChange={(event) =>
+                  updateOverlay('boundaries', event.target.checked)
+                }
+              />
+              プレート境界線
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={overlays.velocity}
+                onChange={(event) =>
+                  updateOverlay('velocity', event.target.checked)
+                }
+              />
+              速度矢印
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={overlays.graticule}
+                onChange={(event) =>
+                  updateOverlay('graticule', event.target.checked)
+                }
+              />
+              経緯線
+            </label>
+          </div>
+        </section>
+
+        {error !== null && (
+          <div className="error-message" role="alert">
+            生成・表示エラー: {error}
+          </div>
+        )}
+      </aside>
+
+      <div className="status-bar" role="status" aria-live="polite">
+        <span>
+          {world ? `seed ${world.seed} · n=${world.grid.n}` : '準備中'}
+        </span>
+        <span>{fps === null ? '--' : fps} FPS</span>
+      </div>
+
+      {activeCell !== null && (
+        <aside className="cell-info" aria-label="選択セルの情報">
+          <button
+            type="button"
+            className="close-info"
+            aria-label="選択解除"
+            onClick={() => setSelectedCell(null)}
+          >
+            ×
+          </button>
+          <strong>セル {selectedCell}</strong>
+          <span>
+            {activeCell.latitude.toFixed(1)}°, {activeCell.longitude.toFixed(1)}°
+          </span>
+          <span>標高 {activeCell.elevation.toFixed(0)} m</span>
+          <span>
+            {activeCell.crust}地殻 · {activeCell.thickness.toFixed(1)} km
+          </span>
+          <span>年齢 {activeCell.age.toFixed(1)} Myr</span>
+          <span>プレート {activeCell.plate}</span>
+        </aside>
+      )}
+
+      <aside className="legend" aria-label={`${LAYER_LABELS[layer]}の凡例`}>
+        <strong>{LAYER_LABELS[layer]}</strong>
+        {getLegend(layer).map((entry) => (
           <span className="legend-entry" key={entry.label}>
             <i style={{ backgroundColor: entry.color }} />
             {entry.label}
           </span>
         ))}
       </aside>
-      {error !== null && (
-        <div className="error-message" role="alert">
-          3Dビューを初期化できませんでした: {error}
-        </div>
-      )}
     </main>
   );
 }
