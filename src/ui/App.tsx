@@ -7,6 +7,7 @@ import {
 } from '../core/init/index.ts';
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
+import { createSimState, stepSimulation, type SimState } from '../core/sim.ts';
 import {
   PARAMETER_RANGES,
   RENDER_DEFAULTS,
@@ -35,6 +36,10 @@ interface GenerationRequest {
 interface WorldState {
   grid: SphereGrid;
   initial: GeneratedInitialState;
+  sim: SimState;
+  // Adapter sharing the simulation's field arrays, so the existing
+  // renderers re-read current values on updateState.
+  display: GeneratedInitialState;
   seed: number;
 }
 
@@ -157,7 +162,9 @@ function getLegend(layer: DisplayLayer) {
   }
   return [
     { label: 'プレート内部', color: '#242939' },
-    { label: 'プレート境界', color: '#f5604d' },
+    { label: '収束', color: '#f54d3b' },
+    { label: '発散', color: '#408cf2' },
+    { label: 'すれ違い', color: '#4cd973' },
   ];
 }
 
@@ -228,6 +235,9 @@ export default function App() {
     ),
   );
   const [fps, setFps] = useState<number | null>(null);
+  const [simStep, setSimStep] = useState(0);
+  const [simTimeMyr, setSimTimeMyr] = useState(0);
+  const [isRunning, setIsRunning] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -253,8 +263,24 @@ export default function App() {
         gridCacheRef.current.set(request.subdivision, grid);
       }
       const initial = generateInitialState(grid, request.config, request.seed);
+      const sim = createSimState(initial, grid, {}, request.seed);
+      const display: GeneratedInitialState = {
+        crustType: sim.fields.crustType,
+        thickness: sim.fields.thickness,
+        age: sim.fields.age,
+        plateId: sim.fields.plateId,
+        plateCount: sim.plates.count,
+        seedPositions: initial.seedPositions,
+        targetFractions: initial.targetFractions,
+        omega0: sim.plates.omega,
+        elevationM: sim.fields.elevation,
+        boundaryType: sim.fields.boundaryType,
+      };
       if (active) {
-        setWorld({ grid, initial, seed: request.seed });
+        setIsRunning(false);
+        setSimStep(sim.step);
+        setSimTimeMyr(sim.timeMyr);
+        setWorld({ grid, initial, sim, display, seed: request.seed });
         setSelectedCell((current) =>
           current !== null && current < grid.cellCount ? current : null,
         );
@@ -285,7 +311,7 @@ export default function App() {
         onFps: setFps,
         onSelectCell,
       });
-      globe.updateState(world.initial);
+      globe.updateState(world.display);
       globe.setLayer(layer);
       globe.setOverlays(overlays);
       if (selectedCell !== null) globe.setSelectedCell(selectedCell);
@@ -317,7 +343,7 @@ export default function App() {
       const map = createMap2D(
         mapContainerRef.current,
         world.grid,
-        world.initial,
+        world.display,
         {
           layer,
           projection,
@@ -362,8 +388,33 @@ export default function App() {
     mapRef.current?.setSelectedCell(selectedCell);
   }, [selectedCell]);
 
+  const stepOnce = useCallback((): void => {
+    if (world === null) return;
+    try {
+      stepSimulation(world.sim);
+      globeRef.current?.updateState(world.display);
+      mapRef.current?.updateState(world.display);
+      setSimStep(world.sim.step);
+      setSimTimeMyr(world.sim.timeMyr);
+    } catch (caught) {
+      setIsRunning(false);
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  }, [world]);
+
+  // Provisional continuous execution (playback proper is M6): one
+  // step per timer tick on the main thread.
+  useEffect(() => {
+    if (!isRunning || world === null) {
+      return;
+    }
+    const timer = window.setTimeout(stepOnce, 30);
+    return () => window.clearTimeout(timer);
+  }, [isRunning, world, simStep, stepOnce]);
+
   const handleGenerate = (): void => {
     if (!seedIsValid || isGenerating) return;
+    setIsRunning(false);
     const nextSeed = parsedSeed;
     setRequest(
       makeRequest(
@@ -402,11 +453,11 @@ export default function App() {
       ? {
           latitude: (world.grid.lat[selectedCell]! * 180) / Math.PI,
           longitude: (world.grid.lon[selectedCell]! * 180) / Math.PI,
-          elevation: world.initial.elevationM[selectedCell]!,
-          plate: world.initial.plateId[selectedCell]!,
-          crust: world.initial.crustType[selectedCell] === 1 ? '大陸' : '海洋',
-          thickness: world.initial.thickness[selectedCell]!,
-          age: world.initial.age[selectedCell]!,
+          elevation: world.display.elevationM[selectedCell]!,
+          plate: world.display.plateId[selectedCell]!,
+          crust: world.display.crustType[selectedCell] === 1 ? '大陸' : '海洋',
+          thickness: world.display.thickness[selectedCell]!,
+          age: world.display.age[selectedCell]!,
         }
       : null;
 
@@ -425,8 +476,8 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M2</span>
-          <h1>プレート地形の初期生成</h1>
+          <span className="eyebrow">TECTOSIM · M3</span>
+          <h1>初期生成とプレート運動</h1>
         </div>
 
         <div className="view-switch" role="group" aria-label="表示モード">
@@ -449,7 +500,9 @@ export default function App() {
         <section className="generation-section" aria-label="初期状態の自動生成">
           <div className="section-heading">
             <h2>初期状態</h2>
-            <span>{isGenerating ? '生成中…' : world ? '生成済み' : '未生成'}</span>
+            <span>
+              {isGenerating ? '生成中…' : world ? '生成済み' : '未生成'}
+            </span>
           </div>
           <label className="compact-field">
             <span>細分割 n</span>
@@ -474,13 +527,21 @@ export default function App() {
                 aria-invalid={!seedIsValid}
                 onChange={(event) => setSeedText(event.target.value)}
               />
-              <button type="button" className="secondary-button" onClick={handleRerollSeed}>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleRerollSeed}
+              >
                 再抽選
               </button>
             </div>
           </label>
 
-          <div className="settings-tabs" role="tablist" aria-label="自動生成レイヤー">
+          <div
+            className="settings-tabs"
+            role="tablist"
+            aria-label="自動生成レイヤー"
+          >
             {(Object.keys(TAB_LABELS) as SettingsTab[]).map((item) => (
               <button
                 type="button"
@@ -544,10 +605,7 @@ export default function App() {
                 <Slider
                   label="プレート数の最小"
                   min={PARAMETER_RANGES.plateCount.min}
-                  max={Math.min(
-                    PARAMETER_RANGES.plateCount.max,
-                    plateCountMax,
-                  )}
+                  max={Math.min(PARAMETER_RANGES.plateCount.max, plateCountMax)}
                   step={1}
                   value={plateCountMin}
                   onChange={setPlateCountMin}
@@ -627,6 +685,36 @@ export default function App() {
           >
             {isGenerating ? '生成中…' : '初期状態を生成'}
           </button>
+        </section>
+
+        <section className="simulation-section" aria-label="シミュレーション">
+          <div className="section-heading">
+            <h2>シミュレーション</h2>
+            <span>
+              {simStep} ステップ · {simTimeMyr.toFixed(0)} Myr
+            </span>
+          </div>
+          <div className="simulation-buttons">
+            <button
+              type="button"
+              className="step-button"
+              disabled={world === null || isGenerating || isRunning}
+              onClick={stepOnce}
+            >
+              1ステップ進める
+            </button>
+            <button
+              type="button"
+              className="run-button"
+              disabled={world === null || isGenerating}
+              onClick={() => setIsRunning((current) => !current)}
+            >
+              {isRunning ? '停止' : '連続実行'}
+            </button>
+          </div>
+          <p className="field-note">
+            ωは固定（自動変化なし）。再生機能はM6で実装予定です。
+          </p>
         </section>
 
         <section className="display-section" aria-label="表示設定">
@@ -747,7 +835,9 @@ export default function App() {
 
       <div className="status-bar" role="status" aria-live="polite">
         <span>
-          {world ? `seed ${world.seed} · n=${world.grid.n}` : '準備中'}
+          {world
+            ? `seed ${world.seed} · n=${world.grid.n} · ${simStep} ステップ · ${simTimeMyr.toFixed(0)} Myr`
+            : '準備中'}
         </span>
         <span>{fps === null ? '--' : fps} FPS</span>
       </div>
@@ -764,7 +854,8 @@ export default function App() {
           </button>
           <strong>セル {selectedCell}</strong>
           <span>
-            {activeCell.latitude.toFixed(1)}°, {activeCell.longitude.toFixed(1)}°
+            {activeCell.latitude.toFixed(1)}°, {activeCell.longitude.toFixed(1)}
+            °
           </span>
           <span>標高 {activeCell.elevation.toFixed(0)} m</span>
           <span>

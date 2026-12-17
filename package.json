@@ -9,7 +9,8 @@
     "test": "vitest run",
     "lint": "eslint .",
     "typecheck:core": "tsc -p tsconfig.core.json",
-    "bench": "tsx bench/run.ts"
+    "bench": "tsx bench/run.ts",
+    "diagnose": "tsx bench/diagnose.ts"
   },
   "dependencies": {
     "react": "^19.3.1",

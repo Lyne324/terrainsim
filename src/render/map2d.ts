@@ -251,6 +251,15 @@ function normalizeLongitude(longitude: number): number {
     (2 * Math.PI);
 }
 
+// Boundary colours (spec 5.5): convergent red, divergent blue,
+// transform green. Index by boundaryType (0 = interior).
+const BOUNDARY_COLORS: readonly (readonly [number, number, number])[] = [
+  [36, 61, 73],
+  [244, 104, 88],
+  [64, 140, 242],
+  [76, 217, 115],
+];
+
 function writeColor(
   layer: DisplayLayer,
   cell: number,
@@ -292,10 +301,10 @@ function writeColor(
     target[offset + 1] = 180 - amount * 115;
     target[offset + 2] = 220 - amount * 70;
   } else {
-    const boundary = state.boundaryType[cell] === 1;
-    target[offset] = boundary ? 244 : 36;
-    target[offset + 1] = boundary ? 104 : 61;
-    target[offset + 2] = boundary ? 88 : 73;
+    const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
   }
   target[offset + 3] = 255;
 }
@@ -628,11 +637,13 @@ export function createMap2D(
         writeColor(layer, cell, currentState, pixels, offset);
         if (
           overlays.boundaries &&
-          currentState.boundaryType[cell] === 1
+          currentState.boundaryType[cell] !== 0
         ) {
-          pixels[offset] = 245;
-          pixels[offset + 1] = 96;
-          pixels[offset + 2] = 76;
+          const color =
+            BOUNDARY_COLORS[currentState.boundaryType[cell]!]!;
+          pixels[offset] = color[0];
+          pixels[offset + 1] = color[1];
+          pixels[offset + 2] = color[2];
         }
       }
     }

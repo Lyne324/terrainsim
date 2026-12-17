@@ -111,6 +111,15 @@ function assertExaggeration(exaggeration: number): void {
   }
 }
 
+// Boundary colours (spec 5.5): convergent red, divergent blue,
+// transform green. Index by boundaryType (0 = interior, unused).
+const BOUNDARY_COLORS: readonly (readonly [number, number, number])[] = [
+  [0.1, 0.16, 0.2],
+  [0.96, 0.3, 0.23],
+  [0.25, 0.55, 0.95],
+  [0.3, 0.85, 0.45],
+];
+
 function writeColor(
   elevationM: number,
   state: GeneratedInitialState | null,
@@ -120,10 +129,11 @@ function writeColor(
   target: Float32Array,
   offset: number,
 ): void {
-  if (boundaryOverlay && state?.boundaryType[cell] === 1) {
-    target[offset] = 0.96;
-    target[offset + 1] = 0.3;
-    target[offset + 2] = 0.23;
+  if (boundaryOverlay && state !== null && state.boundaryType[cell] !== 0) {
+    const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
     return;
   }
   if (state !== null && layer === 'plateId') {
@@ -155,10 +165,10 @@ function writeColor(
     return;
   }
   if (state !== null && layer === 'boundaryType') {
-    const boundary = state.boundaryType[cell] === 1;
-    target[offset] = boundary ? 0.95 : 0.1;
-    target[offset + 1] = boundary ? 0.35 : 0.16;
-    target[offset + 2] = boundary ? 0.25 : 0.2;
+    const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
     return;
   }
   const stops = elevationM < 0 ? OCEAN_STOPS : LAND_STOPS;
@@ -237,14 +247,14 @@ export function createGlobe(
   const boundaryPositions = new Float32Array(
     (grid.neighborIndices.length / 2) * 6,
   );
+  const boundaryColors = new Float32Array(boundaryPositions.length);
   const boundaryGeometry = new BufferGeometry();
   const boundaryAttribute = new BufferAttribute(boundaryPositions, 3);
-  boundaryGeometry.setAttribute(
-    'position',
-    boundaryAttribute,
-  );
+  const boundaryColorAttribute = new BufferAttribute(boundaryColors, 3);
+  boundaryGeometry.setAttribute('position', boundaryAttribute);
+  boundaryGeometry.setAttribute('color', boundaryColorAttribute);
   const boundaryMaterial = new LineBasicMaterial({
-    color: '#f48a70',
+    vertexColors: true,
     transparent: true,
     opacity: 0.9,
   });
@@ -252,7 +262,8 @@ export function createGlobe(
   overlayGroup.add(boundaryLines);
 
   const graticulePositions: number[] = [];
-  const graticuleSpacingDeg = INITIAL_GENERATION_DEFAULTS.map.graticuleSpacingDeg;
+  const graticuleSpacingDeg =
+    INITIAL_GENERATION_DEFAULTS.map.graticuleSpacingDeg;
   const graticuleSampleStepDeg =
     INITIAL_GENERATION_DEFAULTS.map.graticuleSampleStepDeg;
   const appendLinePair = (
@@ -320,10 +331,7 @@ export function createGlobe(
     transparent: true,
     opacity: 0.3,
   });
-  const graticuleLines = new LineSegments(
-    graticuleGeometry,
-    graticuleMaterial,
-  );
+  const graticuleLines = new LineSegments(graticuleGeometry, graticuleMaterial);
   overlayGroup.add(graticuleLines);
 
   const selectionMarker = new Mesh(
@@ -406,14 +414,11 @@ export function createGlobe(
       const z = centroids[offset + 2]! / length;
       const omegaOffset = plate * 3;
       const vx =
-        state.omega0[omegaOffset + 1]! * z -
-        state.omega0[omegaOffset + 2]! * y;
+        state.omega0[omegaOffset + 1]! * z - state.omega0[omegaOffset + 2]! * y;
       const vy =
-        state.omega0[omegaOffset + 2]! * x -
-        state.omega0[omegaOffset]! * z;
+        state.omega0[omegaOffset + 2]! * x - state.omega0[omegaOffset]! * z;
       const vz =
-        state.omega0[omegaOffset]! * y -
-        state.omega0[omegaOffset + 1]! * x;
+        state.omega0[omegaOffset]! * y - state.omega0[omegaOffset + 1]! * x;
       const speed = Math.hypot(vx, vy, vz);
       if (speed === 0) continue;
       const direction = new Vector3(vx / speed, vz / speed, -vy / speed);
@@ -471,32 +476,56 @@ export function createGlobe(
           edge += 1
         ) {
           const neighbor = grid.neighborIndices[edge]!;
-          if (neighbor <= cell || state.plateId[neighbor] === state.plateId[cell]) {
+          if (
+            neighbor <= cell ||
+            state.plateId[neighbor] === state.plateId[cell]
+          ) {
             continue;
           }
           const first = cell * 3;
           const second = neighbor * 3;
           const target = lineCount * 6;
           const firstScale =
-            1 + (elevationM[cell]! / 1000 / options.radiusKm) * exaggeration +
+            1 +
+            (elevationM[cell]! / 1000 / options.radiusKm) * exaggeration +
             INITIAL_GENERATION_DEFAULTS.map.globeBoundaryLift;
           const secondScale =
             1 +
             (elevationM[neighbor]! / 1000 / options.radiusKm) * exaggeration +
             INITIAL_GENERATION_DEFAULTS.map.globeBoundaryLift;
           boundaryPositions[target] = grid.positions[first]! * firstScale;
-          boundaryPositions[target + 1] = grid.positions[first + 2]! * firstScale;
-          boundaryPositions[target + 2] = -grid.positions[first + 1]! * firstScale;
+          boundaryPositions[target + 1] =
+            grid.positions[first + 2]! * firstScale;
+          boundaryPositions[target + 2] =
+            -grid.positions[first + 1]! * firstScale;
           boundaryPositions[target + 3] = grid.positions[second]! * secondScale;
           boundaryPositions[target + 4] =
             grid.positions[second + 2]! * secondScale;
           boundaryPositions[target + 5] =
             -grid.positions[second + 1]! * secondScale;
+          // Colour by the stronger boundary type of the two cells
+          // (convergent > divergent > transform).
+          const typeFirst = state.boundaryType[cell]!;
+          const typeSecond = state.boundaryType[neighbor]!;
+          const priority = (type: number): number =>
+            type === 1 ? 3 : type === 2 ? 2 : type === 3 ? 1 : 0;
+          const lineType =
+            priority(typeFirst) >= priority(typeSecond)
+              ? typeFirst
+              : typeSecond;
+          const lineColor = BOUNDARY_COLORS[lineType === 0 ? 1 : lineType]!;
+          boundaryColors[target] = lineColor[0];
+          boundaryColors[target + 1] = lineColor[1];
+          boundaryColors[target + 2] = lineColor[2];
+          boundaryColors[target + 3] = lineColor[0];
+          boundaryColors[target + 4] = lineColor[1];
+          boundaryColors[target + 5] = lineColor[2];
           lineCount += 1;
         }
       }
     }
     boundaryAttribute.needsUpdate = true;
+    boundaryColorAttribute.needsUpdate = true;
     boundaryGeometry.setDrawRange(0, lineCount * 2);
     boundaryLines.visible = overlays.boundaries;
     graticuleLines.visible = overlays.graticule;

@@ -149,9 +149,47 @@ p {
 }
 
 .generation-section,
+.simulation-section,
 .display-section {
   display: grid;
   gap: 0.7rem;
+}
+
+.simulation-section {
+  padding-top: 0.75rem;
+  border-top: 1px solid #ffffff24;
+}
+
+.simulation-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.45rem;
+}
+
+.step-button,
+.run-button {
+  min-height: 2.3rem;
+  border-radius: 0.45rem;
+  cursor: pointer;
+}
+
+.step-button {
+  border: 0;
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 750;
+}
+
+.run-button {
+  border: 1px solid #49606e;
+  color: #d3e2e8;
+  background: #263843;
+}
+
+.step-button:disabled,
+.run-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .section-heading {
