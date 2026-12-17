@@ -73,6 +73,12 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // Sample redistribution cadence and crowding threshold (6.2, M3 prompt).
   resampleIntervalSteps: 10,
   resampleCrowdedThreshold: 4,
+  // Alive crust samples per cell are kept at or below this density
+  // (M3 final repair) by thinning crowded cells and capping
+  // resample additions. Diagnosis showed density ~1.40 (capacity
+  // usage ~93%) with the previous threshold-4 thinning; 1.25 keeps
+  // assign candidates down without starving interior holes.
+  sampleDensityTarget: 1.25,
   // At or above this sample-capacity usage, redistribution force-thins
   // cells holding at least capacityForcedThinThreshold alive samples
   // (keeping the nearest sample of each plate), and further additions
@@ -101,6 +107,10 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // -6 to -37% with far fewer <10-cell fragments than no filter.
   isolatedFragmentMaxAreaFraction: 0.001,
   majorityFilterSameNeighborMax: 1,
+  // Majority filter on/off. Default on (production behaviour); the
+  // off position exists only so bench/diagnose.ts --filter off can
+  // measure the filter's contribution to fragment counts.
+  majorityFilterEnabled: true,
   // A facing plate counts as continental for gap filling when at
   // least this fraction of its assigned neighbour cells is
   // continental (M3 repair 2). The gap itself is filled with
@@ -188,15 +198,29 @@ export const INITIAL_GENERATION_DEFAULTS = {
     coastNoiseFrequency: 3,
     coastNoiseGain: 0.5,
     thicknessNoiseOctaves: 1,
-    thicknessNoiseFrequency: 5,
+    // Low frequency (M3 final repair): thickness varies smoothly
+    // over continent-scale distances, not cell-to-cell.
+    thicknessNoiseFrequency: 1.5,
     thicknessNoiseGain: 0.5,
     ageNoiseOctaves: 1,
     ageNoiseFrequency: 3,
     ageNoiseGain: 0.5,
     coastShelfWidthKm: 300,
-    continentalThicknessKm: 35,
-    continentalThicknessVariationKm: 5,
-    continentalThicknessMinKm: 20,
+    // Mean continental thickness 38 km +/- 2 km low-frequency noise
+    // (M3 final repair; was 35 +/- 5). With the 35 km isostasy
+    // reference, 36-40 km crust stands above sea level, so most of
+    // the specified land fraction is actually land at step 0; the
+    // 20 km shelf edge remains below sea level (continental shelf).
+    continentalThicknessKm: 38,
+    continentalThicknessVariationKm: 2,
+    // Shelf-edge thickness. Was 20 km, but with a 300 km shelf the
+    // thickness stayed below the ~34.3 km sea-level threshold over
+    // most of the shelf, so only 8-19% of the surface was land at
+    // step 0 against a 30% specified land fraction. 33.5 km at the
+    // edge (elevation about -130 m, a submerged shelf) rising to
+    // the 38 km interior over 300 km puts step-0 land in the
+    // 70-95% of specified range (M3 final repair calibration).
+    continentalThicknessMinKm: 33.5,
     oceanicThicknessKm: 7,
     oceanicAgeMaxMyr: 100,
   },

@@ -78,12 +78,14 @@ export interface SimulationProcessConfig {
   trenchDepthKm: number;
   resampleIntervalSteps: number;
   resampleCrowdedThreshold: number;
+  sampleDensityTarget: number;
   capacityForcedThinUsageRatio: number;
   capacityForcedThinThreshold: number;
   idwEpsilonSpacingSquaredFactor: number;
   riftMinDivergentBoundaryLengthKm: number;
   isolatedFragmentMaxAreaFraction: number;
   majorityFilterSameNeighborMax: number;
+  majorityFilterEnabled: boolean;
   gapContinentalNeighborFraction: number;
   continentalOwnershipWeightFactor: number;
   continentalThicknessTransferFraction: number;
@@ -295,6 +297,34 @@ export interface SimDiagnostics {
   continentalThicknessTransferredKm: number;
   /** Transferred thickness lost to the 70 km cap, same units. */
   continentalThicknessCapLostKm: number;
+  // Volume-breakdown counters (M3 final repair diagnosis), per step,
+  // in km summed over samples (one sample ~ one mean cell area, so
+  // multiply by 4*pi*radiusKm^2/cellCount for km^3). The transfer
+  // counters are split by source (continental-continental merge vs
+  // thinning) and the cap loss is split into true 70 km cap
+  // truncation versus the non-transferred fraction / no-recipient
+  // loss, so "volume plus cap truncation added back" can be read.
+  deletedContinentalContContThicknessKm: number;
+  thinnedContinentalThicknessKm: number;
+  addedContinentalGapThicknessKm: number;
+  resampleAddedContinentalThicknessKm: number;
+  islandArcContinentalizedThicknessKm: number;
+  /** Arc thickening actually applied to continental samples. */
+  arcThickeningContinentalKm: number;
+  continentalThicknessTransferredMergeKm: number;
+  continentalThicknessTransferredThinningKm: number;
+  /** Thickness lost purely to the 70 km cap (transfer + arc). */
+  continentalThicknessCapTruncationKm: number;
+  /** Non-cap transfer loss: (1 - transferFraction) + no recipient. */
+  continentalThicknessTransferLossKm: number;
+  /** Stretched thickness of rift-oceanized gap crust (memo flow). */
+  riftOceanizedThicknessKm: number;
+  /**
+   * Resample additions created oceanic on a continental field cell
+   * (crustType rewrite in effect; existing samples are never
+   * rewritten continental -> oceanic).
+   */
+  resampleAddedOceanicOnContinentalFieldSamples: number;
 }
 
 export interface SimState {
@@ -376,6 +406,9 @@ function resolveConfig(
   ) {
     throw new RangeError('Invalid simulation process config value');
   }
+  if (typeof config.majorityFilterEnabled !== 'boolean') {
+    throw new RangeError('majorityFilterEnabled must be a boolean');
+  }
   if (
     !Number.isFinite(config.capacityForcedThinUsageRatio) ||
     config.capacityForcedThinUsageRatio <= 0 ||
@@ -394,7 +427,9 @@ function resolveConfig(
     !Number.isInteger(config.resampleIntervalSteps) ||
     config.resampleIntervalSteps < 0 ||
     !Number.isInteger(config.resampleCrowdedThreshold) ||
-    config.resampleCrowdedThreshold < 2
+    config.resampleCrowdedThreshold < 2 ||
+    !Number.isFinite(config.sampleDensityTarget) ||
+    config.sampleDensityTarget <= 0
   ) {
     throw new RangeError(
       'resampleIntervalSteps must be an integer >= 0 and ' +
@@ -504,7 +539,9 @@ export function createSimState(
     samples.plate[cell] = init.plateId[cell]!;
     samples.crustType[cell] = init.crustType[cell]!;
     samples.thickness[cell] = init.thickness[cell]!;
-    samples.age[cell] = init.age[cell]!;
+    // Continental age stays 0 (spec 3.2: unused for continental).
+    samples.age[cell] =
+      init.crustType[cell] === CRUST_CONTINENTAL ? 0 : init.age[cell]!;
     samples.cell[cell] = cell;
     samples.alive[cell] = 1;
     samples.aliveList[cell] = cell;
@@ -611,7 +648,7 @@ export function createSimState(
       flipCells: new Int32Array(cellCount),
       flipTargetPlate: new Int32Array(cellCount),
       flipSourceCell: new Int32Array(cellCount),
-      resampleSums: new Float64Array(5),
+      resampleSums: new Float64Array(7),
       resampleNearestSample: -1,
       resampleNearestDistSq: Infinity,
       resampleNearestContinentalSample: -1,
@@ -647,8 +684,25 @@ export function createSimState(
       majorityFilteredCells: 0,
       continentalThicknessTransferredKm: 0,
       continentalThicknessCapLostKm: 0,
+      deletedContinentalContContThicknessKm: 0,
+      thinnedContinentalThicknessKm: 0,
+      addedContinentalGapThicknessKm: 0,
+      resampleAddedContinentalThicknessKm: 0,
+      islandArcContinentalizedThicknessKm: 0,
+      arcThickeningContinentalKm: 0,
+      continentalThicknessTransferredMergeKm: 0,
+      continentalThicknessTransferredThinningKm: 0,
+      continentalThicknessCapTruncationKm: 0,
+      continentalThicknessTransferLossKm: 0,
+      riftOceanizedThicknessKm: 0,
+      resampleAddedOceanicOnContinentalFieldSamples: 0,
     },
   };
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    if (state.fields.crustType[cell] === CRUST_CONTINENTAL) {
+      state.fields.age[cell] = 0;
+    }
+  }
   state.work.cellSample.fill(-1);
   state.work.nearestConvergentSegment.fill(-1);
   state.work.boundaryDistanceKm.fill(Infinity);
@@ -866,7 +920,7 @@ function addSample(
   samples.plate[sample] = plate;
   samples.crustType[sample] = crustType;
   samples.thickness[sample] = thickness;
-  samples.age[sample] = age;
+  samples.age[sample] = crustType === CRUST_CONTINENTAL ? 0 : age;
   samples.volcanic[sample] = volcanic;
   samples.sediment[sample] = sediment;
   samples.originTimeMyr[sample] = state.timeMyr;
@@ -1058,14 +1112,14 @@ function assignCells(state: SimState): void {
     let sedimentSum = 0;
     let continentalWeightSum = 0;
     let continentalThicknessSum = 0;
-    let continentalAgeSum = 0;
+    let oceanicWeightSum = 0;
+    let oceanicAgeSum = 0;
     for (let c = 0; c < candidateCount; c += 1) {
       const sample = candidateIndices[c]!;
       const weight = 1 / (candidateDistSq[c]! + idwEpsilon);
       if (samples.crustType[sample] === CRUST_CONTINENTAL) {
         continentalWeightSum += weight;
         continentalThicknessSum += weight * samples.thickness[sample]!;
-        continentalAgeSum += weight * samples.age[sample]!;
       }
       if (samplePlate[sample] !== assignedPlate) {
         continue;
@@ -1073,6 +1127,10 @@ function assignCells(state: SimState): void {
       weightSum += weight;
       thicknessSum += weight * samples.thickness[sample]!;
       ageSum += weight * samples.age[sample]!;
+      if (samples.crustType[sample] === CRUST_OCEANIC) {
+        oceanicWeightSum += weight;
+        oceanicAgeSum += weight * samples.age[sample]!;
+      }
       volcanicSum += weight * samples.volcanic[sample]!;
       sedimentSum += weight * samples.sediment[sample]!;
     }
@@ -1080,11 +1138,17 @@ function assignCells(state: SimState): void {
     if (hasContinentalInCell && continentalWeightSum > 0) {
       fields.crustType[cell] = CRUST_CONTINENTAL;
       fields.thickness[cell] = continentalThicknessSum / continentalWeightSum;
-      fields.age[cell] = continentalAgeSum / continentalWeightSum;
+      // Continental age is always 0; oceanic age never mixes in.
+      fields.age[cell] = 0;
     } else {
       fields.crustType[cell] = samples.crustType[assignedSample]!;
       fields.thickness[cell] = thicknessSum / weightSum;
-      fields.age[cell] = ageSum / weightSum;
+      fields.age[cell] =
+        fields.crustType[cell] === CRUST_CONTINENTAL
+          ? 0
+          : oceanicWeightSum > 0
+            ? oceanicAgeSum / oceanicWeightSum
+            : ageSum / weightSum;
     }
     fields.volcanic[cell] = volcanicSum / weightSum;
     fields.sediment[cell] = sedimentSum / weightSum;
@@ -1224,11 +1288,26 @@ function majorityFilter(state: SimState): void {
     const cell = work.flipCells[flip]!;
     const source = work.flipSourceCell[flip]!;
     fields.plateId[cell] = work.flipTargetPlate[flip]!;
-    fields.crustType[cell] = fields.crustType[source]!;
-    fields.thickness[cell] = fields.thickness[source]!;
-    fields.age[cell] = fields.age[source]!;
-    fields.volcanic[cell] = fields.volcanic[source]!;
-    fields.sediment[cell] = fields.sediment[source]!;
+    // Only plate ownership flips; the cell's crust is preserved
+    // (M3 final repair). Copying the majority neighbour's crust
+    // overwrote continental field cells with oceanic crust and
+    // cost continental area/volume in long-run diagnosis (filter
+    // on vs off at n=6/300 steps: volume+cap +2/-7/-26% on versus
+    // +21/+7/-1% off), while the filter's purpose is only to keep
+    // the plate-boundary network free of speckles. The next assign
+    // re-derives crust from samples in any case. Oceanic cells
+    // still adopt the source crust so a flipped oceanic speckle
+    // does not leave a stale age/thickness behind.
+    if (fields.crustType[cell] !== CRUST_CONTINENTAL) {
+      fields.crustType[cell] = fields.crustType[source]!;
+      fields.thickness[cell] = fields.thickness[source]!;
+      fields.age[cell] =
+        fields.crustType[cell] === CRUST_CONTINENTAL
+          ? 0
+          : fields.age[source]!;
+      fields.volcanic[cell] = fields.volcanic[source]!;
+      fields.sediment[cell] = fields.sediment[source]!;
+    }
     work.cellSample[cell] = -1;
     diagnostics.majorityFilteredCells += 1;
   }
@@ -1311,6 +1390,7 @@ function transferContinentalThickness(
   ownerPlate: number,
   thicknessKm: number,
   excludeSample = -1,
+  source: 'merge' | 'thinning' = 'merge',
 ): void {
   const { samples, work, config, diagnostics } = state;
   // Recipients are the owner plate's continental samples in the
@@ -1336,20 +1416,29 @@ function transferContinentalThickness(
   }
   if (recipientCount === 0) {
     diagnostics.continentalThicknessCapLostKm += thicknessKm;
+    diagnostics.continentalThicknessTransferLossKm += thicknessKm;
     return;
   }
   const share =
     (thicknessKm * config.continentalThicknessTransferFraction) /
     recipientCount;
-  diagnostics.continentalThicknessCapLostKm +=
+  const fractionLoss =
     thicknessKm * (1 - config.continentalThicknessTransferFraction);
+  diagnostics.continentalThicknessCapLostKm += fractionLoss;
+  diagnostics.continentalThicknessTransferLossKm += fractionLoss;
   for (let index = 0; index < recipientCount; index += 1) {
     const sample = work.candidateIndices[index]!;
     const room = config.maxThicknessKm - samples.thickness[sample]!;
     const added = Math.min(share, Math.max(0, room));
     samples.thickness[sample] = samples.thickness[sample]! + added;
     diagnostics.continentalThicknessTransferredKm += added;
+    if (source === 'merge') {
+      diagnostics.continentalThicknessTransferredMergeKm += added;
+    } else {
+      diagnostics.continentalThicknessTransferredThinningKm += added;
+    }
     diagnostics.continentalThicknessCapLostKm += share - added;
+    diagnostics.continentalThicknessCapTruncationKm += share - added;
   }
 }
 
@@ -1448,6 +1537,8 @@ function deleteOverlapLosers(state: SimState): void {
           continue;
         }
         diagnostics.deletedContinentalContContSamples += 1;
+        diagnostics.deletedContinentalContContThicknessKm +=
+          samples.thickness[sample]!;
         transferContinentalThickness(
           state,
           cell,
@@ -1933,7 +2024,15 @@ function thinCrowdedCells(
 ): number {
   const { grid, samples, work, diagnostics } = state;
   let deleted = 0;
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+  // Rotate the scan start by step so early-exit thinning (density
+  // target reached) does not repeatedly thin the same scan-order
+  // region of the sphere.
+  const startCell =
+    grid.cellCount === 0
+      ? 0
+      : (state.step * 2654435761) % grid.cellCount;
+  for (let scan = 0; scan < grid.cellCount; scan += 1) {
+    const cell = (startCell + scan) % grid.cellCount;
     const start = work.bucketOffsets[cell]!;
     const end = work.bucketOffsets[cell + 1]!;
     let aliveInCell = 0;
@@ -1997,6 +2096,8 @@ function thinCrowdedCells(
       if (!keep) {
         if (samples.crustType[sample] === CRUST_CONTINENTAL) {
           diagnostics.thinnedContinentalSamples += 1;
+          diagnostics.thinnedContinentalThicknessKm +=
+            samples.thickness[sample]!;
           // Preserve continental volume: hand the thinned sample's
           // thickness to the same plate's nearby continental samples
           // (the kept sample of this plate in this cell is among
@@ -2007,6 +2108,7 @@ function thinCrowdedCells(
             samples.plate[sample]!,
             samples.thickness[sample]!,
             sample,
+            'thinning',
           );
         } else {
           diagnostics.thinnedOceanicSamples += 1;
@@ -2022,6 +2124,14 @@ function thinCrowdedCells(
   }
   diagnostics.thinnedSamples += deleted;
   return deleted;
+}
+
+// Alive-sample ceiling from the density target (samples per cell).
+function densityTargetAliveCount(state: SimState): number {
+  return Math.min(
+    state.samples.capacity,
+    Math.floor(state.config.sampleDensityTarget * state.grid.cellCount),
+  );
 }
 
 // Capacity guard (M3 repair): at or above the configured usage ratio,
@@ -2195,6 +2305,18 @@ function fillGaps(state: SimState): void {
   // (counted in diagnostics.skippedCapacitySamples) and the cell
   // fields are still assigned from the facing plate, so every cell
   // stays determined and no exception is thrown.
+  // Density guard (M3 final repair): keep alive samples per cell
+  // at or below sampleDensityTarget even after this step's gap
+  // additions, thinning crowded cells (nearest per plate kept;
+  // continental thickness is transferred, crustType never changes).
+  const densityCeiling = densityTargetAliveCount(state);
+  if (samples.aliveCount + work.gapCellCount > densityCeiling) {
+    thinCrowdedCells(
+      state,
+      config.capacityForcedThinThreshold,
+      Math.max(0, densityCeiling - work.gapCellCount),
+    );
+  }
   if (samples.freeCount < work.gapCellCount) {
     thinCrowdedCells(
       state,
@@ -2283,8 +2405,6 @@ function fillGaps(state: SimState): void {
       baseSample >= 0
         ? samples.thickness[baseSample]!
         : fields.thickness[neighborCell]!;
-    let baseAge =
-      baseSample >= 0 ? samples.age[baseSample]! : fields.age[neighborCell]!;
     // Facing crust (M3 repair 2): continental only when both
     // facing sides are continental (a continental rift between two
     // continental margins) or the gap is interior to a single
@@ -2340,7 +2460,6 @@ function fillGaps(state: SimState): void {
       baseCrust = CRUST_CONTINENTAL;
       if (baseContinentalSample >= 0) {
         baseThickness = samples.thickness[baseContinentalSample]!;
-        baseAge = samples.age[baseContinentalSample]!;
       } else if (continentalNeighbors > 0) {
         baseThickness = continentalNeighborThicknessSum / continentalNeighbors;
       }
@@ -2352,6 +2471,7 @@ function fillGaps(state: SimState): void {
     let thickness = config.oceanicThicknessKm;
     let age = state.rng.nextFloat() * config.dtMyr;
     let riftOceanized = false;
+    let riftOceanizedThicknessKm = 0;
     let riftUsedFallbackOpening = false;
     if (baseCrust === CRUST_CONTINENTAL) {
       // Rift (6.3) only on a long continuous divergent boundary
@@ -2396,14 +2516,15 @@ function fillGaps(state: SimState): void {
         if (stretched >= config.riftOceanicThresholdKm) {
           crustType = CRUST_CONTINENTAL;
           thickness = stretched;
-          age = baseAge;
+          age = 0; // continental age stays 0
         } else {
           riftOceanized = true;
+          riftOceanizedThicknessKm = stretched;
         }
       } else {
         crustType = CRUST_CONTINENTAL;
         thickness = baseThickness;
-        age = baseAge;
+        age = 0; // continental age stays 0
       }
     }
 
@@ -2423,7 +2544,7 @@ function fillGaps(state: SimState): void {
     fields.plateId[gapCell] = plate;
     fields.crustType[gapCell] = crustType;
     fields.thickness[gapCell] = thickness;
-    fields.age[gapCell] = age;
+    fields.age[gapCell] = crustType === CRUST_CONTINENTAL ? 0 : age;
     fields.volcanic[gapCell] = 0;
     fields.sediment[gapCell] = 0;
     work.cellKind[gapCell] = CELL_ASSIGNED;
@@ -2436,7 +2557,9 @@ function fillGaps(state: SimState): void {
         diagnostics.addedYoungGapSamples += 1;
       } else {
         diagnostics.addedContinentalGapSamples += 1;
+        diagnostics.addedContinentalGapThicknessKm += thickness;
       }
+      diagnostics.riftOceanizedThicknessKm += riftOceanizedThicknessKm;
       if (riftOceanized) {
         diagnostics.riftOceanizedGapSamples += 1;
         if (riftUsedFallbackOpening) {
@@ -2611,10 +2734,17 @@ function converge(state: SimState): void {
     if (delta <= 0) {
       continue;
     }
+    const thicknessBefore = samples.thickness[sample]!;
     samples.thickness[sample] = Math.min(
       config.maxThicknessKm,
-      samples.thickness[sample]! + delta,
+      thicknessBefore + delta,
     );
+    if (samples.crustType[sample] === CRUST_CONTINENTAL) {
+      const applied = samples.thickness[sample]! - thicknessBefore;
+      state.diagnostics.arcThickeningContinentalKm += applied;
+      state.diagnostics.continentalThicknessCapTruncationKm +=
+        delta - applied;
+    }
     if (
       kind === CONVERGENCE_OCEANIC_OCEANIC &&
       samples.crustType[sample] === CRUST_OCEANIC &&
@@ -2623,6 +2753,8 @@ function converge(state: SimState): void {
       samples.crustType[sample] = CRUST_CONTINENTAL;
       samples.age[sample] = 0;
       state.diagnostics.islandArcContinentalizedSamples += 1;
+      state.diagnostics.islandArcContinentalizedThicknessKm +=
+        samples.thickness[sample]!;
     }
   }
 
@@ -2737,6 +2869,11 @@ function considerResampleBucket(
       work.resampleSums[3]! + weight * samples.volcanic[sample]!;
     work.resampleSums[4] =
       work.resampleSums[4]! + weight * samples.sediment[sample]!;
+    if (samples.crustType[sample] === CRUST_OCEANIC) {
+      work.resampleSums[5] = work.resampleSums[5]! + weight;
+      work.resampleSums[6] =
+        work.resampleSums[6]! + weight * samples.age[sample]!;
+    }
     if (
       distSq < work.resampleNearestDistSq ||
       (distSq === work.resampleNearestDistSq &&
@@ -2762,11 +2899,29 @@ function considerResampleBucket(
 function resample(state: SimState): void {
   const { grid, samples, fields, work, diagnostics } = state;
   buildBuckets(state);
+  // Density control (M3 final repair): thin crowded cells down to
+  // the density target first (threshold from config, then the
+  // forced-thin threshold if still above), so interpolated
+  // additions below distribute into interior holes instead of
+  // pushing density to ~1.40 as before.
+  const densityCeiling = densityTargetAliveCount(state);
   if (!forceThinIfCapacityHigh(state)) {
     thinCrowdedCells(state);
   }
+  if (samples.aliveCount > densityCeiling) {
+    thinCrowdedCells(
+      state,
+      state.config.capacityForcedThinThreshold,
+      densityCeiling,
+    );
+  }
 
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+  const startCell =
+    grid.cellCount === 0
+      ? 0
+      : (state.step * 2246822519) % grid.cellCount;
+  for (let scan = 0; scan < grid.cellCount; scan += 1) {
+    const cell = (startCell + scan) % grid.cellCount;
     const owner = fields.plateId[cell]!;
     let hasOwnerSample = false;
     const ownStart = work.bucketOffsets[cell]!;
@@ -2802,7 +2957,10 @@ function resample(state: SimState): void {
     if (boundaryCell) {
       continue;
     }
-    if (samples.freeCount === 0) {
+    if (
+      samples.freeCount === 0 ||
+      samples.aliveCount >= densityCeiling
+    ) {
       diagnostics.resampleSkippedCells += 1;
       continue;
     }
@@ -2873,8 +3031,29 @@ function resample(state: SimState): void {
       crustType = CRUST_CONTINENTAL;
       thickness = Math.max(thickness, fields.thickness[cell]!);
     }
+    // Continental additions get age 0; oceanic additions take the
+    // IDW age of oceanic samples only, so continental age (0) does
+    // not dilute oceanic age and oceanic age never mixes into
+    // continental crust.
+    if (
+      fields.crustType[cell] === CRUST_CONTINENTAL &&
+      crustType === CRUST_OCEANIC
+    ) {
+      // No continental sample of the owner plate nearby: adding an
+      // oceanic sample here would rewrite continental field crust
+      // to oceanic in later assigns. Skip instead (counted).
+      diagnostics.resampleAddedOceanicOnContinentalFieldSamples += 1;
+      diagnostics.resampleSkippedCells += 1;
+      continue;
+    }
     const age =
-      weightSum > 0 ? work.resampleSums[2]! / weightSum : fields.age[cell]!;
+      crustType === CRUST_CONTINENTAL
+        ? 0
+        : work.resampleSums[5]! > 0
+          ? work.resampleSums[6]! / work.resampleSums[5]!
+          : weightSum > 0
+            ? work.resampleSums[2]! / weightSum
+            : fields.age[cell]!;
     const volcanic =
       weightSum > 0
         ? work.resampleSums[3]! / weightSum
@@ -2902,8 +3081,12 @@ function resample(state: SimState): void {
       diagnostics.resampleAddedSamples += 1;
       if (crustType === CRUST_CONTINENTAL) {
         diagnostics.resampleAddedContinentalSamples += 1;
+        diagnostics.resampleAddedContinentalThicknessKm += thickness;
       } else {
         diagnostics.resampleAddedOceanicSamples += 1;
+        if (fields.crustType[cell] === CRUST_CONTINENTAL) {
+          diagnostics.resampleAddedOceanicOnContinentalFieldSamples += 1;
+        }
       }
       if (crustType !== fields.crustType[cell]) {
         diagnostics.resampleAddedCrustMismatchSamples += 1;
@@ -3007,6 +3190,18 @@ export function stepSimulation(state: SimState): void {
   diagnostics.majorityFilteredCells = 0;
   diagnostics.continentalThicknessTransferredKm = 0;
   diagnostics.continentalThicknessCapLostKm = 0;
+  diagnostics.deletedContinentalContContThicknessKm = 0;
+  diagnostics.thinnedContinentalThicknessKm = 0;
+  diagnostics.addedContinentalGapThicknessKm = 0;
+  diagnostics.resampleAddedContinentalThicknessKm = 0;
+  diagnostics.islandArcContinentalizedThicknessKm = 0;
+  diagnostics.arcThickeningContinentalKm = 0;
+  diagnostics.continentalThicknessTransferredMergeKm = 0;
+  diagnostics.continentalThicknessTransferredThinningKm = 0;
+  diagnostics.continentalThicknessCapTruncationKm = 0;
+  diagnostics.continentalThicknessTransferLossKm = 0;
+  diagnostics.riftOceanizedThicknessKm = 0;
+  diagnostics.resampleAddedOceanicOnContinentalFieldSamples = 0;
   state.step += 1;
   state.timeMyr += config.dtMyr;
 
@@ -3021,7 +3216,9 @@ export function stepSimulation(state: SimState): void {
   profiler.end('assign');
 
   profiler.begin('filter');
-  majorityFilter(state);
+  if (config.majorityFilterEnabled) {
+    majorityFilter(state);
+  }
   profiler.end('filter');
 
   profiler.begin('boundary');

@@ -271,6 +271,11 @@ export function generateCrust(
 
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     if (crustType[cell] === 1) {
+      // Continental age is unused (spec 3.2) and stays 0; the age
+      // noise above is oceanic age only. (M3 final repair: the
+      // noise was previously left on continental cells too, so
+      // continental samples carried oceanic ages.)
+      age[cell] = 0;
       const shelfFraction = Math.min(
         1,
         distanceToCoast[cell]! / CRUST.continent.coastShelfWidthKm,

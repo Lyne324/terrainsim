@@ -260,6 +260,59 @@ const BOUNDARY_COLORS: readonly (readonly [number, number, number])[] = [
   [76, 217, 115],
 ];
 
+// Elevation colour stops, identical to the 3D globe (globe.ts
+// OCEAN_STOPS / LAND_STOPS) and to ELEVATION_COLOR_LEGEND, so 2D and
+// 3D agree and the legend describes both. The previous 2D formula
+// interpolated land from green (43,120,42) toward (248,15,252):
+// red and blue rose with elevation while green fell, so high land
+// turned magenta (bright pink above ~3000 m) even though the legend
+// promises brown highland and white peaks. That was the magenta
+// speckle on continents at step 300; a 555 m continental cell was
+// itself greenish, surrounded by higher magenta cells.
+const ELEVATION_STOPS: readonly (readonly [number, number, number, number])[] =
+  [
+    // [elevationM, red, green, blue] with RGB in 0..1.
+    [-6000, 0.02, 0.08, 0.24],
+    [-3000, 0.04, 0.27, 0.53],
+    [0, 0.18, 0.68, 0.78],
+    [0, 0.18, 0.46, 0.22],
+    [1200, 0.48, 0.58, 0.25],
+    [2800, 0.48, 0.31, 0.19],
+    [4500, 0.72, 0.68, 0.61],
+    [6000, 0.97, 0.98, 1],
+  ];
+
+/** Elevation colour as [red, green, blue] in 0..255 (2D map). */
+export function elevationColorRgb(
+  elevationM: number,
+): readonly [number, number, number] {
+  // Ocean stops are indices 0..2, land stops 3..7; the duplicated
+  // 0 m stop keeps the coastline discontinuity.
+  const first = elevationM < 0 ? 0 : 3;
+  const last = elevationM < 0 ? 2 : ELEVATION_STOPS.length - 1;
+  let lower = ELEVATION_STOPS[first]!;
+  let upper = ELEVATION_STOPS[last]!;
+  for (let index = first + 1; index <= last; index += 1) {
+    if (elevationM <= ELEVATION_STOPS[index]![0]) {
+      upper = ELEVATION_STOPS[index]!;
+      lower = ELEVATION_STOPS[index - 1]!;
+      break;
+    }
+  }
+  const amount =
+    upper[0] === lower[0]
+      ? 0
+      : Math.min(
+          1,
+          Math.max(0, (elevationM - lower[0]) / (upper[0] - lower[0])),
+        );
+  return [
+    Math.round(255 * (lower[1] + (upper[1] - lower[1]) * amount)),
+    Math.round(255 * (lower[2] + (upper[2] - lower[2]) * amount)),
+    Math.round(255 * (lower[3] + (upper[3] - lower[3]) * amount)),
+  ];
+}
+
 function writeColor(
   layer: DisplayLayer,
   cell: number,
@@ -268,18 +321,10 @@ function writeColor(
   offset: number,
 ): void {
   if (layer === 'elevation') {
-    const elevation = state.elevationM[cell]!;
-    if (elevation < 0) {
-      const amount = Math.min(1, Math.max(0, (elevation + 6000) / 6000));
-      target[offset] = 5 + amount * 42;
-      target[offset + 1] = 20 + amount * 160;
-      target[offset + 2] = 60 + amount * 165;
-    } else {
-      const amount = Math.min(1, elevation / 6000);
-      target[offset] = 43 + amount * 205;
-      target[offset + 1] = 120 - amount * 105;
-      target[offset + 2] = 42 + amount * 210;
-    }
+    const color = elevationColorRgb(state.elevationM[cell]!);
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
   } else if (layer === 'plateId') {
     const color = PALETTE[state.plateId[cell]! % PALETTE.length]!;
     target[offset] = color[0];

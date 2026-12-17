@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  elevationColorRgb,
   forwardProjection,
   inverseProjection,
   type MapProjection,
@@ -91,5 +92,30 @@ describe('2D map projection transforms', () => {
       expect(Math.abs(northRoundTrip![0])).toBeCloseTo(Math.PI / 2, 2);
       expect(Math.abs(southRoundTrip![0])).toBeCloseTo(Math.PI / 2, 2);
     }
+  });
+});
+
+describe('elevation colour (2D map)', () => {
+  it('matches the legend: green lowland, brown highland, white peaks', () => {
+    // Regression: the old 2D formula interpolated land toward
+    // (248, 15, 252), so high continents turned magenta at step 300
+    // while the legend promised brown/white.
+    const lowland = elevationColorRgb(555);
+    expect(lowland[1]).toBeGreaterThan(lowland[0]);
+    expect(lowland[1]).toBeGreaterThan(lowland[2]);
+    const highland = elevationColorRgb(2800);
+    expect(highland[0]).toBeGreaterThan(highland[1]);
+    expect(highland[1]).toBeGreaterThan(highland[2]);
+    const mountains = elevationColorRgb(3000);
+    // Not magenta: green stays substantial and blue stays below red.
+    expect(mountains[1]).toBeGreaterThan(80);
+    expect(mountains[2]).toBeLessThan(mountains[0]);
+    const peaks = elevationColorRgb(6000);
+    expect(peaks[0]).toBeGreaterThan(240);
+    expect(peaks[1]).toBeGreaterThan(240);
+    expect(peaks[2]).toBeGreaterThan(240);
+    const deepOcean = elevationColorRgb(-6000);
+    expect(deepOcean[2]).toBeGreaterThan(deepOcean[0]);
+    expect(deepOcean[2]).toBeLessThan(100);
   });
 });

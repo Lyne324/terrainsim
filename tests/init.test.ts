@@ -107,6 +107,46 @@ describe('initial state generation', () => {
     }
   }, 120_000);
 
+  it('step-0 land above sea level is 70-95% of the specified fraction', () => {
+    // M3 final repair: continental mean thickness 38 km +/- 2 km
+    // low-frequency noise, shelf edge 33 km. Specified land
+    // fraction is 0.30, so elevation > 0 area must be 0.21-0.285.
+    const grid = createSphereGrid(6);
+    for (const seed of [1, 2, 3]) {
+      const state = generateInitialState(
+        grid,
+        DEFAULT_INITIAL_GENERATION_CONFIG,
+        seed,
+      );
+      let totalArea = 0;
+      let landArea = 0;
+      let continentalArea = 0;
+      let continentalVolume = 0;
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        const area = grid.areas[cell]!;
+        totalArea += area;
+        if (state.elevationM[cell]! > 0) landArea += area;
+        if (state.crustType[cell] === 1) {
+          continentalArea += area;
+          continentalVolume += state.thickness[cell]! * area;
+          // Continental age is always 0 (no oceanic age mixed in).
+          expect(state.age[cell]).toBe(0);
+          expect(state.thickness[cell]!).toBeGreaterThanOrEqual(33.5);
+          expect(state.thickness[cell]!).toBeLessThanOrEqual(41);
+        }
+      }
+      const landFraction = landArea / totalArea;
+      expect(landFraction).toBeGreaterThanOrEqual(0.21);
+      expect(landFraction).toBeLessThanOrEqual(0.285);
+      // Area-weighted mean continental thickness (shelf included)
+      // sits below the 38 km interior mean but well above the old
+      // 35 km nominal with a 20 km shelf edge (~29-31 km).
+      const meanThickness = continentalVolume / continentalArea;
+      expect(meanThickness).toBeGreaterThanOrEqual(34);
+      expect(meanThickness).toBeLessThanOrEqual(38);
+    }
+  }, 120_000);
+
   it('is deterministic for a seed and changes when the seed changes', () => {
     const grid = createSphereGrid(2);
     const first = generateInitialState(grid, DEFAULT_INITIAL_GENERATION_CONFIG, 123);
