@@ -19,6 +19,9 @@ function assertParams(params: PlateGenerationParams): void {
     params.minFraction <= 0 ||
     !Number.isFinite(params.maxFraction) ||
     params.maxFraction < params.minFraction ||
+    !Number.isFinite(params.continentIntegrity) ||
+    params.continentIntegrity < 0 ||
+    params.continentIntegrity > 1 ||
     !Number.isFinite(params.radiusKm) ||
     params.radiusKm <= 0
   ) {
@@ -558,7 +561,7 @@ function correctUndersizedRegions(
       }
 
       let samePlateNeighbors = 0;
-      let receiver = -1;
+      let receiver: number = -1;
       let lowestFillRatio: number = correctionTargetRatio;
       for (
         let edge = grid.neighborOffsets[cell]!;
@@ -586,6 +589,436 @@ function correctUndersizedRegions(
     }
     if (!changed) break;
   }
+}
+
+
+const CRUST_CONTINENTAL_CELL = 1;
+
+// Plate-area rebalancing after continent-integrity moves: move
+// oceanic boundary cells from oversized plates to undersized
+// neighbours until every plate is within the acceptance band
+// (fill ratio continentIntegrityAreaMinimumRatio..2-minimum, i.e.
+// +/-30% of target) or no safe move remains. Continental cells
+// never move, so unified landmasses stay unified. A cell may
+// move only if removing it does not disconnect its plate: its
+// same-plate neighbours must stay connected through same-plate
+// cells within two rings (local articulation check, recomputed
+// for every candidate -- a pass-level articulation set goes stale
+// as soon as cells move within the pass, which is how an earlier
+// aggressive correction disconnected plates and the connectivity
+// merge then wrecked the areas). Phases prefer taking from the
+// most oversized plates first.
+function rebalancePlateAreasOceanic(
+  grid: SphereGrid,
+  plateId: Uint16Array,
+  plateCount: number,
+  crustType: Uint8Array,
+  targetFractions: Float32Array,
+): number {
+  const totalArea = grid.areas.reduce((sum, area) => sum + area, 0);
+  const assignedAreas = new Float64Array(plateCount);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    assignedAreas[plateId[cell]!] =
+      assignedAreas[plateId[cell]!]! + grid.areas[cell]!;
+  }
+  const fillRatio = (plate: number): number =>
+    assignedAreas[plate]! / (totalArea * targetFractions[plate]!);
+  const minimumRatio = PLATE_DEFAULTS.continentIntegrityAreaMinimumRatio;
+  const targetRatio =
+    PLATE_DEFAULTS.continentIntegrityAreaCorrectionTargetRatio;
+  const maximumRatio = 2 - minimumRatio;
+
+  // Local connectivity check buffers (two rings around a cell).
+  const localQueue = new Uint32Array(64);
+  const localSeen = new Int32Array(grid.cellCount);
+  let localGeneration = 0;
+  const removalKeepsConnected = (cell: number, plate: number): boolean => {
+    let sameNeighbors = 0;
+    let firstNeighbor = -1;
+    for (
+      let edge = grid.neighborOffsets[cell]!;
+      edge < grid.neighborOffsets[cell + 1]!;
+      edge += 1
+    ) {
+      const neighbor = grid.neighborIndices[edge]!;
+      if (plateId[neighbor] === plate) {
+        sameNeighbors += 1;
+        if (firstNeighbor < 0) firstNeighbor = neighbor;
+      }
+    }
+    if (sameNeighbors <= 1) {
+      return true;
+    }
+    // BFS from the first same-plate neighbour through same-plate
+    // cells within two rings of the candidate (excluding it);
+    // every same-plate neighbour must be reached.
+    localGeneration += 1;
+    let head = 0;
+    let tail = 0;
+    localQueue[tail] = firstNeighbor;
+    tail += 1;
+    localSeen[firstNeighbor] = localGeneration;
+    let reached = 0;
+    while (head < tail) {
+      const current = localQueue[head]!;
+      head += 1;
+      // Count reached direct neighbours of the candidate.
+      for (
+        let edge = grid.neighborOffsets[cell]!;
+        edge < grid.neighborOffsets[cell + 1]!;
+        edge += 1
+      ) {
+        if (grid.neighborIndices[edge] === current) {
+          reached += 1;
+          break;
+        }
+      }
+      for (
+        let edge = grid.neighborOffsets[current]!;
+        edge < grid.neighborOffsets[current + 1]!;
+        edge += 1
+      ) {
+        const neighbor = grid.neighborIndices[edge]!;
+        if (
+          neighbor === cell ||
+          plateId[neighbor] !== plate ||
+          localSeen[neighbor] === localGeneration
+        ) {
+          continue;
+        }
+        // Only expand within two rings of the candidate: the
+        // neighbour must touch the candidate or one of its cells.
+        let nearCandidate = false;
+        for (
+          let inner = grid.neighborOffsets[neighbor]!;
+          inner < grid.neighborOffsets[neighbor + 1]!;
+          inner += 1
+        ) {
+          const innerCell = grid.neighborIndices[inner]!;
+          if (innerCell === cell) {
+            nearCandidate = true;
+            break;
+          }
+          for (
+            let outer = grid.neighborOffsets[cell]!;
+            outer < grid.neighborOffsets[cell + 1]!;
+            outer += 1
+          ) {
+            if (grid.neighborIndices[outer] === innerCell) {
+              nearCandidate = true;
+              break;
+            }
+          }
+          if (nearCandidate) break;
+        }
+        if (!nearCandidate || tail >= localQueue.length) continue;
+        localSeen[neighbor] = localGeneration;
+        localQueue[tail] = neighbor;
+        tail += 1;
+      }
+    }
+    return reached >= sameNeighbors;
+  };
+
+  let moved = 0;
+  // Source fill-after floors, most oversized sources first.
+  const sourceFloors = [maximumRatio, targetRatio, 0.85, minimumRatio];
+  for (const sourceFloor of sourceFloors) {
+    for (
+      let pass = 0;
+      pass < PLATE_DEFAULTS.continentIntegrityAreaCorrectionPasses;
+      pass += 1
+    ) {
+      let allInBand = true;
+      for (let plate = 0; plate < plateCount; plate += 1) {
+        const fill = fillRatio(plate);
+        if (fill < minimumRatio || fill > maximumRatio) {
+          allInBand = false;
+          break;
+        }
+      }
+      if (allInBand) {
+        return moved;
+      }
+      let changed = false;
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        if (crustType[cell] === CRUST_CONTINENTAL_CELL) continue;
+        const source = plateId[cell]!;
+        const cellArea = grid.areas[cell]!;
+        const sourceFillAfter =
+          (assignedAreas[source]! - cellArea) /
+          (totalArea * targetFractions[source]!);
+        if (sourceFillAfter < sourceFloor) continue;
+        let receiver = -1;
+        let lowestFill: number = targetRatio;
+        for (
+          let edge = grid.neighborOffsets[cell]!;
+          edge < grid.neighborOffsets[cell + 1]!;
+          edge += 1
+        ) {
+          const neighborPlate = plateId[grid.neighborIndices[edge]!]!;
+          if (neighborPlate === source) continue;
+          const fill = fillRatio(neighborPlate);
+          if (fill < lowestFill) {
+            receiver = neighborPlate;
+            lowestFill = fill;
+          }
+        }
+        if (receiver < 0) continue;
+        // Boundary-smoothness guard: only move cells already
+        // touching the receiver in at least two places, so
+        // rebalancing does not nibble single-cell tendrils into
+        // the plate shapes (diagnosis: unrestricted rebalancing
+        // lengthened boundaries enough to make n=7 steps ~30%
+        // slower than integrity 0 in the same session).
+        let receiverNeighbors = 0;
+        for (
+          let edge = grid.neighborOffsets[cell]!;
+          edge < grid.neighborOffsets[cell + 1]!;
+          edge += 1
+        ) {
+          if (plateId[grid.neighborIndices[edge]!] === receiver) {
+            receiverNeighbors += 1;
+          }
+        }
+        if (receiverNeighbors < 2) continue;
+        if (!removalKeepsConnected(cell, source)) continue;
+        plateId[cell] = receiver;
+        assignedAreas[source] = assignedAreas[source]! - cellArea;
+        assignedAreas[receiver] = assignedAreas[receiver]! + cellArea;
+        moved += 1;
+        changed = true;
+      }
+      if (!changed) break;
+    }
+  }
+  return moved;
+}
+
+// Continent integrity (spec 4.4 step 7, M3 final finishing).
+// Initial plate boundaries used to cross continent interiors, so
+// divergence/convergence started inside continents (seed
+// 3009679196 step 0); on Earth most continents sit inside a plate.
+// After the plate assignment (including the step-6 connectivity
+// correction), each landmass (connected component of continental
+// crust cells) smaller than continentIntegrityMaxLandmassFraction
+// of the globe is, with probability continentIntegrity, moved
+// wholesale -- together with the oceanic cells within
+// continentIntegrityMarginKm of its edge -- onto P, the plate it
+// overlaps most (by area). Larger landmasses keep their internal
+// boundaries (supercontinent). The step-6 connectivity correction
+// is re-applied afterwards, so every plate stays a single
+// connected region; a moved landmass that is disconnected from
+// P's main component is merged as a whole into a neighbouring
+// plate by that correction, so it stays unified either way.
+// continentIntegrity = 0 returns before touching plateId or the
+// RNG, reproducing the pre-integrity result exactly. The RNG is
+// the dedicated deriveSeed(seed, 'plates-integrity') stream, so
+// this step does not perturb any other module's random sequence.
+// A landmass move that would erase a plate entirely is skipped
+// (the plate would have no cells left for its omega).
+export interface ContinentIntegrityStats {
+  landmasses: number;
+  eligibleLandmasses: number;
+  selectedLandmasses: number;
+  skippedErasingPlate: number;
+  movedCells: number;
+  rebalancedCells: number;
+}
+
+export function applyContinentIntegrity(
+  grid: SphereGrid,
+  plateId: Uint16Array,
+  plateCount: number,
+  crustType: Uint8Array,
+  targetFractions: Float32Array,
+  continentIntegrity: number,
+  radiusKm: number,
+  rng: Rng,
+): ContinentIntegrityStats {
+  const stats: ContinentIntegrityStats = {
+    landmasses: 0,
+    eligibleLandmasses: 0,
+    selectedLandmasses: 0,
+    skippedErasingPlate: 0,
+    movedCells: 0,
+    rebalancedCells: 0,
+  };
+  if (continentIntegrity <= 0) {
+    return stats;
+  }
+  const cellCount = grid.cellCount;
+  const totalArea = grid.areas.reduce((sum, area) => sum + area, 0);
+  const spacingKm = grid.meanSpacing * radiusKm;
+  const visited = new Uint8Array(cellCount);
+  const queue = new Uint32Array(cellCount);
+  const distanceKm = new Float32Array(cellCount);
+  const distanceStamp = new Int32Array(cellCount);
+  let distanceGeneration = 0;
+  const overlapArea = new Float64Array(plateCount);
+  const plateCellCounts = new Uint32Array(plateCount);
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    plateCellCounts[plateId[cell]!] =
+      plateCellCounts[plateId[cell]!]! + 1;
+  }
+
+  // Collect landmasses and decide selection against the original
+  // assignment first, so one landmass's move does not change
+  // another landmass's majority plate P.
+  interface LandmassMove {
+    cells: number[];
+    plate: number;
+  }
+  const moves: LandmassMove[] = [];
+  for (let start = 0; start < cellCount; start += 1) {
+    if (visited[start] !== 0 || crustType[start] !== CRUST_CONTINENTAL_CELL) {
+      continue;
+    }
+    let head = 0;
+    let tail = 0;
+    queue[tail] = start;
+    tail += 1;
+    visited[start] = 1;
+    overlapArea.fill(0);
+    let landmassArea = 0;
+    while (head < tail) {
+      const cell = queue[head]!;
+      head += 1;
+      landmassArea += grid.areas[cell]!;
+      overlapArea[plateId[cell]!] =
+        overlapArea[plateId[cell]!]! + grid.areas[cell]!;
+      for (
+        let edge = grid.neighborOffsets[cell]!;
+        edge < grid.neighborOffsets[cell + 1]!;
+        edge += 1
+      ) {
+        const neighbor = grid.neighborIndices[edge]!;
+        if (
+          visited[neighbor] === 0 &&
+          crustType[neighbor] === CRUST_CONTINENTAL_CELL
+        ) {
+          visited[neighbor] = 1;
+          queue[tail] = neighbor;
+          tail += 1;
+        }
+      }
+    }
+    stats.landmasses += 1;
+    if (
+      landmassArea / totalArea >=
+      PLATE_DEFAULTS.continentIntegrityMaxLandmassFraction
+    ) {
+      continue;
+    }
+    stats.eligibleLandmasses += 1;
+    if (rng.nextFloat() >= continentIntegrity) {
+      continue;
+    }
+    let plate = 0;
+    for (let candidate = 1; candidate < plateCount; candidate += 1) {
+      if (overlapArea[candidate]! > overlapArea[plate]!) {
+        plate = candidate;
+      }
+    }
+    moves.push({ cells: Array.from(queue.subarray(0, tail)), plate });
+    stats.selectedLandmasses += 1;
+  }
+
+  for (const move of moves) {
+    // Ocean margin: BFS outward from the landmass edge through
+    // oceanic cells only, up to the margin width (edge length
+    // approximated by the mean cell spacing).
+    distanceGeneration += 1;
+    const marginCells: number[] = [];
+    let head = 0;
+    let tail = 0;
+    for (const cell of move.cells) {
+      distanceStamp[cell] = distanceGeneration;
+      distanceKm[cell] = 0;
+      queue[tail] = cell;
+      tail += 1;
+    }
+    while (head < tail) {
+      const cell = queue[head]!;
+      head += 1;
+      const cellDistance = distanceKm[cell]!;
+      if (cellDistance >= PLATE_DEFAULTS.continentIntegrityMarginKm) {
+        continue;
+      }
+      for (
+        let edge = grid.neighborOffsets[cell]!;
+        edge < grid.neighborOffsets[cell + 1]!;
+        edge += 1
+      ) {
+        const neighbor = grid.neighborIndices[edge]!;
+        if (distanceStamp[neighbor] === distanceGeneration) continue;
+        if (crustType[neighbor] === CRUST_CONTINENTAL_CELL) continue;
+        const neighborDistance = cellDistance + spacingKm;
+        if (neighborDistance > PLATE_DEFAULTS.continentIntegrityMarginKm) {
+          continue;
+        }
+        distanceStamp[neighbor] = distanceGeneration;
+        distanceKm[neighbor] = neighborDistance;
+        queue[tail] = neighbor;
+        tail += 1;
+        marginCells.push(neighbor);
+      }
+    }
+
+    // Skip the move if it would erase a plate entirely.
+    const losses = new Uint32Array(plateCount);
+    for (const cell of move.cells) {
+      if (plateId[cell] !== move.plate) {
+        losses[plateId[cell]!] = losses[plateId[cell]!]! + 1;
+      }
+    }
+    for (const cell of marginCells) {
+      if (plateId[cell] !== move.plate) {
+        losses[plateId[cell]!] = losses[plateId[cell]!]! + 1;
+      }
+    }
+    let erasesPlate = false;
+    for (let plate = 0; plate < plateCount; plate += 1) {
+      if (losses[plate]! > 0 && losses[plate]! >= plateCellCounts[plate]!) {
+        erasesPlate = true;
+        break;
+      }
+    }
+    if (erasesPlate) {
+      stats.skippedErasingPlate += 1;
+      continue;
+    }
+    for (const cells of [move.cells, marginCells]) {
+      for (const cell of cells) {
+        if (plateId[cell] !== move.plate) {
+          plateCellCounts[plateId[cell]!] =
+            plateCellCounts[plateId[cell]!]! - 1;
+          plateCellCounts[move.plate] = plateCellCounts[move.plate]! + 1;
+          plateId[cell] = move.plate;
+          stats.movedCells += 1;
+        }
+      }
+    }
+  }
+
+  if (stats.movedCells > 0) {
+    // Re-apply the step-6 connectivity correction (4.4): moves may
+    // have split the plates they took cells from.
+    makeEveryPlateConnected(grid, plateId, plateCount);
+    // Rebalance plate areas toward their targets (acceptance:
+    // within +/-30%) by moving oceanic boundary cells only, so
+    // unified landmasses are never split again; then re-apply
+    // connectivity once more.
+    stats.rebalancedCells = rebalancePlateAreasOceanic(
+      grid,
+      plateId,
+      plateCount,
+      crustType,
+      targetFractions,
+    );
+    makeEveryPlateConnected(grid, plateId, plateCount);
+  }
+  return stats;
 }
 
 export function generatePlates(

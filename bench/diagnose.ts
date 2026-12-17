@@ -121,6 +121,23 @@
 //   This is an approximation: fragment identity is defined by its
 //   final cell set, so earlier merging/splitting of the same crust
 //   is not tracked.
+// M3 finishing columns (appended): continental roughness over
+// adjacent continental-continental cell pairs (each undirected edge
+// once): thickness/elevation absolute-difference mean and standard
+// deviation, fraction of pairs with thickness difference > 10 km
+// (elevation threshold 1515 m = 10 km * 0.1515 isostasy slope),
+// fraction of continental cells at the 70 km cap, and the
+// continental thickness histogram in 5 km bins (fractions of
+// continental cells; last bin is >= 70 km). Oceanic thickness
+// columns expose interpolation mixing (oceanic crust should be
+// 7 km except island-arc thickening). Continental gap-fill source
+// columns are cumulative counts by boundary category (see
+// SimDiagnostics); the plate-pair / thickness-histogram breakdown
+// is printed to stderr at the end so stdout stays CSV.
+// Experiment overrides (M3 finishing hypothesis tests, defaults are
+// production behaviour): --diffusion <km2/Myr>, --kernel
+// hop|continuous|multi, --field-thickening on|off, --idw-epsilon
+// <factor>, --transfer-fraction <0..1>.
 // On exception the CSV rows completed so far stay on stdout, the error
 // goes to stderr and the exit code is 1.
 
@@ -147,6 +164,17 @@ interface DiagnoseOptions {
   interval: number;
   filterEnabled: boolean;
   trackFragments: boolean;
+  diffusionKm2PerMyr: number | null;
+  kernelMode: number | null;
+  fieldThickeningEnabled: boolean | null;
+  idwEpsilonFactor: number | null;
+  transferFraction: number | null;
+  riftMinLengthKm: number | null;
+  riftZoneWidthKm: number | null;
+  diffusionRelaxation: number | null;
+  continentIntegrity: number | null;
+  gapCapMode: 'on' | 'off' | 'flat35';
+  gapOpeningDecayMyr: number | null;
 }
 
 function readOptions(args: string[]): DiagnoseOptions {
@@ -157,11 +185,49 @@ function readOptions(args: string[]): DiagnoseOptions {
     interval: 10,
     filterEnabled: true,
     trackFragments: false,
+    diffusionKm2PerMyr: null,
+    kernelMode: null,
+    fieldThickeningEnabled: null,
+    idwEpsilonFactor: null,
+    transferFraction: null,
+    riftMinLengthKm: null,
+    riftZoneWidthKm: null,
+    diffusionRelaxation: null,
+    continentIntegrity: null,
+    gapCapMode: 'on',
+    gapOpeningDecayMyr: null,
   };
   for (let index = 0; index < args.length; index += 1) {
     const key = args[index];
     if (key === '--track-fragments') {
       options.trackFragments = true;
+      continue;
+    }
+    if (key === '--gap-cap') {
+      const value = args[index + 1];
+      if (value !== 'on' && value !== 'off' && value !== 'flat35') {
+        throw new Error('Expected on, off or flat35 after --gap-cap');
+      }
+      options.gapCapMode = value;
+      index += 1;
+      continue;
+    }
+    if (key === '--kernel') {
+      const value = args[index + 1];
+      if (value === 'hop') options.kernelMode = 0;
+      else if (value === 'continuous') options.kernelMode = 1;
+      else if (value === 'multi') options.kernelMode = 2;
+      else throw new Error('Expected hop|continuous|multi after --kernel');
+      index += 1;
+      continue;
+    }
+    if (key === '--field-thickening') {
+      const value = args[index + 1];
+      if (value !== 'on' && value !== 'off') {
+        throw new Error('Expected on or off after --field-thickening');
+      }
+      options.fieldThickeningEnabled = value === 'on';
+      index += 1;
       continue;
     }
     if (key === '--filter') {
@@ -177,7 +243,15 @@ function readOptions(args: string[]): DiagnoseOptions {
       key !== '--n' &&
       key !== '--steps' &&
       key !== '--seed' &&
-      key !== '--interval'
+      key !== '--interval' &&
+      key !== '--diffusion' &&
+      key !== '--idw-epsilon' &&
+      key !== '--transfer-fraction' &&
+      key !== '--rift-min-length' &&
+      key !== '--rift-zone-width' &&
+      key !== '--diffusion-relaxation' &&
+      key !== '--continent-integrity' &&
+      key !== '--gap-opening-decay'
     ) {
       throw new Error(`Unknown diagnose argument: ${key}`);
     }
@@ -189,6 +263,14 @@ function readOptions(args: string[]): DiagnoseOptions {
     if (key === '--steps') options.steps = value;
     if (key === '--seed') options.seed = value;
     if (key === '--interval') options.interval = value;
+    if (key === '--diffusion') options.diffusionKm2PerMyr = value;
+    if (key === '--idw-epsilon') options.idwEpsilonFactor = value;
+    if (key === '--transfer-fraction') options.transferFraction = value;
+    if (key === '--rift-min-length') options.riftMinLengthKm = value;
+    if (key === '--rift-zone-width') options.riftZoneWidthKm = value;
+    if (key === '--diffusion-relaxation') options.diffusionRelaxation = value;
+    if (key === '--continent-integrity') options.continentIntegrity = value;
+    if (key === '--gap-opening-decay') options.gapOpeningDecayMyr = value;
     index += 1;
   }
   if (
@@ -322,13 +404,66 @@ const options = readOptions(process.argv.slice(2));
 const grid = createSphereGrid(options.n);
 const initial = generateInitialState(
   grid,
-  DEFAULT_INITIAL_GENERATION_CONFIG,
+  options.continentIntegrity === null
+    ? DEFAULT_INITIAL_GENERATION_CONFIG
+    : {
+        ...DEFAULT_INITIAL_GENERATION_CONFIG,
+        initial: {
+          ...DEFAULT_INITIAL_GENERATION_CONFIG.initial,
+          plates: {
+            ...DEFAULT_INITIAL_GENERATION_CONFIG.initial.plates,
+            continentIntegrity: options.continentIntegrity,
+          },
+        },
+      },
   options.seed,
 );
 const state = createSimState(
   initial,
   grid,
-  { majorityFilterEnabled: options.filterEnabled },
+  {
+    majorityFilterEnabled: options.filterEnabled,
+    ...(options.diffusionKm2PerMyr !== null
+      ? { crustDiffusionKm2PerMyr: options.diffusionKm2PerMyr }
+      : {}),
+    ...(options.kernelMode !== null
+      ? { convergenceKernelMode: options.kernelMode }
+      : {}),
+    ...(options.fieldThickeningEnabled !== null
+      ? { fieldConvergenceThickeningEnabled: options.fieldThickeningEnabled }
+      : {}),
+    ...(options.idwEpsilonFactor !== null
+      ? { idwEpsilonSpacingSquaredFactor: options.idwEpsilonFactor }
+      : {}),
+    ...(options.transferFraction !== null
+      ? { continentalThicknessTransferFraction: options.transferFraction }
+      : {}),
+    ...(options.riftMinLengthKm !== null
+      ? { riftMinDivergentBoundaryLengthKm: options.riftMinLengthKm }
+      : {}),
+    ...(options.riftZoneWidthKm !== null
+      ? { riftZoneWidthKm: options.riftZoneWidthKm }
+      : {}),
+    ...(options.diffusionRelaxation !== null
+      ? { crustDiffusionWritebackRelaxation: options.diffusionRelaxation }
+      : {}),
+    ...(options.gapCapMode === 'on'
+      ? {}
+      : options.gapCapMode === 'off'
+        ? {
+            gapContinentalReferenceThicknessKm: 1e9,
+            gapContinentalFallbackCapKm: 1e9,
+          }
+        : {
+            // Flat 35 km cap: opening scale so large the formula
+            // cap stays at the 35 km reference.
+            gapContinentalOpeningScaleKm: 1e9,
+            gapContinentalFallbackCapKm: 35,
+          }),
+    ...(options.gapOpeningDecayMyr !== null
+      ? { gapContinentalOpeningDecayMyr: options.gapOpeningDecayMyr }
+      : {}),
+  },
   options.seed,
 );
 
@@ -404,6 +539,13 @@ const counterColumns: readonly (readonly [string, string])[] = [
 ];
 const intervalCounters = new Float64Array(counterColumns.length);
 const cumulativeCounters = new Float64Array(counterColumns.length);
+const cumulativeGapByType = new Float64Array(5);
+const cumulativeGapCategoryDetail = new Float64Array(8);
+const cumulativeGapThicknessHist = new Float64Array(15);
+const cumulativeGapPlatePairs = new Float64Array(
+  state.plates.count * state.plates.count,
+);
+let cumulativeDiffusionVolumeDeltaKm3 = 0;
 let intervalFieldContToOcean = 0;
 let intervalFieldOceanToCont = 0;
 let cumulativeFieldContToOcean = 0;
@@ -508,6 +650,32 @@ const header = [
   'continental_field_age_positive_fraction',
   'isolated_lt10_fraction',
   ...fragmentColumns,
+  // M3 finishing roughness / oceanic-thickness / gap-source columns.
+  'cont_adjacent_pairs',
+  'cont_thickness_diff_mean_km',
+  'cont_thickness_diff_sd_km',
+  'cont_thickness_diff_gt10km_fraction',
+  'cont_elevation_diff_mean_m',
+  'cont_elevation_diff_sd_m',
+  'cont_elevation_diff_gt1515m_fraction',
+  'cont_cap70_cell_fraction',
+  ...Array.from({ length: 15 }, (_, bin) =>
+    bin < 14
+      ? `cont_thickness_hist_${bin * 5}_${bin * 5 + 5}km_fraction`
+      : 'cont_thickness_hist_ge70km_fraction',
+  ),
+  'oceanic_sample_thickness_max_km',
+  'oceanic_sample_thickness_ne7_fraction',
+  'oceanic_sample_thickness_mean_abs_dev7_km',
+  'oceanic_sample_thickness_gt8km_fraction',
+  'oceanic_field_thickness_max_km',
+  'oceanic_field_thickness_mean_abs_dev7_km',
+  'cont_gap_interior_cumulative',
+  'cont_gap_rift_divergent_cumulative',
+  'cont_gap_divergent_nonqualifying_cumulative',
+  'cont_gap_convergent_cumulative',
+  'cont_gap_other_boundary_cumulative',
+  'diffusion_volume_delta_km3_cumulative',
 ].join(',');
 console.log(header);
 
@@ -889,6 +1057,82 @@ function printRow(step: number): void {
     else if (type === BOUNDARY_DIVERGENT) segmentsDivergent += 1;
     else if (type === BOUNDARY_TRANSFORM) segmentsTransform += 1;
   }
+  // Continental roughness over adjacent continental pairs.
+  let contPairs = 0;
+  let thickDiffSum = 0;
+  let thickDiffSqSum = 0;
+  let thickDiffGt10 = 0;
+  let elevDiffSum = 0;
+  let elevDiffSqSum = 0;
+  let elevDiffGt1515 = 0;
+  let cap70Cells = 0;
+  const thicknessHist = new Float64Array(15);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (state.fields.crustType[cell] !== CRUST_CONTINENTAL) continue;
+    const thickness = state.fields.thickness[cell]!;
+    if (thickness >= 69.999) cap70Cells += 1;
+    const bin = Math.min(14, Math.floor(thickness / 5));
+    thicknessHist[bin] = thicknessHist[bin]! + 1;
+    for (
+      let edge = grid.neighborOffsets[cell]!;
+      edge < grid.neighborOffsets[cell + 1]!;
+      edge += 1
+    ) {
+      const neighbor = grid.neighborIndices[edge]!;
+      if (neighbor <= cell) continue;
+      if (state.fields.crustType[neighbor] !== CRUST_CONTINENTAL) continue;
+      contPairs += 1;
+      const thickDiff = Math.abs(thickness - state.fields.thickness[neighbor]!);
+      thickDiffSum += thickDiff;
+      thickDiffSqSum += thickDiff * thickDiff;
+      if (thickDiff > 10) thickDiffGt10 += 1;
+      const elevDiff = Math.abs(
+        state.fields.elevation[cell]! - state.fields.elevation[neighbor]!,
+      );
+      elevDiffSum += elevDiff;
+      elevDiffSqSum += elevDiff * elevDiff;
+      if (elevDiff > 1515) elevDiffGt1515 += 1;
+    }
+  }
+  const meanSd = (sum: number, sqSum: number, count: number) => {
+    if (count === 0) return ['', ''];
+    const mean = sum / count;
+    const variance = Math.max(0, sqSum / count - mean * mean);
+    return [mean.toFixed(4), Math.sqrt(variance).toFixed(4)];
+  };
+  const [thickDiffMean, thickDiffSd] = meanSd(
+    thickDiffSum,
+    thickDiffSqSum,
+    contPairs,
+  );
+  const [elevDiffMean, elevDiffSd] = meanSd(
+    elevDiffSum,
+    elevDiffSqSum,
+    contPairs,
+  );
+  let oceanicSampleMax = 0;
+  let oceanicSamples = 0;
+  let oceanicSampleNe7 = 0;
+  let oceanicSampleDevSum = 0;
+  let oceanicSampleGt8 = 0;
+  for (let index = 0; index < state.samples.aliveCount; index += 1) {
+    const sample = state.samples.aliveList[index]!;
+    if (state.samples.crustType[sample] !== CRUST_OCEANIC) continue;
+    oceanicSamples += 1;
+    const thickness = state.samples.thickness[sample]!;
+    if (thickness > oceanicSampleMax) oceanicSampleMax = thickness;
+    if (Math.abs(thickness - 7) > 0.01) oceanicSampleNe7 += 1;
+    oceanicSampleDevSum += Math.abs(thickness - 7);
+    if (thickness > 8) oceanicSampleGt8 += 1;
+  }
+  let oceanicFieldMax = 0;
+  let oceanicFieldAbsDevSum = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (state.fields.crustType[cell] !== CRUST_OCEANIC) continue;
+    const thickness = state.fields.thickness[cell]!;
+    if (thickness > oceanicFieldMax) oceanicFieldMax = thickness;
+    oceanicFieldAbsDevSum += Math.abs(thickness - 7);
+  }
   const row = [
     options.seed,
     options.n,
@@ -968,6 +1212,41 @@ function printRow(step: number): void {
       continentalFieldAgePositive,
       isolatedLt10Cells: components.isolatedLt10Cells,
     }),
+    contPairs,
+    thickDiffMean,
+    thickDiffSd,
+    contPairs === 0 ? '' : (thickDiffGt10 / contPairs).toFixed(6),
+    elevDiffMean,
+    elevDiffSd,
+    contPairs === 0 ? '' : (elevDiffGt1515 / contPairs).toFixed(6),
+    continental.cells === 0
+      ? ''
+      : (cap70Cells / continental.cells).toFixed(6),
+    ...Array.from(thicknessHist, (count) =>
+      continental.cells === 0
+        ? ''
+        : (count / continental.cells).toFixed(6),
+    ),
+    oceanicSampleMax.toFixed(3),
+    oceanicSamples === 0
+      ? ''
+      : (oceanicSampleNe7 / oceanicSamples).toFixed(6),
+    oceanicSamples === 0
+      ? '0'
+      : (oceanicSampleDevSum / oceanicSamples).toFixed(4),
+    oceanicSamples === 0
+      ? '0'
+      : (oceanicSampleGt8 / oceanicSamples).toFixed(6),
+    oceanicFieldMax.toFixed(3),
+    oceanicCells === 0
+      ? ''
+      : (oceanicFieldAbsDevSum / oceanicCells).toFixed(4),
+    cumulativeGapByType[0]!,
+    cumulativeGapByType[1]!,
+    cumulativeGapByType[2]!,
+    cumulativeGapByType[3]!,
+    cumulativeGapByType[4]!,
+    cumulativeDiffusionVolumeDeltaKm3.toFixed(1),
   ].join(',');
   console.log(row);
   intervalDeleted = 0;
@@ -1007,6 +1286,25 @@ try {
     cumulativeYoung += d.addedYoungGapSamples;
     cumulativeBand += d.addedDivergentBandSamples;
     cumulativeResample += d.resampleAddedSamples;
+    for (let index = 0; index < 5; index += 1) {
+      cumulativeGapByType[index] =
+        cumulativeGapByType[index]! + d.continentalGapByBoundaryType[index]!;
+    }
+    for (let index = 0; index < 8; index += 1) {
+      cumulativeGapCategoryDetail[index] =
+        cumulativeGapCategoryDetail[index]! +
+        d.continentalGapCategoryDetail[index]!;
+    }
+    for (let index = 0; index < 15; index += 1) {
+      cumulativeGapThicknessHist[index] =
+        cumulativeGapThicknessHist[index]! +
+        d.continentalGapThicknessHistogram[index]!;
+    }
+    for (let index = 0; index < cumulativeGapPlatePairs.length; index += 1) {
+      cumulativeGapPlatePairs[index] =
+        cumulativeGapPlatePairs[index]! + d.continentalGapPlatePairs[index]!;
+    }
+    cumulativeDiffusionVolumeDeltaKm3 += d.diffusionVolumeDeltaKm3;
     const diagnosticsRecord = d as unknown as Record<string, number>;
     for (let index = 0; index < counterColumns.length; index += 1) {
       const value = diagnosticsRecord[counterColumns[index]![1]]!;
@@ -1036,6 +1334,39 @@ try {
     }
     printRow(step);
   }
+  // Continental gap-fill source summary to stderr (stdout is CSV).
+  const pairEntries: { chosen: number; other: number; count: number }[] = [];
+  for (let chosen = 0; chosen < state.plates.count; chosen += 1) {
+    for (let other = 0; other < state.plates.count; other += 1) {
+      const count =
+        cumulativeGapPlatePairs[chosen * state.plates.count + other]!;
+      if (count > 0) pairEntries.push({ chosen, other, count });
+    }
+  }
+  pairEntries.sort((a, b) => b.count - a.count);
+  console.error(
+    `cont_gap_source by_type interior=${cumulativeGapByType[0]} ` +
+      `rift_divergent=${cumulativeGapByType[1]} ` +
+      `divergent_nonqualifying=${cumulativeGapByType[2]} ` +
+      `convergent=${cumulativeGapByType[3]} ` +
+      `other_boundary=${cumulativeGapByType[4]}`,
+  );
+  console.error(
+    'cont_gap_source category_detail interior/rift/divergent/' +
+      'convergent/transform/other_pair_active/no_segment/mixed = ' +
+      Array.from(cumulativeGapCategoryDetail).join('/'),
+  );
+  console.error(
+    'cont_gap_source thickness_hist_5km 0-5/.../65-70/>=70 = ' +
+      Array.from(cumulativeGapThicknessHist).join('/'),
+  );
+  console.error(
+    'cont_gap_source top_plate_pairs chosen->other:count = ' +
+      pairEntries
+        .slice(0, 10)
+        .map((entry) => `${entry.chosen}->${entry.other}:${entry.count}`)
+        .join(' '),
+  );
 } catch (error) {
   console.error(
     `diagnose failed at step ${state.step} (seed=${options.seed}, n=${options.n}): ${

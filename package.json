@@ -10,7 +10,8 @@
     "lint": "eslint .",
     "typecheck:core": "tsc -p tsconfig.core.json",
     "bench": "tsx bench/run.ts",
-    "diagnose": "tsx bench/diagnose.ts"
+    "diagnose": "tsx bench/diagnose.ts",
+    "diagnose:integrity": "tsx bench/continent-integrity.ts"
   },
   "dependencies": {
     "react": "^19.3.1",

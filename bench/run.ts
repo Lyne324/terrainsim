@@ -19,17 +19,39 @@ interface BenchmarkOptions {
   steps: number;
   seed: number;
   warmup: number;
+  kernelMode: number | null;
+  diffusionKm2PerMyr: number | null;
+  continentIntegrity: number | null;
 }
 
 function readOptions(args: string[]): BenchmarkOptions {
-  const options: BenchmarkOptions = { n: 7, steps: 100, seed: 1, warmup: 3 };
+  const options: BenchmarkOptions = {
+    n: 7,
+    steps: 100,
+    seed: 1,
+    warmup: 3,
+    kernelMode: null,
+    diffusionKm2PerMyr: null,
+    continentIntegrity: null,
+  };
   for (let index = 0; index < args.length; index += 1) {
     const key = args[index];
+    if (key === '--kernel') {
+      const value = args[index + 1];
+      if (value === 'hop') options.kernelMode = 0;
+      else if (value === 'continuous') options.kernelMode = 1;
+      else if (value === 'multi') options.kernelMode = 2;
+      else throw new Error('Expected hop|continuous|multi after --kernel');
+      index += 1;
+      continue;
+    }
     if (
       key !== '--n' &&
       key !== '--steps' &&
       key !== '--seed' &&
-      key !== '--warmup'
+      key !== '--warmup' &&
+      key !== '--diffusion' &&
+      key !== '--continent-integrity'
     ) {
       throw new Error(`Unknown benchmark argument: ${key}`);
     }
@@ -41,6 +63,8 @@ function readOptions(args: string[]): BenchmarkOptions {
     if (key === '--steps') options.steps = value;
     if (key === '--seed') options.seed = value;
     if (key === '--warmup') options.warmup = value;
+    if (key === '--diffusion') options.diffusionKm2PerMyr = value;
+    if (key === '--continent-integrity') options.continentIntegrity = value;
     index += 1;
   }
   if (
@@ -71,13 +95,36 @@ const gridGenerationMs = performance.now() - gridStart;
 const initialStart = performance.now();
 const initial = generateInitialState(
   grid,
-  DEFAULT_INITIAL_GENERATION_CONFIG,
+  options.continentIntegrity === null
+    ? DEFAULT_INITIAL_GENERATION_CONFIG
+    : {
+        ...DEFAULT_INITIAL_GENERATION_CONFIG,
+        initial: {
+          ...DEFAULT_INITIAL_GENERATION_CONFIG.initial,
+          plates: {
+            ...DEFAULT_INITIAL_GENERATION_CONFIG.initial.plates,
+            continentIntegrity: options.continentIntegrity,
+          },
+        },
+      },
   options.seed,
 );
 const initialGenerationMs = performance.now() - initialStart;
 
 const createStart = performance.now();
-const state = createSimState(initial, grid, {}, options.seed);
+const state = createSimState(
+  initial,
+  grid,
+  {
+    ...(options.kernelMode !== null
+      ? { convergenceKernelMode: options.kernelMode }
+      : {}),
+    ...(options.diffusionKm2PerMyr !== null
+      ? { crustDiffusionKm2PerMyr: options.diffusionKm2PerMyr }
+      : {}),
+  },
+  options.seed,
+);
 const createSimStateMs = performance.now() - createStart;
 
 for (let step = 0; step < options.warmup; step += 1) {
@@ -103,6 +150,7 @@ const targetBySection: Record<string, number | null> = {
   converge: null,
   age: null,
   resample: null,
+  diffuse: null,
   isostasy: targets.isostasy,
 };
 const sections = state.profiler.report().map((entry) => {

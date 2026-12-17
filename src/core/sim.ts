@@ -66,6 +66,11 @@ export interface SimulationProcessConfig {
   boundaryNormalSmoothingDepth: number;
   oceanicThicknessKm: number;
   riftOceanicThresholdKm: number;
+  riftZoneWidthKm: number;
+  gapContinentalReferenceThicknessKm: number;
+  gapContinentalOpeningScaleKm: number;
+  gapContinentalFallbackCapKm: number;
+  gapContinentalOpeningDecayMyr: number;
   riftOpeningFallbackSpacingFactor: number;
   collisionWidthKm: number;
   arcInnerKm: number;
@@ -89,6 +94,12 @@ export interface SimulationProcessConfig {
   gapContinentalNeighborFraction: number;
   continentalOwnershipWeightFactor: number;
   continentalThicknessTransferFraction: number;
+  crustDiffusionKm2PerMyr: number;
+  crustDiffusionStabilityLimit: number;
+  crustDiffusionWritebackRelaxation: number;
+  convergenceKernelMode: number;
+  arcKernelHalfWidthKm: number;
+  fieldConvergenceThickeningEnabled: boolean;
 }
 
 export const DEFAULT_SIMULATION_CONFIG: SimulationProcessConfig = {
@@ -214,6 +225,14 @@ export interface SimWorkBuffers {
   segmentComponentSize: Int32Array;
   segmentCount: number;
   cellDivergenceOpeningKm: Float32Array;
+  /**
+   * Cumulative divergent opening recorded at each world cell, km
+   * (M3 final finishing): every step, each divergent segment adds
+   * its opening to both endpoint cells. Used as the approximate
+   * cumulative opening w for the continental gap-fill thickness
+   * cap in fillGaps. Persistent across steps (never reset).
+   */
+  cellCumulativeOpeningKm: Float32Array;
   boundaryDistanceKm: Float32Array;
   nearestConvergentSegment: Int32Array;
   convergenceStamp: Int32Array;
@@ -238,6 +257,16 @@ export interface SimWorkBuffers {
   resampleNearestContinentalSample: number;
   resampleNearestContinentalDistSq: number;
   resampleFoundCount: number;
+  /** Per-cell thickness delta from lateral diffusion (work). */
+  diffusionDeltaKm: Float32Array;
+  /** Top convergent-segment candidates per cell, stride 4 (work). */
+  convergenceCandidates: Int32Array;
+  convergenceParent: Int32Array;
+  convergenceCandidateDistSq: Float32Array;
+  /** Precomputed arc thickening delta per cell, km (work). */
+  convergenceDeltaKm: Float32Array;
+  convergenceDeltaKind: Uint8Array;
+  convergenceDeltaUpperPlate: Int32Array;
 }
 
 export interface SimDiagnostics {
@@ -273,6 +302,8 @@ export interface SimDiagnostics {
   deletedContinentalOtherSamples: number;
   deletedOceanicOverlapSamples: number;
   riftOceanizedGapSamples: number;
+  /** Continental margin samples oceanized by rift thinning (6.3). */
+  riftMarginOceanizedSamples: number;
   /** Rift oceanizations with an adjacent divergent segment opening. */
   riftOceanizedDivergentSamples: number;
   /** Rift oceanizations using the fallback opening width. */
@@ -325,6 +356,36 @@ export interface SimDiagnostics {
    * rewritten continental -> oceanic).
    */
   resampleAddedOceanicOnContinentalFieldSamples: number;
+  // Continental gap-fill source breakdown (M3 finishing diagnosis),
+  // per step. Boundary categories, judged only from segments of
+  // the facing plate pair (chosen/other) incident to assigned
+  // neighbours of the gap cell: 0 interior/single facing plate,
+  // 1 qualifying rift (long divergent boundary), 2 divergent but
+  // not qualifying, 3 convergent, 4 other multi-plate boundary
+  // (transform same-pair segments, or no same-pair segment at
+  // all). Before the M3 final finishing the category used segments
+  // of ANY plate pair incident to the neighbours, so a convergent
+  // segment on the far side of a neighbour cell labelled the gap
+  // "convergent" even when the facing pair was diverging or
+  // transform; continentalGapCategoryDetail records that
+  // distinction: 0 interior, 1 qualifying rift, 2 divergent
+  // same-pair, 3 convergent same-pair, 4 transform same-pair,
+  // 5 no same-pair segment but another pair divergent/convergent
+  // segment incident to a neighbour (the old mislabelling),
+  // 6 no segment incident to any neighbour, 7 both divergent and
+  // convergent same-pair segments (curved boundary; counted as
+  // divergent in continentalGapByBoundaryType).
+  // Thickness histogram: 5 km bins at creation, bin k = [5k, 5k+5)
+  // km for k < 14, bin 14 = >= 70 km.
+  // Plate pairs are chosenPlate * plateCount + otherFacingPlate
+  // (other = the facing plate with most assigned neighbours besides
+  // the chosen one, or the chosen plate itself when single).
+  continentalGapByBoundaryType: Uint32Array;
+  continentalGapCategoryDetail: Uint32Array;
+  continentalGapThicknessHistogram: Uint32Array;
+  continentalGapPlatePairs: Uint32Array;
+  /** Field continental volume change from diffusion, km^3, per step. */
+  diffusionVolumeDeltaKm3: number;
 }
 
 export interface SimState {
@@ -356,6 +417,11 @@ function resolveConfig(
     'searchRadiusFactor',
     'oceanicThicknessKm',
     'riftOceanicThresholdKm',
+    'riftZoneWidthKm',
+    'gapContinentalReferenceThicknessKm',
+    'gapContinentalOpeningScaleKm',
+    'gapContinentalFallbackCapKm',
+    'gapContinentalOpeningDecayMyr',
     'collisionWidthKm',
     'arcOuterKm',
     'islandArcContinentalThresholdKm',
@@ -402,12 +468,27 @@ function resolveConfig(
     config.continentalOwnershipWeightFactor <= 0 ||
     !Number.isFinite(config.continentalThicknessTransferFraction) ||
     config.continentalThicknessTransferFraction < 0 ||
-    config.continentalThicknessTransferFraction > 1
+    config.continentalThicknessTransferFraction > 1 ||
+    !Number.isFinite(config.crustDiffusionKm2PerMyr) ||
+    config.crustDiffusionKm2PerMyr < 0 ||
+    !Number.isFinite(config.crustDiffusionStabilityLimit) ||
+    config.crustDiffusionStabilityLimit <= 0 ||
+    config.crustDiffusionStabilityLimit >= 1 ||
+    !Number.isInteger(config.convergenceKernelMode) ||
+    config.convergenceKernelMode < 0 ||
+    config.convergenceKernelMode > 2 ||
+    !Number.isFinite(config.arcKernelHalfWidthKm) ||
+    config.arcKernelHalfWidthKm <= 0
   ) {
     throw new RangeError('Invalid simulation process config value');
   }
   if (typeof config.majorityFilterEnabled !== 'boolean') {
     throw new RangeError('majorityFilterEnabled must be a boolean');
+  }
+  if (typeof config.fieldConvergenceThickeningEnabled !== 'boolean') {
+    throw new RangeError(
+      'fieldConvergenceThickeningEnabled must be a boolean',
+    );
   }
   if (
     !Number.isFinite(config.capacityForcedThinUsageRatio) ||
@@ -630,6 +711,7 @@ export function createSimState(
       segmentComponentSize: new Int32Array(edgeCount),
       segmentCount: 0,
       cellDivergenceOpeningKm: new Float32Array(cellCount),
+      cellCumulativeOpeningKm: new Float32Array(cellCount),
       boundaryDistanceKm: new Float32Array(cellCount),
       nearestConvergentSegment: new Int32Array(cellCount),
       convergenceStamp: new Int32Array(cellCount),
@@ -648,12 +730,19 @@ export function createSimState(
       flipCells: new Int32Array(cellCount),
       flipTargetPlate: new Int32Array(cellCount),
       flipSourceCell: new Int32Array(cellCount),
-      resampleSums: new Float64Array(7),
+      resampleSums: new Float64Array(9),
       resampleNearestSample: -1,
       resampleNearestDistSq: Infinity,
       resampleNearestContinentalSample: -1,
       resampleNearestContinentalDistSq: Infinity,
       resampleFoundCount: 0,
+      diffusionDeltaKm: new Float32Array(cellCount),
+      convergenceCandidates: new Int32Array(cellCount * 4),
+      convergenceParent: new Int32Array(cellCount),
+      convergenceCandidateDistSq: new Float32Array(cellCount * 4),
+      convergenceDeltaKm: new Float32Array(cellCount),
+      convergenceDeltaKind: new Uint8Array(cellCount),
+      convergenceDeltaUpperPlate: new Int32Array(cellCount),
     },
     diagnostics: {
       gapCells: 0,
@@ -671,6 +760,7 @@ export function createSimState(
       deletedContinentalOtherSamples: 0,
       deletedOceanicOverlapSamples: 0,
       riftOceanizedGapSamples: 0,
+      riftMarginOceanizedSamples: 0,
       riftOceanizedDivergentSamples: 0,
       riftOceanizedFallbackSamples: 0,
       addedContinentalGapSamples: 0,
@@ -696,6 +786,11 @@ export function createSimState(
       continentalThicknessTransferLossKm: 0,
       riftOceanizedThicknessKm: 0,
       resampleAddedOceanicOnContinentalFieldSamples: 0,
+      continentalGapByBoundaryType: new Uint32Array(5),
+      continentalGapCategoryDetail: new Uint32Array(8),
+      continentalGapThicknessHistogram: new Uint32Array(15),
+      continentalGapPlatePairs: new Uint32Array(plateCount * plateCount),
+      diffusionVolumeDeltaKm3: 0,
     },
   };
   for (let cell = 0; cell < cellCount; cell += 1) {
@@ -709,6 +804,9 @@ export function createSimState(
 
   updateRotationMatrices(state);
   classifyBoundary(state);
+  // The initial classification is display state, not a simulated
+  // step, so it must not count toward cumulative opening.
+  state.work.cellCumulativeOpeningKm.fill(0);
   buildConvergenceDistance(state);
   computeElevation(state);
   return state;
@@ -1114,6 +1212,7 @@ function assignCells(state: SimState): void {
     let continentalThicknessSum = 0;
     let oceanicWeightSum = 0;
     let oceanicAgeSum = 0;
+    let oceanicThicknessSum = 0;
     for (let c = 0; c < candidateCount; c += 1) {
       const sample = candidateIndices[c]!;
       const weight = 1 / (candidateDistSq[c]! + idwEpsilon);
@@ -1130,6 +1229,7 @@ function assignCells(state: SimState): void {
       if (samples.crustType[sample] === CRUST_OCEANIC) {
         oceanicWeightSum += weight;
         oceanicAgeSum += weight * samples.age[sample]!;
+        oceanicThicknessSum += weight * samples.thickness[sample]!;
       }
       volcanicSum += weight * samples.volcanic[sample]!;
       sedimentSum += weight * samples.sediment[sample]!;
@@ -1142,7 +1242,17 @@ function assignCells(state: SimState): void {
       fields.age[cell] = 0;
     } else {
       fields.crustType[cell] = samples.crustType[assignedSample]!;
-      fields.thickness[cell] = thicknessSum / weightSum;
+      // Oceanic field thickness comes from oceanic samples only:
+      // mixing continental thickness into the IDW made oceanic
+      // cells up to ~44 km thick in diagnosis (e.g. an age-163 Myr
+      // cell at 8.0 km). Island-arc oceanic samples above 7 km are
+      // the one legitimate exception and still contribute here.
+      fields.thickness[cell] =
+        fields.crustType[cell] === CRUST_OCEANIC
+          ? oceanicWeightSum > 0
+            ? oceanicThicknessSum / oceanicWeightSum
+            : config.oceanicThicknessKm
+          : thicknessSum / weightSum;
       fields.age[cell] =
         fields.crustType[cell] === CRUST_CONTINENTAL
           ? 0
@@ -1798,6 +1908,8 @@ function finalizeBoundarySegments(state: SimState, fromSegment = 0): void {
   // have no adjacency and fall back to their raw v_n, which is
   // sufficient for display of the newly filled gap boundary.
   if (fromSegment > 0) {
+    // Gap-edge segments are display-only this step; they enter the
+    // main classification (and cumulative opening) next step.
     finalizeSegmentRange(state, fromSegment);
     return;
   }
@@ -1867,6 +1979,19 @@ function finalizeBoundarySegments(state: SimState, fromSegment = 0): void {
   }
 
   finalizeSegmentRange(state, fromSegment);
+  // Cumulative opening w for the continental gap-fill cap (M3
+  // final finishing): add this step's largest divergent opening
+  // at each cell once, with exponential decay (see
+  // gapContinentalOpeningDecayMyr in defaults for why undecayed
+  // accumulation collapsed continental volume in diagnosis).
+  const openingDecay = Math.exp(
+    -state.config.dtMyr / state.config.gapContinentalOpeningDecayMyr,
+  );
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    work.cellCumulativeOpeningKm[cell] =
+      work.cellCumulativeOpeningKm[cell]! * openingDecay +
+      work.cellDivergenceOpeningKm[cell]!;
+  }
   labelDivergentComponents(state);
 }
 
@@ -2295,6 +2420,86 @@ function scanFacingBucket(
 // (f) Divergence: fill every gap cell with a new sample on the nearer
 // facing plate. Continental facing crust is stretched/thinned and
 // becomes oceanic below the rift threshold (assumptions in the report).
+// Rift margin thinning (spec 6.3, M3 finishing): continental crust
+// next to a long continuous divergent boundary between two
+// continental margins stretches by spacing / (spacing + opening)
+// each step and oceanizes below riftOceanicThresholdKm. Thinning
+// only the gap fill (the previous behaviour) never oceanized a
+// rift: the nearest margin sample stayed at full thickness, so
+// every gap fill restarted from ~38 km and stretched only to
+// ~31 km at n=5. The rift-length gate and the both-sides-
+// continental requirement keep fragment rings and oceanic
+// margins from eroding continents.
+function thinRiftMargins(state: SimState): void {
+  const { grid, fields, samples, work, config, diagnostics } = state;
+  const spacingKm = grid.meanSpacing * config.radiusKm;
+  // Reuse the diffusion delta buffer as per-cell rift opening
+  // scratch (diffusion refills it later in the step).
+  const openingByCell = work.diffusionDeltaKm;
+  openingByCell.fill(0);
+  let anyRift = false;
+  for (let segment = 0; segment < work.segmentCount; segment += 1) {
+    if (
+      work.segmentType[segment] !== BOUNDARY_DIVERGENT ||
+      work.segmentComponentSize[segment]! * spacingKm <
+        config.riftMinDivergentBoundaryLengthKm
+    ) {
+      continue;
+    }
+    const cellI = work.segmentCellI[segment]!;
+    const cellJ = work.segmentCellJ[segment]!;
+    if (
+      fields.crustType[cellI] !== CRUST_CONTINENTAL ||
+      fields.crustType[cellJ] !== CRUST_CONTINENTAL
+    ) {
+      continue;
+    }
+    const openingKm =
+      -work.segmentVnCmYr[segment]! * config.kmPerMyrPerCmYr * config.dtMyr;
+    if (openingKm <= 0) continue;
+    anyRift = true;
+    if (openingKm > openingByCell[cellI]!) openingByCell[cellI] = openingKm;
+    if (openingKm > openingByCell[cellJ]!) openingByCell[cellJ] = openingKm;
+  }
+  if (!anyRift) {
+    return;
+  }
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const openingKm = openingByCell[cell]!;
+    if (openingKm <= 0 || fields.crustType[cell] !== CRUST_CONTINENTAL) {
+      continue;
+    }
+    const stretched =
+      (fields.thickness[cell]! * config.riftZoneWidthKm) /
+      (config.riftZoneWidthKm + openingKm);
+    if (stretched >= config.riftOceanicThresholdKm) {
+      fields.thickness[cell] = stretched;
+    } else {
+      fields.crustType[cell] = CRUST_OCEANIC;
+      fields.thickness[cell] = config.oceanicThicknessKm;
+      fields.age[cell] = 0;
+    }
+  }
+  for (let index = 0; index < samples.aliveCount; index += 1) {
+    const sample = samples.aliveList[index]!;
+    if (samples.crustType[sample] !== CRUST_CONTINENTAL) continue;
+    const openingKm = openingByCell[samples.cell[sample]!]!;
+    if (openingKm <= 0) continue;
+    const stretched =
+      (samples.thickness[sample]! * config.riftZoneWidthKm) /
+      (config.riftZoneWidthKm + openingKm);
+    if (stretched >= config.riftOceanicThresholdKm) {
+      samples.thickness[sample] = stretched;
+    } else {
+      samples.crustType[sample] = CRUST_OCEANIC;
+      samples.thickness[sample] = config.oceanicThicknessKm;
+      samples.age[sample] = 0;
+      diagnostics.riftMarginOceanizedSamples += 1;
+      diagnostics.riftOceanizedThicknessKm += stretched;
+    }
+  }
+}
+
 function fillGaps(state: SimState): void {
   const { grid, samples, fields, work, config, diagnostics } = state;
   if (work.gapCellCount === 0) {
@@ -2470,6 +2675,7 @@ function fillGaps(state: SimState): void {
     let crustType = CRUST_OCEANIC;
     let thickness = config.oceanicThicknessKm;
     let age = state.rng.nextFloat() * config.dtMyr;
+    let qualifyingRift = false;
     let riftOceanized = false;
     let riftOceanizedThicknessKm = 0;
     let riftUsedFallbackOpening = false;
@@ -2483,16 +2689,27 @@ function fillGaps(state: SimState): void {
       // cells carry no divergent opening), halving continental
       // thickness at every continental-facing gap and oceanizing
       // margins and interiors regardless of divergence. A gap that
-      // does not qualify as rift is filled with unthinned
-      // continental crust, preserving the continent. (Stretching
-      // every continental gap fill halved thickness repeatedly and
-      // lost 21-43% of continental volume in diagnosis.)
+      // does not qualify as rift used to be filled with unthinned
+      // continental crust (stretching every continental gap fill
+      // halved thickness repeatedly and lost 21-43% of continental
+      // volume in diagnosis), but that created standard-or-thicker
+      // crust from nothing: 38-55 km gap samples were the majority
+      // at n=7 (M3 final finishing diagnosis). So every continental
+      // gap fill, qualifying rift or not, is now capped at
+      // min(interpolated, 35 * L0 / (L0 + w)) km, L0 = 300 km,
+      // where w is the cumulative opening recorded at the gap
+      // cell or its neighbours (cellCumulativeOpeningKm); with no
+      // recorded opening the fallback cap (30 km) applies. See
+      // gapContinentalReferenceThicknessKm in defaults.
       let openingKm = 0;
-      let qualifyingRift = false;
+      let cumulativeOpeningKm = work.cellCumulativeOpeningKm[gapCell]!;
       for (let edge = start; edge < end; edge += 1) {
         const neighbor = grid.neighborIndices[edge]!;
         if (work.cellDivergenceOpeningKm[neighbor]! > openingKm) {
           openingKm = work.cellDivergenceOpeningKm[neighbor]!;
+        }
+        if (work.cellCumulativeOpeningKm[neighbor]! > cumulativeOpeningKm) {
+          cumulativeOpeningKm = work.cellCumulativeOpeningKm[neighbor]!;
         }
         const segmentStart = work.segmentBucketOffsets[neighbor]!;
         const segmentEnd = work.segmentBucketOffsets[neighbor + 1]!;
@@ -2507,12 +2724,31 @@ function fillGaps(state: SimState): void {
           }
         }
       }
+      // w is the decayed cumulative opening recorded at the gap
+      // (0 when no divergent boundary has passed recently, so
+      // the cap is the 35 km reference). The fallback cap only
+      // applies when no opening has ever been recorded at the
+      // gap or its neighbours and no divergent segment faces it
+      // (w unavailable); diagnosis showed applying the 30 km
+      // fallback to every interior/convergent hole thinned
+      // recreated crust enough to collapse land area (mean
+      // thickness 27 km, land 2.9% at decay 5 Myr, n=6 seed 1).
+      const thicknessCapKm =
+        cumulativeOpeningKm > 0 || openingKm > 0
+          ? (config.gapContinentalReferenceThicknessKm *
+              config.gapContinentalOpeningScaleKm) /
+            (config.gapContinentalOpeningScaleKm + cumulativeOpeningKm)
+          : config.gapContinentalFallbackCapKm;
       if (qualifyingRift) {
         if (openingKm <= 0) {
           openingKm = spacingKm * config.riftOpeningFallbackSpacingFactor;
           riftUsedFallbackOpening = true;
         }
-        const stretched = (baseThickness * spacingKm) / (spacingKm + openingKm);
+        const stretched = Math.min(
+          (baseThickness * config.riftZoneWidthKm) /
+            (config.riftZoneWidthKm + openingKm),
+          thicknessCapKm,
+        );
         if (stretched >= config.riftOceanicThresholdKm) {
           crustType = CRUST_CONTINENTAL;
           thickness = stretched;
@@ -2522,8 +2758,13 @@ function fillGaps(state: SimState): void {
           riftOceanizedThicknessKm = stretched;
         }
       } else {
+        // Non-qualifying gaps (including divergent boundaries
+        // shorter than RIFT_MIN_BOUNDARY_LENGTH_KM) get the same
+        // cap, but stay continental even below the rift oceanic
+        // threshold: oceanizing them would reintroduce the margin
+        // erosion the rift-length gate exists to prevent.
         crustType = CRUST_CONTINENTAL;
-        thickness = baseThickness;
+        thickness = Math.min(baseThickness, thicknessCapKm);
         age = 0; // continental age stays 0
       }
     }
@@ -2558,6 +2799,104 @@ function fillGaps(state: SimState): void {
       } else {
         diagnostics.addedContinentalGapSamples += 1;
         diagnostics.addedContinentalGapThicknessKm += thickness;
+        // Source breakdown for the M3 finishing diagnosis:
+        // boundary category, creation-thickness histogram (5 km
+        // bins), and the plate pair. The category is judged only
+        // from segments of the facing pair (chosen/other) incident
+        // to assigned neighbours of the gap cell. The previous
+        // any-pair judgement labelled a gap "convergent" whenever
+        // any neighbour cell touched a convergent segment of any
+        // pair (e.g. on its far side), which is how 7,672 of
+        // 70,091 continental gap fills at n=7 landed in the
+        // convergent bucket although the facing pair was not
+        // converging there; detail bucket 5 counts exactly those
+        // mislabellings under the new judgement.
+        let otherPlate = plate;
+        let otherCount = -1;
+        for (let f = 0; f < facingCount; f += 1) {
+          if (f === chosen) continue;
+          let count = 0;
+          for (let edge = start; edge < end; edge += 1) {
+            const neighbor = grid.neighborIndices[edge]!;
+            if (
+              work.cellKind[neighbor] !== CELL_GAP &&
+              fields.plateId[neighbor] === work.facingPlates[f]
+            ) {
+              count += 1;
+            }
+          }
+          if (count > otherCount) {
+            otherCount = count;
+            otherPlate = work.facingPlates[f]!;
+          }
+        }
+        let category: number;
+        let detail: number;
+        if (facingCount < 2) {
+          category = 0;
+          detail = 0;
+        } else if (qualifyingRift) {
+          category = 1;
+          detail = 1;
+        } else {
+          let sameDivergent = false;
+          let sameConvergent = false;
+          let sameTransform = false;
+          let otherPairActive = false;
+          let anySegment = false;
+          for (let edge = start; edge < end; edge += 1) {
+            const neighbor = grid.neighborIndices[edge]!;
+            const segStart = work.segmentBucketOffsets[neighbor]!;
+            const segEnd = work.segmentBucketOffsets[neighbor + 1]!;
+            for (let slot = segStart; slot < segEnd; slot += 1) {
+              const segment = work.segmentBucketEntries[slot]!;
+              anySegment = true;
+              const segType = work.segmentType[segment]!;
+              const plateI = work.segmentPlateI[segment]!;
+              const plateJ = work.segmentPlateJ[segment]!;
+              const samePair =
+                (plateI === plate && plateJ === otherPlate) ||
+                (plateI === otherPlate && plateJ === plate);
+              if (samePair) {
+                if (segType === BOUNDARY_DIVERGENT) sameDivergent = true;
+                else if (segType === BOUNDARY_CONVERGENT) {
+                  sameConvergent = true;
+                } else sameTransform = true;
+              } else if (segType !== BOUNDARY_TRANSFORM) {
+                otherPairActive = true;
+              }
+            }
+          }
+          if (sameDivergent && sameConvergent) {
+            category = 2;
+            detail = 7;
+          } else if (sameDivergent) {
+            category = 2;
+            detail = 2;
+          } else if (sameConvergent) {
+            category = 3;
+            detail = 3;
+          } else if (sameTransform) {
+            category = 4;
+            detail = 4;
+          } else if (otherPairActive) {
+            category = 4;
+            detail = 5;
+          } else {
+            category = 4;
+            detail = anySegment ? 5 : 6;
+          }
+        }
+        diagnostics.continentalGapByBoundaryType[category] =
+          diagnostics.continentalGapByBoundaryType[category]! + 1;
+        diagnostics.continentalGapCategoryDetail[detail] =
+          diagnostics.continentalGapCategoryDetail[detail]! + 1;
+        const bin = Math.min(14, Math.floor(thickness / 5));
+        diagnostics.continentalGapThicknessHistogram[bin] =
+          diagnostics.continentalGapThicknessHistogram[bin]! + 1;
+        const pairIndex = plate * state.plates.count + otherPlate;
+        diagnostics.continentalGapPlatePairs[pairIndex] =
+          diagnostics.continentalGapPlatePairs[pairIndex]! + 1;
       }
       diagnostics.riftOceanizedThicknessKm += riftOceanizedThicknessKm;
       if (riftOceanized) {
@@ -2609,10 +2948,53 @@ function fillGaps(state: SimState): void {
   finalizeBoundarySegments(state, segmentCountBeforeGapEdges);
 }
 
-// Multi-source BFS distance (km) to the nearest convergent segment.
-// Boundary-row cells have distance 0 and each hop adds the mean cell
-// spacing (assumption: graph distance approximates surface distance;
-// this keeps the 150-300 km arc band populated at coarse n).
+// Smooth arc kernel (M3 finishing): raised-cosine-shaped polynomial
+// (1 - x^2)^2 on |x| < 1, x = (distance - centre) / halfWidth, so
+// no trig is needed in the hot path. Peak 1 at the band centre,
+// zero at centre +/- halfWidth (100-350 km with the defaults).
+function arcKernel(config: SimulationProcessConfig, distanceKm: number): number {
+  const centre = (config.arcInnerKm + config.arcOuterKm) / 2;
+  const x = (distanceKm - centre) / config.arcKernelHalfWidthKm;
+  if (x <= -1 || x >= 1) return 0;
+  const t = 1 - x * x;
+  return t * t;
+}
+
+function segmentChordDistanceKm(
+  state: SimState,
+  cell: number,
+  segment: number,
+): number {
+  const { grid, work, config } = state;
+  const cellOffset = cell * 3;
+  const segmentOffset = segment * 3;
+  const dx = grid.positions[cellOffset]! - work.segmentMidpoint[segmentOffset]!;
+  const dy =
+    grid.positions[cellOffset + 1]! - work.segmentMidpoint[segmentOffset + 1]!;
+  const dz =
+    grid.positions[cellOffset + 2]! - work.segmentMidpoint[segmentOffset + 2]!;
+  // Chord length approximates great-circle distance to <0.1% below
+  // 500 km and needs no trig (10.3 rule 5).
+  return Math.sqrt(dx * dx + dy * dy + dz * dz) * config.radiusKm;
+}
+
+// Multi-source BFS from convergent segments, then per-cell arc
+// thickening delta according to config.convergenceKernelMode:
+// 0 = hop distance + hard 150-300 km band (pre-finishing),
+// 1 = continuous chord distance to the nearest segment midpoint +
+//     smooth kernel,
+// 2 = inverse-distance weighted average of the contributions of
+//     the nearest few (<= 4) convergent segments, grouped by
+//     (kind, upper plate); the dominant group wins. Candidates are
+//     propagated along the BFS order (each cell merges its
+//     neighbours' candidates and its incident segments, keeping the
+//     four smallest chord distances), so no O(N^2) search happens.
+// Continental-continental collision thickening is NOT done here
+// (M3 repair 2): shortening is represented by the thickness
+// transfer when continental samples merge in deleteOverlapLosers,
+// and applying delta-T = T*d/W over the collision zone as well
+// would double-count it. Arc: +rate * v_n[cm/yr] km/Myr, kernel
+// shaped in modes 1-2.
 function buildConvergenceDistance(state: SimState): void {
   const { grid, work, config } = state;
   work.convergenceGeneration += 1;
@@ -2622,11 +3004,15 @@ function buildConvergenceDistance(state: SimState): void {
   }
   const generation = work.convergenceGeneration;
   const spacingKm = grid.meanSpacing * config.radiusKm;
-  const maxDistanceKm = Math.max(
-    config.collisionWidthKm,
-    config.arcOuterKm,
-    config.trenchWidthKm,
-  );
+  const arcReachKm =
+    config.convergenceKernelMode === 0
+      ? config.arcOuterKm
+      : (config.arcInnerKm + config.arcOuterKm) / 2 +
+        config.arcKernelHalfWidthKm +
+        spacingKm;
+  // Continental-continental thickening is transfer-based (no
+  // collision-zone delta), so the BFS only needs arc/trench reach.
+  const maxDistanceKm = Math.max(arcReachKm, config.trenchWidthKm);
   let head = 0;
   let tail = 0;
   for (let segment = 0; segment < work.segmentCount; segment += 1) {
@@ -2639,6 +3025,7 @@ function buildConvergenceDistance(state: SimState): void {
       if (work.convergenceStamp[cell] !== generation) {
         work.convergenceStamp[cell] = generation;
         work.boundaryDistanceKm[cell] = 0;
+        work.convergenceParent[cell] = -1;
         work.nearestConvergentSegment[cell] = segment;
         work.bfsQueue[tail] = cell;
         tail += 1;
@@ -2667,6 +3054,7 @@ function buildConvergenceDistance(state: SimState): void {
       ) {
         work.convergenceStamp[neighbor] = generation;
         work.boundaryDistanceKm[neighbor] = nextDistance;
+        work.convergenceParent[neighbor] = cell;
         work.nearestConvergentSegment[neighbor] =
           work.nearestConvergentSegment[cell]!;
         work.bfsQueue[tail] = neighbor;
@@ -2674,28 +3062,220 @@ function buildConvergenceDistance(state: SimState): void {
       }
     }
   }
+
+  // Per-cell arc delta. Unstamped cells keep stale values and are
+  // never read (converge checks the stamp).
+  if (config.convergenceKernelMode === 2) {
+    buildMultiSegmentArcDelta(state, tail, spacingKm);
+    return;
+  }
+  for (let index = 0; index < tail; index += 1) {
+    const cell = work.bfsQueue[index]!;
+    const segment = work.nearestConvergentSegment[cell]!;
+    const kind = work.segmentKind[segment]!;
+    work.convergenceDeltaKind[cell] = kind;
+    work.convergenceDeltaUpperPlate[cell] =
+      work.segmentUpperPlate[segment]!;
+    if (config.convergenceKernelMode === 1) {
+      work.boundaryDistanceKm[cell] = segmentChordDistanceKm(
+        state,
+        cell,
+        segment,
+      );
+    }
+    const distanceKm = work.boundaryDistanceKm[cell]!;
+    let delta = 0;
+    if (
+      kind === CONVERGENCE_OCEANIC_CONTINENTAL ||
+      kind === CONVERGENCE_OCEANIC_OCEANIC
+    ) {
+      const vn = work.segmentVnCmYr[segment]!;
+      if (config.convergenceKernelMode === 0) {
+        if (distanceKm >= config.arcInnerKm && distanceKm <= config.arcOuterKm) {
+          delta =
+            config.arcThickeningKmPerMyrPerCmYr * vn * config.dtMyr;
+        }
+      } else {
+        delta =
+          config.arcThickeningKmPerMyrPerCmYr *
+          vn *
+          config.dtMyr *
+          arcKernel(config, distanceKm);
+      }
+    }
+    work.convergenceDeltaKm[cell] = delta;
+  }
 }
 
-// Thickness increase for one sample/cell under its nearest convergent
-// segment. Continental-continental collision thickening is NOT done
-// here (M3 repair 2): shortening is represented by the thickness
-// transfer when continental samples merge in deleteOverlapLosers,
-// and applying delta-T = T*d/W over the collision zone as well
-// would double-count it. Arc: +rate * v_n[cm/yr] km/Myr inside the
-// 150-300 km band.
-function convergenceThickeningKm(
-  config: SimulationProcessConfig,
-  kind: number,
-  distanceKm: number,
-  vnCmYr: number,
-): number {
-  if (kind === CONVERGENCE_CONTINENTAL_CONTINENTAL) {
-    return 0;
+function buildMultiSegmentArcDelta(
+  state: SimState,
+  stampedCount: number,
+  spacingKm: number,
+): void {
+  const { grid, work, config } = state;
+  const candidates = work.convergenceCandidates;
+  const candidateDistSq = work.convergenceCandidateDistSq;
+  candidates.fill(-1);
+  const arcReachKm =
+    (config.arcInnerKm + config.arcOuterKm) / 2 +
+    config.arcKernelHalfWidthKm +
+    spacingKm;
+  const radiusSq = config.radiusKm * config.radiusKm;
+  const positions = grid.positions;
+  const midpoints = work.segmentMidpoint;
+  // Candidate sets are inherited along the BFS parent chain and
+  // topped up with segments incident to the cell, keeping the four
+  // smallest chord distances. (Merging every neighbour's set cost
+  // ~45 ms/step at n=7 in bench; the parent chain still carries
+  // the nearest few segments along the shortest boundary path.)
+  for (let index = 0; index < stampedCount; index += 1) {
+    const cell = work.bfsQueue[index]!;
+    if (work.boundaryDistanceKm[cell]! > arcReachKm) {
+      continue;
+    }
+    const base = cell * 4;
+    const cellOffset = cell * 3;
+    const cx = positions[cellOffset]!;
+    const cy = positions[cellOffset + 1]!;
+    const cz = positions[cellOffset + 2]!;
+    const parent = work.convergenceParent[cell]!;
+    if (parent >= 0) {
+      const parentBase = parent * 4;
+      for (let slot = 0; slot < 4; slot += 1) {
+        const segment = candidates[parentBase + slot]!;
+        if (segment < 0) continue;
+        const segmentOffset = segment * 3;
+        const dx = cx - midpoints[segmentOffset]!;
+        const dy = cy - midpoints[segmentOffset + 1]!;
+        const dz = cz - midpoints[segmentOffset + 2]!;
+        candidates[base + slot] = segment;
+        candidateDistSq[base + slot] =
+          (dx * dx + dy * dy + dz * dz) * radiusSq;
+      }
+    }
+    const segStart = work.segmentBucketOffsets[cell]!;
+    const segEnd = work.segmentBucketOffsets[cell + 1]!;
+    for (let bucketSlot = segStart; bucketSlot < segEnd; bucketSlot += 1) {
+      const segment = work.segmentBucketEntries[bucketSlot]!;
+      if (work.segmentKind[segment] === CONVERGENCE_NONE) continue;
+      let duplicate = false;
+      let worstSlot = -1;
+      let worstDistSq = -1;
+      for (let slot = 0; slot < 4; slot += 1) {
+        const existing = candidates[base + slot]!;
+        if (existing === segment) {
+          duplicate = true;
+          break;
+        }
+        if (existing < 0) {
+          worstSlot = slot;
+          worstDistSq = Infinity;
+          break;
+        }
+        if (candidateDistSq[base + slot]! > worstDistSq) {
+          worstDistSq = candidateDistSq[base + slot]!;
+          worstSlot = slot;
+        }
+      }
+      if (duplicate || worstSlot < 0) continue;
+      const segmentOffset = segment * 3;
+      const dx = cx - midpoints[segmentOffset]!;
+      const dy = cy - midpoints[segmentOffset + 1]!;
+      const dz = cz - midpoints[segmentOffset + 2]!;
+      const distSq = (dx * dx + dy * dy + dz * dz) * radiusSq;
+      if (distSq < worstDistSq) {
+        candidates[base + worstSlot] = segment;
+        candidateDistSq[base + worstSlot] = distSq;
+      }
+    }
   }
-  if (distanceKm < config.arcInnerKm || distanceKm > config.arcOuterKm) {
-    return 0;
+  const softeningSq = spacingKm * spacingKm;
+  const rate = config.arcThickeningKmPerMyrPerCmYr * config.dtMyr;
+  for (let index = 0; index < stampedCount; index += 1) {
+    const cell = work.bfsQueue[index]!;
+    const base = cell * 4;
+    // Weighted average over the candidate group of the nearest
+    // arc segment (same kind and upper plate); candidates of other
+    // groups are ignored, as with the old nearest-segment rule.
+    let nearestDistSq = Infinity;
+    let nearestSegment = -1;
+    let groupKind = CONVERGENCE_NONE;
+    let groupUpper = -1;
+    for (let slot = 0; slot < 4; slot += 1) {
+      const segment = candidates[base + slot]!;
+      if (segment < 0) continue;
+      const distSq = candidateDistSq[base + slot]!;
+      if (distSq < nearestDistSq) {
+        nearestDistSq = distSq;
+        nearestSegment = segment;
+      }
+      const kind = work.segmentKind[segment]!;
+      if (
+        groupKind === CONVERGENCE_NONE &&
+        (kind === CONVERGENCE_OCEANIC_CONTINENTAL ||
+          kind === CONVERGENCE_OCEANIC_OCEANIC)
+      ) {
+        groupKind = kind;
+        groupUpper = work.segmentUpperPlate[segment]!;
+      }
+    }
+    if (nearestSegment >= 0) {
+      work.nearestConvergentSegment[cell] = nearestSegment;
+      work.boundaryDistanceKm[cell] = Math.sqrt(nearestDistSq);
+    } else {
+      work.boundaryDistanceKm[cell] = segmentChordDistanceKm(
+        state,
+        cell,
+        work.nearestConvergentSegment[cell]!,
+      );
+    }
+    let delta = 0;
+    if (groupKind !== CONVERGENCE_NONE) {
+      // Re-pick the group from the nearest arc candidate so a
+      // closer segment of another group wins over a farther one.
+      let nearestArcDistSq = Infinity;
+      for (let slot = 0; slot < 4; slot += 1) {
+        const segment = candidates[base + slot]!;
+        if (segment < 0) continue;
+        const kind = work.segmentKind[segment]!;
+        if (
+          kind !== CONVERGENCE_OCEANIC_CONTINENTAL &&
+          kind !== CONVERGENCE_OCEANIC_OCEANIC
+        ) {
+          continue;
+        }
+        if (candidateDistSq[base + slot]! < nearestArcDistSq) {
+          nearestArcDistSq = candidateDistSq[base + slot]!;
+          groupKind = kind;
+          groupUpper = work.segmentUpperPlate[segment]!;
+        }
+      }
+      let weightSum = 0;
+      let deltaSum = 0;
+      for (let slot = 0; slot < 4; slot += 1) {
+        const segment = candidates[base + slot]!;
+        if (
+          segment < 0 ||
+          work.segmentKind[segment] !== groupKind ||
+          work.segmentUpperPlate[segment] !== groupUpper
+        ) {
+          continue;
+        }
+        const distSq = candidateDistSq[base + slot]!;
+        const weight = 1 / (distSq + softeningSq);
+        const contribution =
+          rate *
+          work.segmentVnCmYr[segment]! *
+          arcKernel(config, Math.sqrt(distSq));
+        weightSum += weight;
+        deltaSum += weight * contribution;
+      }
+      delta = weightSum > 0 ? deltaSum / weightSum : 0;
+    }
+    work.convergenceDeltaKm[cell] = delta;
+    work.convergenceDeltaKind[cell] = groupKind;
+    work.convergenceDeltaUpperPlate[cell] = groupUpper;
   }
-  return config.arcThickeningKmPerMyrPerCmYr * vnCmYr * config.dtMyr;
 }
 
 // (g) Convergence thickening. Samples are authoritative; world fields
@@ -2703,6 +3283,9 @@ function convergenceThickeningKm(
 // and display reflect the thickening (fields are re-derived from
 // samples at the next assign phase, so nothing double-counts).
 // Sediment accretion (30%) stays 0 until sediment arrives in M4.
+// Oceanic samples only thicken in the island-arc case
+// (oceanic-oceanic, upper plate); oceanic crust on the upper plate
+// of an oceanic-continental boundary stays 7 km (M3 finishing).
 function converge(state: SimState): void {
   const { grid, samples, fields, work, config } = state;
   buildConvergenceDistance(state);
@@ -2713,25 +3296,18 @@ function converge(state: SimState): void {
     if (work.convergenceStamp[cell] !== work.convergenceGeneration) {
       continue;
     }
-    const segment = work.nearestConvergentSegment[cell]!;
-    const kind = work.segmentKind[segment]!;
-    const plate = samples.plate[sample]!;
-    const eligible =
-      kind === CONVERGENCE_CONTINENTAL_CONTINENTAL
-        ? (plate === fields.plateId[work.segmentCellI[segment]!]! ||
-            plate === fields.plateId[work.segmentCellJ[segment]!]!) &&
-          samples.crustType[sample] === CRUST_CONTINENTAL
-        : plate === work.segmentUpperPlate[segment]!;
-    if (!eligible) {
+    const delta = work.convergenceDeltaKm[cell]!;
+    if (delta <= 0) {
       continue;
     }
-    const delta = convergenceThickeningKm(
-      config,
-      kind,
-      work.boundaryDistanceKm[cell]!,
-      work.segmentVnCmYr[segment]!,
-    );
-    if (delta <= 0) {
+    const kind = work.convergenceDeltaKind[cell]!;
+    if (samples.plate[sample] !== work.convergenceDeltaUpperPlate[cell]!) {
+      continue;
+    }
+    if (
+      samples.crustType[sample] === CRUST_OCEANIC &&
+      kind !== CONVERGENCE_OCEANIC_OCEANIC
+    ) {
       continue;
     }
     const thicknessBefore = samples.thickness[sample]!;
@@ -2758,29 +3334,25 @@ function converge(state: SimState): void {
     }
   }
 
+  if (!config.fieldConvergenceThickeningEnabled) {
+    return;
+  }
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     if (work.convergenceStamp[cell] !== work.convergenceGeneration) {
       continue;
     }
-    const segment = work.nearestConvergentSegment[cell]!;
-    const kind = work.segmentKind[segment]!;
-    const plate = fields.plateId[cell]!;
-    const eligible =
-      kind === CONVERGENCE_CONTINENTAL_CONTINENTAL
-        ? (plate === fields.plateId[work.segmentCellI[segment]!]! ||
-            plate === fields.plateId[work.segmentCellJ[segment]!]!) &&
-          fields.crustType[cell] === CRUST_CONTINENTAL
-        : plate === work.segmentUpperPlate[segment]!;
-    if (!eligible) {
+    const delta = work.convergenceDeltaKm[cell]!;
+    if (delta <= 0) {
       continue;
     }
-    const delta = convergenceThickeningKm(
-      config,
-      kind,
-      work.boundaryDistanceKm[cell]!,
-      work.segmentVnCmYr[segment]!,
-    );
-    if (delta <= 0) {
+    const kind = work.convergenceDeltaKind[cell]!;
+    if (fields.plateId[cell] !== work.convergenceDeltaUpperPlate[cell]!) {
+      continue;
+    }
+    if (
+      fields.crustType[cell] === CRUST_OCEANIC &&
+      kind !== CONVERGENCE_OCEANIC_OCEANIC
+    ) {
       continue;
     }
     fields.thickness[cell] = Math.min(
@@ -2873,6 +3445,11 @@ function considerResampleBucket(
       work.resampleSums[5] = work.resampleSums[5]! + weight;
       work.resampleSums[6] =
         work.resampleSums[6]! + weight * samples.age[sample]!;
+      work.resampleSums[7] =
+        work.resampleSums[7]! + weight * samples.thickness[sample]!;
+    } else {
+      work.resampleSums[8] =
+        work.resampleSums[8]! + weight * samples.thickness[sample]!;
     }
     if (
       distSq < work.resampleNearestDistSq ||
@@ -2897,7 +3474,7 @@ function considerResampleBucket(
 // (i) Sample redistribution: thin crowded cells, then add an
 // interpolated sample to cells holding no sample of the owning plate.
 function resample(state: SimState): void {
-  const { grid, samples, fields, work, diagnostics } = state;
+  const { grid, samples, fields, work, diagnostics, config } = state;
   buildBuckets(state);
   // Density control (M3 final repair): thin crowded cells down to
   // the density target first (threshold from config, then the
@@ -2909,11 +3486,7 @@ function resample(state: SimState): void {
     thinCrowdedCells(state);
   }
   if (samples.aliveCount > densityCeiling) {
-    thinCrowdedCells(
-      state,
-      state.config.capacityForcedThinThreshold,
-      densityCeiling,
-    );
+    thinCrowdedCells(state, config.capacityForcedThinThreshold, densityCeiling);
   }
 
   const startCell =
@@ -3015,10 +3588,22 @@ function resample(state: SimState): void {
       nearestSample >= 0
         ? samples.crustType[nearestSample]!
         : fields.crustType[cell]!;
+    // Crust-specific IDW thickness: interpolation must not mix
+    // continental thickness into oceanic additions (or vice versa).
+    // Oceanic additions therefore stay at 7 km unless nearby
+    // island-arc oceanic samples are genuinely thicker.
+    const continentalWeightSum = weightSum - work.resampleSums[5]!;
+    // Oceanic additions are exactly oceanicThicknessKm: inheriting
+    // island-arc thickness by interpolation would spread >7 km
+    // oceanic crust far outside the arc band.
     let thickness =
-      weightSum > 0
-        ? work.resampleSums[1]! / weightSum
-        : fields.thickness[cell]!;
+      crustType === CRUST_OCEANIC
+        ? config.oceanicThicknessKm
+        : continentalWeightSum > 0
+          ? work.resampleSums[8]! / continentalWeightSum
+          : weightSum > 0
+            ? work.resampleSums[1]! / weightSum
+            : fields.thickness[cell]!;
     // Interpolation never turns continental crust oceanic (M3
     // repair 2): a continental field cell keeps continental crust
     // when the owner plate has a continental sample in the search
@@ -3095,6 +3680,100 @@ function resample(state: SimState): void {
   }
 }
 
+// Effective explicit-diffusion coefficient alpha = D_eff * dt / h^2
+// with D_eff capped so alpha <= crustDiffusionStabilityLimit
+// (h = mean cell spacing in km). Exported for tests/diagnosis.
+export function crustDiffusionAlpha(state: SimState): number {
+  const { grid, config } = state;
+  const spacingKm = grid.meanSpacing * config.radiusKm;
+  const alpha =
+    (config.crustDiffusionKm2PerMyr * config.dtMyr) /
+    (spacingKm * spacingKm);
+  return Math.min(alpha, config.crustDiffusionStabilityLimit);
+}
+
+// Gravity-driven lateral diffusion of continental thickness within
+// a plate (M3 finishing). Pairwise exchange over each undirected
+// edge between continental cells of the same plate: the volume
+// transferred is alpha * sqrt(Ai * Aj) * (Tj - Ti) (A in sr), so
+// sum(thickness * area) over continental field cells is conserved
+// exactly (up to float rounding), whatever the cell areas. With
+// equal areas this is Ti += alpha * (Tj - Ti) per neighbour; alpha
+// <= 0.15 and degree <= 6 keeps the update a convex combination,
+// so thickness stays inside the neighbours' range and the 70 km
+// cap is never crossed by diffusion. The diffusion delta is added
+// to same-plate continental samples in the cell (adding, not
+// setting to the field value, so this step's transfer thickening
+// survives); protected continental samples of other plates in the
+// cell are untouched. Exported for tests.
+export function diffuseContinentalCrust(state: SimState): void {
+  const { grid, fields, samples, work, config, diagnostics } = state;
+  const alpha = crustDiffusionAlpha(state);
+  if (alpha <= 0) {
+    return;
+  }
+  const delta = work.diffusionDeltaKm;
+  delta.fill(0);
+  const radiusSq = config.radiusKm * config.radiusKm;
+  let volumeBeforeKm3 = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (fields.crustType[cell] !== CRUST_CONTINENTAL) continue;
+    volumeBeforeKm3 += fields.thickness[cell]! * grid.areas[cell]! * radiusSq;
+    const plate = fields.plateId[cell]!;
+    const thickness = fields.thickness[cell]!;
+    const area = grid.areas[cell]!;
+    const start = grid.neighborOffsets[cell]!;
+    const end = grid.neighborOffsets[cell + 1]!;
+    for (let edge = start; edge < end; edge += 1) {
+      const neighbor = grid.neighborIndices[edge]!;
+      if (neighbor <= cell) continue;
+      if (
+        fields.crustType[neighbor] !== CRUST_CONTINENTAL ||
+        fields.plateId[neighbor] !== plate
+      ) {
+        continue;
+      }
+      const neighborArea = grid.areas[neighbor]!;
+      const transfer =
+        alpha *
+        Math.sqrt(area * neighborArea) *
+        (fields.thickness[neighbor]! - thickness);
+      delta[cell] = delta[cell]! + transfer / area;
+      delta[neighbor] = delta[neighbor]! - transfer / neighborArea;
+    }
+  }
+  let volumeAfterKm3 = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (fields.crustType[cell] !== CRUST_CONTINENTAL) continue;
+    fields.thickness[cell] = fields.thickness[cell]! + delta[cell]!;
+    volumeAfterKm3 += fields.thickness[cell]! * grid.areas[cell]! * radiusSq;
+  }
+  diagnostics.diffusionVolumeDeltaKm3 += volumeAfterKm3 - volumeBeforeKm3;
+  for (let index = 0; index < samples.aliveCount; index += 1) {
+    const sample = samples.aliveList[index]!;
+    if (samples.crustType[sample] !== CRUST_CONTINENTAL) continue;
+    const cell = samples.cell[sample]!;
+    if (
+      fields.crustType[cell] === CRUST_CONTINENTAL &&
+      fields.plateId[cell] === samples.plate[sample]
+    ) {
+      // Add the diffusion delta and relax toward the diffused
+      // field value. Pure setting would erase this step's
+      // overlap-transfer thickening (the field was derived at
+      // assign time, before the transfer); delta-only write-back
+      // lets sample outliers persist. See defaults for the
+      // calibrated relaxation fraction.
+      const relaxed =
+        samples.thickness[sample]! +
+        delta[cell]! +
+        config.crustDiffusionWritebackRelaxation *
+          (fields.thickness[cell]! -
+            (samples.thickness[sample]! + delta[cell]!));
+      samples.thickness[sample] = relaxed;
+    }
+  }
+}
+
 // (j) Elevation from e_base (6.5) with trench deepening and one
 // smoothing pass over crust-transition cells. Volcanic/sediment are 0
 // until M4 but the 6.8 composition is already applied.
@@ -3158,7 +3837,7 @@ function computeElevation(state: SimState): void {
  * Advances the simulation by one step (config.dtMyr), mutating state
  * in place. Omega is fixed (no automatic change in M3). Sections are
  * profiled as rotate / assign / filter / boundary / diverge /
- * converge / age / resample / isostasy.
+ * converge / age / resample / diffuse / isostasy.
  */
 export function stepSimulation(state: SimState): void {
   const { profiler, config, diagnostics } = state;
@@ -3177,6 +3856,7 @@ export function stepSimulation(state: SimState): void {
   diagnostics.deletedContinentalOtherSamples = 0;
   diagnostics.deletedOceanicOverlapSamples = 0;
   diagnostics.riftOceanizedGapSamples = 0;
+  diagnostics.riftMarginOceanizedSamples = 0;
   diagnostics.riftOceanizedDivergentSamples = 0;
   diagnostics.riftOceanizedFallbackSamples = 0;
   diagnostics.addedContinentalGapSamples = 0;
@@ -3202,6 +3882,11 @@ export function stepSimulation(state: SimState): void {
   diagnostics.continentalThicknessTransferLossKm = 0;
   diagnostics.riftOceanizedThicknessKm = 0;
   diagnostics.resampleAddedOceanicOnContinentalFieldSamples = 0;
+  diagnostics.continentalGapByBoundaryType.fill(0);
+  diagnostics.continentalGapCategoryDetail.fill(0);
+  diagnostics.continentalGapThicknessHistogram.fill(0);
+  diagnostics.continentalGapPlatePairs.fill(0);
+  diagnostics.diffusionVolumeDeltaKm3 = 0;
   state.step += 1;
   state.timeMyr += config.dtMyr;
 
@@ -3227,6 +3912,7 @@ export function stepSimulation(state: SimState): void {
   profiler.end('boundary');
 
   profiler.begin('diverge');
+  thinRiftMargins(state);
   fillGaps(state);
   profiler.end('diverge');
 
@@ -3246,6 +3932,10 @@ export function stepSimulation(state: SimState): void {
     resample(state);
   }
   profiler.end('resample');
+
+  profiler.begin('diffuse');
+  diffuseContinentalCrust(state);
+  profiler.end('diffuse');
 
   profiler.begin('isostasy');
   computeElevation(state);

@@ -23,6 +23,14 @@ export const SIMULATION_DEFAULTS = {
   subdivision: 7,
 } as const;
 
+// 暫定: 1000 kmにすると大陸が侵食される。M5のリフトイベント(5.4)で
+// 置き換える予定。大陸リフトの薄化・海洋化を、長さこの値以上の連続
+// 発散境界に限る条件 (spec 6.3)。M3 finishing diagnosis: at 1000 km
+// ordinary continental-continental divergent boundaries kept
+// re-qualifying and eroded continental area to 15.5% / volume -50.6%
+// (n=6 seed 1, 300 steps); 3000 km kept area 30.0% / volume +1.7%.
+export const RIFT_MIN_BOUNDARY_LENGTH_KM = 3000;
+
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
 export const SIMULATION_PROCESS_DEFAULTS = {
@@ -50,6 +58,59 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   oceanicThicknessKm: 7,
   // Continental rift crust thinner than this becomes oceanic (6.3).
   riftOceanicThresholdKm: 15,
+  // Width of the continental rift stretching zone, km (6.3):
+  // margin crust thins by W / (W + opening) per step
+  // (thinRiftMargins). Using the cell spacing as W thinned n=6
+  // margins by up to ~47% per step; W=350 km with the 3000 km
+  // rift-length gate below oceanizes a 38 km margin within
+  // 20 Myr at 5 cm/yr relative opening (rift test) while keeping
+  // normal-run continental area/volume in range (M3 finishing:
+  // n=6 seed 1, 300 steps, area 30.0% and volume +1.7% with the
+  // gate at 3000 km, versus area 15.5% / volume -50.6% at
+  // 1000 km, where ordinary continental-continental divergent
+  // boundaries kept re-qualifying and ate the margins).
+  riftZoneWidthKm: 350,
+  // Continental gap-fill thickness cap (M3 final finishing, spec
+  // 6.3): a continental sample created in a gap is at most
+  // min(interpolated, reference * L0 / (L0 + w)) km thick, where w
+  // is the cumulative opening at that position (approximated per
+  // world cell in src/core/sim.ts) and L0 is the opening scale.
+  // Diagnosis before the cap (n=7 seed 3667268088, 300 steps):
+  // 25,692 of 70,091 continental gap samples were created 38-45 km
+  // thick and 30,761 at 45-55 km, i.e. thicker than the 35 km
+  // standard crust was being created from nothing, and gap
+  // generation reached +145% of the initial continental volume
+  // (n=6 seed 1). When no opening has been recorded at the gap
+  // (interior hole, convergent/transform neighbourhood), the
+  // fallback cap applies instead.
+  gapContinentalReferenceThicknessKm: 35,
+  gapContinentalOpeningScaleKm: 300,
+  gapContinentalFallbackCapKm: 30,
+  // Decay time of the recorded cumulative opening, Myr. Without
+  // decay a world cell keeps accumulating opening every step a
+  // divergent boundary passes over it (boundaries move slowly in
+  // the world frame), w reached ~750 km typical, the cap fell to
+  // ~10 km, and continental volume collapsed -46% over 300 steps
+  // (n=6 seed 1, integrity 0) because gap fills are mostly
+  // recreation of existing crust at sample-density holes, not
+  // new rift crust: 18,054 continental gap samples over 300
+  // steps against ~12,300 continental cells. Calibration at
+  // n=6 seed 1, integrity 0, 300 steps (gap generation as % of
+  // initial continental volume / volume change / land area):
+  // no cap 145% / +6.1% / 20.8%, flat 35 km cap 138% / +2.1% /
+  // 19.6%, decay 0.5 Myr 114% / -10.5% / 5.4%, decay 1 Myr
+  // 110% / -12.5% / 4.7%, decay 5 Myr 87% / -24.3% / 2.9%,
+  // decay 20 Myr 61% / -37.6% / 1.9%. Thinner gap crust feeds
+  // back through diffusion write-back and lowers the whole
+  // continental mean thickness, so generation <= 60% and land
+  // preservation are incompatible at integrity 0 under the
+  // current recreation rate; with continentIntegrity 0.8 the
+  // gap count itself falls (18,054 -> 4,203 at n=6 seed 1) and
+  // generation is ~10% even with this mild decay. 1 Myr is the
+  // compromise that keeps the formula active at divergent
+  // boundaries without the worst collapse; see the M3 final
+  // finishing report for the full tradeoff table.
+  gapContinentalOpeningDecayMyr: 1,
   // Fallback rift opening width, as a multiple of the mean cell spacing,
   // when no divergent segment is adjacent to a gap cell (assumption).
   riftOpeningFallbackSpacingFactor: 1,
@@ -95,8 +156,9 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // low-density gap facing continental crust thinned it by half and
   // repeatedly oceanized continent margins/interiors. Genuine
   // divergent boundaries are thousands of km long; isolated-fragment
-  // boundary rings are far shorter at n=5-7.
-  riftMinDivergentBoundaryLengthKm: 1000,
+  // boundary rings are far shorter at n=5-7. The value lives in
+  // RIFT_MIN_BOUNDARY_LENGTH_KM above (see its comment).
+  riftMinDivergentBoundaryLengthKm: RIFT_MIN_BOUNDARY_LENGTH_KM,
   // Majority filter (M3 repair 2 insurance): isolated plateId
   // components smaller than this fraction of all cells (0.1%) may be
   // reassigned to a majority neighbour plate when at most
@@ -139,6 +201,48 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // and brought volume to +3/+2% on seeds 1-2 (-22% on seed 3,
   // where continental area also fell most).
   continentalThicknessTransferFraction: 0.25,
+  // M3 finishing: gravity-driven lateral diffusion of continental
+  // thickness within a plate, km^2/Myr. The explicit update caps
+  // the effective coefficient so D*dt/h^2 stays below the stability
+  // limit (h = mean cell spacing in km); see diffuseContinentalCrust
+  // in src/core/sim.ts. Diagnosis of the 1-cell thickness noise is
+  // in bench/diagnose.ts (roughness columns). Calibrated to 150
+  // (the provisional value was 300): at n=6/300 steps D=300 already
+  // suppresses roughness to 0.31% of adjacent pairs differing by
+  // >10 km, but continental volume (plus cap truncation) fell
+  // -11.9% on seed 1, outside the +/-10% acceptance band, because
+  // spreading the collision-thickened crust removes the cap
+  // truncation that used to offset transfer loss. D=150 gives
+  // roughness 0.44-0.89% and volume -6.0/-8.5/-7.2% on seeds 1-3.
+  crustDiffusionKm2PerMyr: 150,
+  crustDiffusionStabilityLimit: 0.15,
+  // Sample write-back relaxation: sample += delta + r * (field -
+  // sample) after diffusion. r=1 (set to field) erases the same
+  // step's overlap-transfer thickening, which the field does not
+  // yet reflect; r=0 (delta only) preserves transfer but lets
+  // sample outliers persist (roughness 2.2-3.6% and volume
+  // +7 to +22% at n=6/300 steps). r=0.75 measured roughness
+  // 0.57-0.74% and volume +6.1/+7.0/+7.5% on seeds 1-3, while
+  // r=1 gave roughness 0.33-0.55% but erased collision
+  // thickening in the n=5 scenario test. See
+  // diffuseContinentalCrust.
+  crustDiffusionWritebackRelaxation: 0.75,
+  // Convergence thickening kernel (M3 finishing): 0 = BFS hop
+  // distance to the nearest convergent segment with a hard
+  // 150-300 km arc band (pre-finishing behaviour, kept for the
+  // hypothesis experiments in bench/diagnose.ts), 1 = continuous
+  // chord distance to the nearest segment midpoint with a smooth
+  // raised-cosine kernel, 2 = weighted average over the nearest
+  // few convergent segments (production).
+  convergenceKernelMode: 2,
+  // Half-width of the raised-cosine arc kernel, km, centred on
+  // (arcInnerKm + arcOuterKm) / 2 = 225 km, so support is
+  // 100-350 km and the peak rate matches the old band rate.
+  arcKernelHalfWidthKm: 125,
+  // Parallel world-field arc thickening in converge(). Default on
+  // (production); off exists only for the hypothesis-(a) experiment
+  // in bench/diagnose.ts --field-thickening off.
+  fieldConvergenceThickeningEnabled: true,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).
@@ -183,6 +287,13 @@ export const INITIAL_GENERATION_DEFAULTS = {
     sizeVariation: 0.8,
     minFraction: 0.005,
     maxFraction: 0.25,
+    // Continent integrity (spec 4.4 step 7, M3 final finishing):
+    // probability that a landmass smaller than 10% of the globe is
+    // moved wholesale (plus a 300 km ocean margin) onto the plate
+    // it overlaps most, so initial plate boundaries avoid crossing
+    // continent interiors. 0 reproduces the pre-integrity result
+    // exactly.
+    continentIntegrity: 0.8,
   },
   motion: {
     minSpeedCmYr: 1,
@@ -237,6 +348,23 @@ export const INITIAL_GENERATION_DEFAULTS = {
     domainWarpAmplitudeKm: 300,
     domainWarpFrequency: 2,
     unassignedPlateId: 65_535,
+    // Continent-integrity step (4.4 step 7): landmasses below this
+    // fraction of the globe may be unified onto one plate; larger
+    // ones keep internal boundaries (supercontinent). The ocean
+    // margin moved with the landmass is this wide, km.
+    continentIntegrityMaxLandmassFraction: 0.1,
+    continentIntegrityMarginKm: 300,
+    // After integrity moves, plate areas are rebalanced toward
+    // their targets by moving oceanic boundary cells only (never
+    // continental cells, so unified landmasses stay unified):
+    // undersized plates below the correction target steal from
+    // neighbours that stay above the minimum ratio. Diagnosis
+    // without rebalancing (10 seeds, n=6/7, integrity 0.8): plate
+    // fill ratios reached 0.15-1.87 of target, far outside the
+    // +/-30% acceptance band.
+    continentIntegrityAreaMinimumRatio: 0.7,
+    continentIntegrityAreaCorrectionTargetRatio: 1,
+    continentIntegrityAreaCorrectionPasses: 64,
     minimumAcceptedAreaRatio: 0.8,
     areaCorrectionTargetRatio: 0.9,
     maximumAreaCorrectionPasses: 8,
@@ -290,6 +418,7 @@ export const PARAMETER_RANGES = {
   plateMinFraction: { min: 0.005, max: 0.05 },
   plateMaxFraction: { min: 0.05, max: 0.5 },
   plateSpeed: { min: 1, max: 10 },
+  continentIntegrity: { min: 0, max: 1 },
 } as const;
 
 export const DEFAULTS = {

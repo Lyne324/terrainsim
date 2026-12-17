@@ -4,7 +4,7 @@ import { createRng, deriveSeed } from '../rng.ts';
 import type { SphereGrid } from '../grid.ts';
 import { generateCrust } from './crust.ts';
 import { generateMotion } from './motion.ts';
-import { generatePlates } from './plates.ts';
+import { applyContinentIntegrity, generatePlates } from './plates.ts';
 import type {
   GeneratedInitialState,
   InitialGenerationConfig,
@@ -24,7 +24,11 @@ export {
   poleToOmega,
   surfaceSpeedCmYr,
 } from './motion.ts';
-export { generatePlates } from './plates.ts';
+export {
+  applyContinentIntegrity,
+  generatePlates,
+  type ContinentIntegrityStats,
+} from './plates.ts';
 
 export const DEFAULT_INITIAL_GENERATION_CONFIG: InitialGenerationConfig = {
   planet: {
@@ -64,6 +68,20 @@ export function generateInitialState(
       radiusKm,
     },
     createRng(deriveSeed(seed, 'plates')),
+  );
+  // Spec 4.4 step 7: unify small landmasses onto one plate.
+  // continentIntegrity = 0 leaves plateId untouched (exact
+  // pre-integrity result); the dedicated RNG stream keeps every
+  // other module's sequence unchanged either way.
+  applyContinentIntegrity(
+    grid,
+    plates.plateId,
+    plates.plateCount,
+    crust.crustType,
+    plates.targetFractions,
+    config.initial.plates.continentIntegrity,
+    radiusKm,
+    createRng(deriveSeed(seed, 'plates-integrity')),
   );
   const omega0 = generateMotion(
     plates.plateCount,

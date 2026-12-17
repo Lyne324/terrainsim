@@ -12,6 +12,13 @@ export interface PlateGenerationParams {
   sizeVariation: number;
   minFraction: number;
   maxFraction: number;
+  /**
+   * Continent integrity (spec 4.4 step 7), 0-1: probability that
+   * a landmass below 10% of the globe is unified onto the plate
+   * it overlaps most (plus a 300 km ocean margin). 0 = off,
+   * reproducing the pre-integrity plate shapes exactly.
+   */
+  continentIntegrity: number;
   radiusKm: number;
 }
 

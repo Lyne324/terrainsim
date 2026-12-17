@@ -207,6 +207,9 @@ export default function App() {
   const [plateMaxFraction, setPlateMaxFraction] = useState(
     INITIAL_CONFIG.initial.plates.maxFraction,
   );
+  const [continentIntegrity, setContinentIntegrity] = useState(
+    INITIAL_CONFIG.initial.plates.continentIntegrity,
+  );
   const [minSpeedCmYr, setMinSpeedCmYr] = useState(
     INITIAL_CONFIG.initial.motion.minSpeedCmYr,
   );
@@ -433,6 +436,7 @@ export default function App() {
           sizeVariation: plateVariation,
           minFraction: plateMinFraction,
           maxFraction: plateMaxFraction,
+          continentIntegrity,
         },
         { minSpeedCmYr, maxSpeedCmYr },
       ),
@@ -636,6 +640,15 @@ export default function App() {
                   step={0.005}
                   value={plateMinFraction}
                   onChange={setPlateMinFraction}
+                />
+                <Slider
+                  label="大陸の一体性"
+                  min={PARAMETER_RANGES.continentIntegrity.min}
+                  max={PARAMETER_RANGES.continentIntegrity.max}
+                  step={0.05}
+                  value={continentIntegrity}
+                  formatValue={(value) => `${Math.round(value * 100)}%`}
+                  onChange={setContinentIntegrity}
                 />
                 <Slider
                   label="最大面積比"
