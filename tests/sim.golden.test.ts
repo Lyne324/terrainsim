@@ -1,0 +1,124 @@
+// Golden hashes pinning the exact simulation output before the
+// src/core/sim.ts module split (refactoring must not change
+// behaviour). If a hash changes, the behaviour changed: find and
+// fix the cause instead of updating the expected values.
+//
+// Each case runs n=5, 50 steps, with continentIntegrity 0 and
+// the default, for three seeds. The hash is FNV-1a 64-bit over
+// the raw bytes of the world fields (elevation, plateId,
+// crustType, thickness, age, volcanic, sediment, boundaryType)
+// and, in alive-list order, each alive sample's local position,
+// plate, crustType, thickness and age.
+
+import { describe, expect, it } from 'vitest';
+import { createSphereGrid } from '../src/core/grid.ts';
+import {
+  DEFAULT_INITIAL_GENERATION_CONFIG,
+  generateInitialState,
+  type InitialGenerationConfig,
+} from '../src/core/init/index.ts';
+import {
+  createSimState,
+  stepSimulation,
+  type SimState,
+} from '../src/core/sim.ts';
+
+const FNV_OFFSET = 14695981039346656037n;
+const FNV_PRIME = 1099511628211n;
+const MASK_64 = (1n << 64n) - 1n;
+
+function hashBytes(hash: bigint, bytes: Uint8Array): bigint {
+  let result = hash;
+  for (let index = 0; index < bytes.length; index += 1) {
+    result ^= BigInt(bytes[index]!);
+    result = (result * FNV_PRIME) & MASK_64;
+  }
+  return result;
+}
+
+function hashArray(hash: bigint, array: ArrayBufferView): bigint {
+  return hashBytes(
+    hash,
+    new Uint8Array(array.buffer, array.byteOffset, array.byteLength),
+  );
+}
+
+const scratch = new DataView(new ArrayBuffer(8));
+
+function hashUint32(hash: bigint, value: number): bigint {
+  scratch.setUint32(0, value);
+  return hashBytes(hash, new Uint8Array(scratch.buffer, 0, 4));
+}
+
+function hashFloat32(hash: bigint, value: number): bigint {
+  scratch.setFloat32(0, value);
+  return hashBytes(hash, new Uint8Array(scratch.buffer, 0, 4));
+}
+
+function hashState(state: SimState): string {
+  const { fields, samples } = state;
+  let hash = FNV_OFFSET;
+  hash = hashArray(hash, fields.elevation);
+  hash = hashArray(hash, fields.plateId);
+  hash = hashArray(hash, fields.crustType);
+  hash = hashArray(hash, fields.thickness);
+  hash = hashArray(hash, fields.age);
+  hash = hashArray(hash, fields.volcanic);
+  hash = hashArray(hash, fields.sediment);
+  hash = hashArray(hash, fields.boundaryType);
+  hash = hashUint32(hash, samples.aliveCount);
+  for (let index = 0; index < samples.aliveCount; index += 1) {
+    const sample = samples.aliveList[index]!;
+    hash = hashArray(hash, samples.local.subarray(sample * 3, sample * 3 + 3));
+    hash = hashUint32(hash, samples.plate[sample]!);
+    hash = hashUint32(hash, samples.crustType[sample]!);
+    hash = hashFloat32(hash, samples.thickness[sample]!);
+    hash = hashFloat32(hash, samples.age[sample]!);
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function configWithIntegrity(
+  continentIntegrity: number,
+): InitialGenerationConfig {
+  return {
+    ...DEFAULT_INITIAL_GENERATION_CONFIG,
+    initial: {
+      ...DEFAULT_INITIAL_GENERATION_CONFIG.initial,
+      plates: {
+        ...DEFAULT_INITIAL_GENERATION_CONFIG.initial.plates,
+        continentIntegrity,
+      },
+    },
+  };
+}
+
+const EXPECTED_HASHES: Record<string, string> = {
+  '1:0': 'aff5d67206fded35',
+  '2:0': 'ab2c0e6974abaf03',
+  '3:0': '116767f66d492bea',
+  '1:default': 'a32e817a88d8a111',
+  '2:default': 'ec28a0399d3e2913',
+  '3:default': '11574a32c8ced3af',
+};
+
+describe('sim golden hashes (pre-refactor behaviour)', () => {
+  for (const seed of [1, 2, 3]) {
+    for (const integrity of ['0', 'default'] as const) {
+      it(`n=5 seed=${seed} continentIntegrity=${integrity} 50 steps`, () => {
+        const grid = createSphereGrid(5);
+        const config =
+          integrity === '0'
+            ? configWithIntegrity(0)
+            : DEFAULT_INITIAL_GENERATION_CONFIG;
+        const initial = generateInitialState(grid, config, seed);
+        const state = createSimState(initial, grid, {}, seed);
+        for (let step = 0; step < 50; step += 1) {
+          stepSimulation(state);
+        }
+        const hash = hashState(state);
+        expect(hash).toBe(EXPECTED_HASHES[`${seed}:${integrity}`]);
+      }, 60_000);
+    }
+  }
+});
