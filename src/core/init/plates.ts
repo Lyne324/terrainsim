@@ -1,4 +1,7 @@
-import { INITIAL_GENERATION_DEFAULTS } from '../../config/defaults.ts';
+import {
+  INITIAL_GENERATION_DEFAULTS,
+  INTEGRITY_MAX_LANDMASS_FRACTION,
+} from '../../config/defaults.ts';
 import { createNoise } from '../noise.ts';
 import { findNearestCell } from '../grid.ts';
 import type { Rng } from '../rng.ts';
@@ -801,7 +804,7 @@ function rebalancePlateAreasOceanic(
 // 3009679196 step 0); on Earth most continents sit inside a plate.
 // After the plate assignment (including the step-6 connectivity
 // correction), each landmass (connected component of continental
-// crust cells) smaller than continentIntegrityMaxLandmassFraction
+// crust cells) smaller than INTEGRITY_MAX_LANDMASS_FRACTION
 // of the globe is, with probability continentIntegrity, moved
 // wholesale -- together with the oceanic cells within
 // continentIntegrityMarginKm of its edge -- onto P, the plate it
@@ -835,6 +838,10 @@ export function applyContinentIntegrity(
   continentIntegrity: number,
   radiusKm: number,
   rng: Rng,
+  // Landmass area threshold (fraction of the globe). The default
+  // is the production constant; bench/continent-integrity.ts
+  // passes 0.1 to compare against the previous threshold.
+  maxLandmassFraction: number = INTEGRITY_MAX_LANDMASS_FRACTION,
 ): ContinentIntegrityStats {
   const stats: ContinentIntegrityStats = {
     landmasses: 0,
@@ -905,8 +912,7 @@ export function applyContinentIntegrity(
     }
     stats.landmasses += 1;
     if (
-      landmassArea / totalArea >=
-      PLATE_DEFAULTS.continentIntegrityMaxLandmassFraction
+      landmassArea / totalArea >= maxLandmassFraction
     ) {
       continue;
     }

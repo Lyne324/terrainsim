@@ -10,6 +10,10 @@ import {
   BOUNDARY_TRANSFORM,
   CRUST_CONTINENTAL,
   CRUST_OCEANIC,
+  GAP_CLASS_BOUNDARY_INTERPOLATION,
+  GAP_CLASS_HOLE,
+  GAP_CLASS_TRUE_DIVERGENCE_OCEANIC,
+  GAP_CLASS_TRUE_DIVERGENCE_RIFT,
   createSimState,
   crustDiffusionAlpha,
   diffuseContinentalCrust,
@@ -937,15 +941,19 @@ describe('M3 finishing (roughness, rift, oceanic thickness)', () => {
     ).toBeGreaterThan(35.5);
   }, 60_000);
 
-  it('caps continental gap-fill thickness at 35 km', () => {
-    // Acceptance (M3 final finishing A): at most 5% of
-    // continental gap samples are created thicker than 35 km
-    // (n=6/n=7 diagnosis). Before the cap it was 45% at n=6
-    // seed 1 and 94% at n=7 seed 3667268088 over 300 steps
-    // (bench/diagnose.ts --gap-cap off). The cap
-    // min(interpolated, 35 * L0 / (L0 + w)), fallback 30 km,
-    // makes >35 km creation impossible by construction; this
-    // regression checks the histogram wiring over 50 steps.
+  it('classifies gap cells and counts only true divergence as new crust', () => {
+    // Acceptance (M3 final fix): gap cells split into (a) hole
+    // interpolation, (b) true-divergence oceanic new crust,
+    // (c) true-divergence continental rift and (d) boundary-gap
+    // interpolation at convergence/transform; new-crust counters
+    // (addedYoungGapSamples, addedContinentalGapSamples) count
+    // only (b)/(c). The cumulative-opening thickness cap and the
+    // non-qualifying rift exception were removed after diagnosis
+    // showed they were no longer needed (see defaults.ts); hole
+    // and boundary interpolation recreate existing crust uncapped
+    // and are not generation. Full 300-step acceptance values
+    // are measured in bench/diagnose.ts (n=6 seeds 1-3); this
+    // regression checks the counter wiring over 50 steps at n=5.
     const grid = createSphereGrid(5);
     const init = generateInitialState(
       grid,
@@ -953,18 +961,58 @@ describe('M3 finishing (roughness, rift, oceanic thickness)', () => {
       1,
     );
     const state = createSimState(init, grid, {}, 1);
-    let added = 0;
-    let over35 = 0;
+    const classCells = [0, 0, 0, 0];
+    const classSamples = [0, 0, 0, 0];
+    const classContinental = [0, 0, 0, 0];
+    let addedGap = 0;
+    let addedYoung = 0;
+    let addedContinental = 0;
+    let riftOceanized = 0;
     for (let step = 0; step < 50; step += 1) {
       stepSimulation(state);
-      added += state.diagnostics.addedContinentalGapSamples;
-      // Histogram bins are 5 km wide; bins 7+ are >= 35 km.
-      for (let bin = 7; bin < 15; bin += 1) {
-        over35 += state.diagnostics.continentalGapThicknessHistogram[bin]!;
+      const d = state.diagnostics;
+      let cellsThisStep = 0;
+      let samplesThisStep = 0;
+      for (let index = 0; index < 4; index += 1) {
+        classCells[index] = classCells[index]! + d.gapClassCells[index]!;
+        classSamples[index] =
+          classSamples[index]! + d.gapClassSamples[index]!;
+        classContinental[index] =
+          classContinental[index]! + d.gapClassContinentalSamples[index]!;
+        cellsThisStep += d.gapClassCells[index]!;
+        samplesThisStep += d.gapClassSamples[index]!;
       }
+      expect(cellsThisStep).toBe(d.gapCells);
+      expect(samplesThisStep).toBe(d.addedGapSamples);
+      expect(d.addedContinentalGapSamples).toBe(
+        d.gapClassContinentalSamples[GAP_CLASS_TRUE_DIVERGENCE_RIFT],
+      );
+      expect(d.addedYoungGapSamples).toBe(
+        d.gapClassSamples[GAP_CLASS_TRUE_DIVERGENCE_OCEANIC]! +
+          d.riftOceanizedGapSamples,
+      );
+      addedGap += d.addedGapSamples;
+      addedYoung += d.addedYoungGapSamples;
+      addedContinental += d.addedContinentalGapSamples;
+      riftOceanized += d.riftOceanizedGapSamples;
     }
-    expect(added).toBeGreaterThan(0);
-    expect(over35 / added).toBeLessThanOrEqual(0.05);
+    expect(addedGap).toBeGreaterThan(0);
+    // All four classes occur in a normal run, and interpolated
+    // continental fills (a)+(d) exist but are not counted as new
+    // continental generation.
+    expect(classCells[GAP_CLASS_HOLE]).toBeGreaterThan(0);
+    expect(classCells[GAP_CLASS_TRUE_DIVERGENCE_OCEANIC]).toBeGreaterThan(0);
+    expect(classCells[GAP_CLASS_BOUNDARY_INTERPOLATION]).toBeGreaterThan(0);
+    expect(
+      classContinental[GAP_CLASS_HOLE]! +
+        classContinental[GAP_CLASS_BOUNDARY_INTERPOLATION]!,
+    ).toBeGreaterThan(0);
+    expect(addedContinental).toBe(
+      classContinental[GAP_CLASS_TRUE_DIVERGENCE_RIFT],
+    );
+    expect(addedYoung).toBe(
+      classSamples[GAP_CLASS_TRUE_DIVERGENCE_OCEANIC]! + riftOceanized,
+    );
   }, 120_000);
 
   it('keeps continental thickness roughness low over 300 steps', () => {

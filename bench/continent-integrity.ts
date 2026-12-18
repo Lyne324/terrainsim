@@ -2,9 +2,11 @@
 // finishing). Usage:
 //   npm run diagnose:integrity
 // For n=6 and n=7, seeds 1-10, compares continentIntegrity 0 vs
-// 0.8 at step 0: internal continental boundary pairs (adjacent
+// 0.8 at step 0, at landmass thresholds 0.10 (previous) and
+// 0.20 (INTEGRITY_MAX_LANDMASS_FRACTION, M3 final fix):
+// internal continental boundary pairs (adjacent
 // continental-continental cell pairs with different plateId),
-// the fraction of landmasses below 10% of the globe that span
+// the fraction of landmasses below the threshold that span
 // multiple plates, plate area deviation from target, and plate
 // connectivity (components per plate). Also checks that
 // continentIntegrity=0 reproduces generateInitialState with
@@ -41,6 +43,7 @@ function metrics(
   plateId: Uint16Array,
   plateCount: number,
   targetFractions: Float32Array,
+  maxLandmassFraction: number,
 ): Omit<IntegrityMetrics, 'movedCells'> {
   let internalBoundaryPairs = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
@@ -98,7 +101,7 @@ function metrics(
       largestLandmassFraction,
       area / totalArea,
     );
-    if (area / totalArea < 0.1) {
+    if (area / totalArea < maxLandmassFraction) {
       smallLandmasses += 1;
       if (plates.size > 1) smallSpanning += 1;
     } else {
@@ -192,6 +195,7 @@ function runCase(
   grid: SphereGrid,
   seed: number,
   continentIntegrity: number,
+  maxLandmassFraction = 0.2,
 ): IntegrityMetrics {
   const config = DEFAULT_INITIAL_GENERATION_CONFIG;
   const radiusKm = config.planet.radiusKm;
@@ -214,6 +218,7 @@ function runCase(
     continentIntegrity,
     radiusKm,
     createRng(deriveSeed(seed, 'plates-integrity')),
+    maxLandmassFraction,
   );
   return {
     ...metrics(
@@ -222,6 +227,7 @@ function runCase(
       plates.plateId,
       plates.plateCount,
       plates.targetFractions,
+      maxLandmassFraction,
     ),
     movedCells: stats.movedCells,
   };
@@ -231,46 +237,62 @@ for (const n of [6, 7]) {
   const grid = createSphereGrid(n);
   console.log(`n=${n} cells=${grid.cellCount}`);
   console.log(
-    'seed pairs0 pairs08 ratio small0 small08 spanning0 spanning08 ' +
-      'maxDev0 maxDev08 meanDev08 maxComp08 moved largestFrac largePairs08 fill08',
+    'seed pairs0 pairs08_thr010 ratio010 pairs08_thr020 ratio020 ' +
+      'spanning010 spanning020 maxDev010 maxDev020 maxComp020 ' +
+      'moved020 largestFrac largePairs020 fill020',
   );
   let pairs0Sum = 0;
-  let pairs08Sum = 0;
-  let small08Sum = 0;
-  let spanning08Sum = 0;
-  let maxDev08 = 0;
-  let maxComp08 = 0;
+  let pairs010Sum = 0;
+  let pairs020Sum = 0;
+  let small010Sum = 0;
+  let spanning010Sum = 0;
+  let small020Sum = 0;
+  let spanning020Sum = 0;
+  let maxDev010 = 0;
+  let maxDev020 = 0;
+  let maxComp020 = 0;
   for (let seed = 1; seed <= 10; seed += 1) {
     const before = runCase(grid, seed, 0);
-    const after = runCase(grid, seed, 0.8);
+    const after010 = runCase(grid, seed, 0.8, 0.1);
+    const after020 = runCase(grid, seed, 0.8, 0.2);
     pairs0Sum += before.internalBoundaryPairs;
-    pairs08Sum += after.internalBoundaryPairs;
-    small08Sum += after.smallLandmasses;
-    spanning08Sum += after.smallSpanning;
-    maxDev08 = Math.max(maxDev08, after.maxAreaDeviation);
-    maxComp08 = Math.max(maxComp08, after.maxComponentsPerPlate);
+    pairs010Sum += after010.internalBoundaryPairs;
+    pairs020Sum += after020.internalBoundaryPairs;
+    small010Sum += after010.smallLandmasses;
+    spanning010Sum += after010.smallSpanning;
+    small020Sum += after020.smallLandmasses;
+    spanning020Sum += after020.smallSpanning;
+    maxDev010 = Math.max(maxDev010, after010.maxAreaDeviation);
+    maxDev020 = Math.max(maxDev020, after020.maxAreaDeviation);
+    maxComp020 = Math.max(maxComp020, after020.maxComponentsPerPlate);
     console.log(
       `${seed} ${before.internalBoundaryPairs} ` +
-        `${after.internalBoundaryPairs} ` +
-        `${(after.internalBoundaryPairs / before.internalBoundaryPairs).toFixed(3)} ` +
-        `${before.smallLandmasses} ${after.smallLandmasses} ` +
-        `${before.smallSpanning} ${after.smallSpanning} ` +
-        `${before.maxAreaDeviation.toFixed(3)} ` +
-        `${after.maxAreaDeviation.toFixed(3)} ` +
-        `${after.meanAreaDeviation.toFixed(3)} ` +
-        `${after.maxComponentsPerPlate} ${after.movedCells} ` +
-        `${after.largestLandmassFraction.toFixed(3)} ` +
-        `${after.largeLandmassPairs} ` +
-        `${after.minFillRatio.toFixed(2)}-${after.maxFillRatio.toFixed(2)}`,
+        `${after010.internalBoundaryPairs} ` +
+        `${(after010.internalBoundaryPairs / before.internalBoundaryPairs).toFixed(3)} ` +
+        `${after020.internalBoundaryPairs} ` +
+        `${(after020.internalBoundaryPairs / before.internalBoundaryPairs).toFixed(3)} ` +
+        `${after010.smallSpanning}/${after010.smallLandmasses} ` +
+        `${after020.smallSpanning}/${after020.smallLandmasses} ` +
+        `${after010.maxAreaDeviation.toFixed(3)} ` +
+        `${after020.maxAreaDeviation.toFixed(3)} ` +
+        `${after020.maxComponentsPerPlate} ${after020.movedCells} ` +
+        `${after020.largestLandmassFraction.toFixed(3)} ` +
+        `${after020.largeLandmassPairs} ` +
+        `${after020.minFillRatio.toFixed(2)}-${after020.maxFillRatio.toFixed(2)}`,
     );
   }
   console.log(
     `average pairs0=${(pairs0Sum / 10).toFixed(1)} ` +
-      `pairs08=${(pairs08Sum / 10).toFixed(1)} ` +
-      `ratio=${(pairs08Sum / pairs0Sum).toFixed(3)} ` +
-      `small_spanning08=${spanning08Sum}/${small08Sum}=` +
-      `${(spanning08Sum / small08Sum).toFixed(3)} ` +
-      `maxDev08=${maxDev08.toFixed(3)} maxComp08=${maxComp08}`,
+      `pairs08_thr010=${(pairs010Sum / 10).toFixed(1)} ` +
+      `ratio010=${(pairs010Sum / pairs0Sum).toFixed(3)} ` +
+      `pairs08_thr020=${(pairs020Sum / 10).toFixed(1)} ` +
+      `ratio020=${(pairs020Sum / pairs0Sum).toFixed(3)} ` +
+      `small_spanning010=${spanning010Sum}/${small010Sum}=` +
+      `${(spanning010Sum / small010Sum).toFixed(3)} ` +
+      `small_spanning020=${spanning020Sum}/${small020Sum}=` +
+      `${(spanning020Sum / small020Sum).toFixed(3)} ` +
+      `maxDev010=${maxDev010.toFixed(3)} ` +
+      `maxDev020=${maxDev020.toFixed(3)} maxComp020=${maxComp020}`,
   );
 }
 
@@ -279,13 +301,15 @@ for (const n of [6, 7]) {
   const grid = createSphereGrid(7);
   const seed = 3009679196;
   const before = runCase(grid, seed, 0);
-  const after = runCase(grid, seed, 0.8);
+  const after010 = runCase(grid, seed, 0.8, 0.1);
+  const after = runCase(grid, seed, 0.8, 0.2);
   console.log(
     `symptom seed=${seed} n=7 pairs0=${before.internalBoundaryPairs} ` +
-      `pairs08=${after.internalBoundaryPairs} ` +
-      `spanning08=${after.smallSpanning}/${after.smallLandmasses} ` +
-      `maxDev08=${after.maxAreaDeviation.toFixed(3)} ` +
-      `maxComp08=${after.maxComponentsPerPlate}`,
+      `pairs08_thr010=${after010.internalBoundaryPairs} ` +
+      `pairs08_thr020=${after.internalBoundaryPairs} ` +
+      `spanning020=${after.smallSpanning}/${after.smallLandmasses} ` +
+      `maxDev020=${after.maxAreaDeviation.toFixed(3)} ` +
+      `maxComp020=${after.maxComponentsPerPlate}`,
   );
   const viaInitial = generateInitialState(
     grid,

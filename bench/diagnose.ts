@@ -134,6 +134,22 @@
 // columns are cumulative counts by boundary category (see
 // SimDiagnostics); the plate-pair / thickness-histogram breakdown
 // is printed to stderr at the end so stdout stays CSV.
+// M3 final-fix columns (appended): gap classification counts
+// (a) hole interpolation, (b) true-divergence oceanic new crust,
+// (c) true-divergence continental rift, (d) boundary-gap
+// interpolation at convergence/transform, each as gap cells,
+// added samples, continental samples and continental thickness
+// sum (km over samples), interval and cumulative;
+// gap_c_cont_generation_initial_volume_fraction_cumulative is
+// the (c) continental thickness converted with the mean cell
+// area over the initial continental volume (acceptance: <=30%
+// over 300 steps at n=6 seeds 1-3). thin_sliver_components /
+// thin_sliver_cells record thin elongated plate fragments for
+// M5 (no treatment): non-largest plateId components of at
+// least 20 cells whose cells are all within 2 neighbour steps
+// of another plate and at least half of whose cells touch
+// another plate (approximates width <= 3 cells; a 4-cell-wide
+// strip also passes, compact blobs of this size do not).
 // Experiment overrides (M3 finishing hypothesis tests, defaults are
 // production behaviour): --diffusion <km2/Myr>, --kernel
 // hop|continuous|multi, --field-thickening on|off, --idw-epsilon
@@ -173,8 +189,6 @@ interface DiagnoseOptions {
   riftZoneWidthKm: number | null;
   diffusionRelaxation: number | null;
   continentIntegrity: number | null;
-  gapCapMode: 'on' | 'off' | 'flat35';
-  gapOpeningDecayMyr: number | null;
 }
 
 function readOptions(args: string[]): DiagnoseOptions {
@@ -194,22 +208,11 @@ function readOptions(args: string[]): DiagnoseOptions {
     riftZoneWidthKm: null,
     diffusionRelaxation: null,
     continentIntegrity: null,
-    gapCapMode: 'on',
-    gapOpeningDecayMyr: null,
   };
   for (let index = 0; index < args.length; index += 1) {
     const key = args[index];
     if (key === '--track-fragments') {
       options.trackFragments = true;
-      continue;
-    }
-    if (key === '--gap-cap') {
-      const value = args[index + 1];
-      if (value !== 'on' && value !== 'off' && value !== 'flat35') {
-        throw new Error('Expected on, off or flat35 after --gap-cap');
-      }
-      options.gapCapMode = value;
-      index += 1;
       continue;
     }
     if (key === '--kernel') {
@@ -270,7 +273,6 @@ function readOptions(args: string[]): DiagnoseOptions {
     if (key === '--rift-zone-width') options.riftZoneWidthKm = value;
     if (key === '--diffusion-relaxation') options.diffusionRelaxation = value;
     if (key === '--continent-integrity') options.continentIntegrity = value;
-    if (key === '--gap-opening-decay') options.gapOpeningDecayMyr = value;
     index += 1;
   }
   if (
@@ -447,22 +449,6 @@ const state = createSimState(
     ...(options.diffusionRelaxation !== null
       ? { crustDiffusionWritebackRelaxation: options.diffusionRelaxation }
       : {}),
-    ...(options.gapCapMode === 'on'
-      ? {}
-      : options.gapCapMode === 'off'
-        ? {
-            gapContinentalReferenceThicknessKm: 1e9,
-            gapContinentalFallbackCapKm: 1e9,
-          }
-        : {
-            // Flat 35 km cap: opening scale so large the formula
-            // cap stays at the 35 km reference.
-            gapContinentalOpeningScaleKm: 1e9,
-            gapContinentalFallbackCapKm: 35,
-          }),
-    ...(options.gapOpeningDecayMyr !== null
-      ? { gapContinentalOpeningDecayMyr: options.gapOpeningDecayMyr }
-      : {}),
   },
   options.seed,
 );
@@ -546,6 +532,20 @@ const cumulativeGapPlatePairs = new Float64Array(
   state.plates.count * state.plates.count,
 );
 let cumulativeDiffusionVolumeDeltaKm3 = 0;
+const intervalGapClassCells = new Float64Array(4);
+const cumulativeGapClassCells = new Float64Array(4);
+const intervalGapClassSamples = new Float64Array(4);
+const cumulativeGapClassSamples = new Float64Array(4);
+const intervalGapClassContSamples = new Float64Array(4);
+const cumulativeGapClassContSamples = new Float64Array(4);
+const intervalGapClassContThicknessKm = new Float64Array(4);
+const cumulativeGapClassContThicknessKm = new Float64Array(4);
+const gapClassNames = [
+  'gap_a_hole',
+  'gap_b_true_div_oceanic',
+  'gap_c_true_div_rift',
+  'gap_d_boundary_interp',
+] as const;
 let intervalFieldContToOcean = 0;
 let intervalFieldOceanToCont = 0;
 let cumulativeFieldContToOcean = 0;
@@ -676,6 +676,19 @@ const header = [
   'cont_gap_convergent_cumulative',
   'cont_gap_other_boundary_cumulative',
   'diffusion_volume_delta_km3_cumulative',
+  ...gapClassNames.flatMap((name) => [
+    `${name}_cells_${intervalSuffix}`,
+    `${name}_cells_cumulative`,
+    `${name}_samples_${intervalSuffix}`,
+    `${name}_samples_cumulative`,
+    `${name}_cont_samples_${intervalSuffix}`,
+    `${name}_cont_samples_cumulative`,
+    `${name}_cont_thickness_km_${intervalSuffix}`,
+    `${name}_cont_thickness_km_cumulative`,
+  ]),
+  'gap_c_cont_generation_initial_volume_fraction_cumulative',
+  'thin_sliver_components',
+  'thin_sliver_cells',
 ].join(',');
 console.log(header);
 
@@ -983,6 +996,87 @@ function finalRepairColumns(
   ];
 }
 
+// Thin elongated plate fragments (M3 final fix item 5, recorded
+// for M5, no treatment): non-largest plateId components of at
+// least 20 cells, every cell within 2 neighbour steps of another
+// plate, at least half the cells touching another plate.
+function thinSliverStats(components: ComponentStats): {
+  components: number;
+  cells: number;
+} {
+  const { grid, fields } = state;
+  const componentCount = components.componentCount;
+  const sizes = new Int32Array(componentCount);
+  const boundaryCells = new Int32Array(componentCount);
+  const isMain = new Uint8Array(componentCount);
+  const distance = new Int32Array(grid.cellCount).fill(-1);
+  const bfs = new Int32Array(grid.cellCount);
+  let head = 0;
+  let tail = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const component = components.componentOfCell[cell]!;
+    sizes[component] = sizes[component]! + 1;
+    if (components.isMainComponent[cell] === 1) {
+      isMain[component] = 1;
+    }
+    let boundary = false;
+    for (
+      let edge = grid.neighborOffsets[cell]!;
+      edge < grid.neighborOffsets[cell + 1]!;
+      edge += 1
+    ) {
+      if (fields.plateId[grid.neighborIndices[edge]!] !== fields.plateId[cell]) {
+        boundary = true;
+        break;
+      }
+    }
+    if (boundary) {
+      boundaryCells[component] = boundaryCells[component]! + 1;
+      distance[cell] = 1;
+      bfs[tail] = cell;
+      tail += 1;
+    }
+  }
+  const maxDistance = new Int32Array(componentCount);
+  while (head < tail) {
+    const cell = bfs[head]!;
+    head += 1;
+    const component = components.componentOfCell[cell]!;
+    if (distance[cell]! > maxDistance[component]!) {
+      maxDistance[component] = distance[cell]!;
+    }
+    for (
+      let edge = grid.neighborOffsets[cell]!;
+      edge < grid.neighborOffsets[cell + 1]!;
+      edge += 1
+    ) {
+      const neighbor = grid.neighborIndices[edge]!;
+      if (
+        distance[neighbor] === -1 &&
+        components.componentOfCell[neighbor] === component
+      ) {
+        distance[neighbor] = distance[cell]! + 1;
+        bfs[tail] = neighbor;
+        tail += 1;
+      }
+    }
+  }
+  let sliverComponents = 0;
+  let sliverCells = 0;
+  for (let component = 0; component < componentCount; component += 1) {
+    if (
+      isMain[component] === 0 &&
+      sizes[component]! >= 20 &&
+      maxDistance[component]! <= 2 &&
+      boundaryCells[component]! * 2 >= sizes[component]!
+    ) {
+      sliverComponents += 1;
+      sliverCells += sizes[component]!;
+    }
+  }
+  return { components: sliverComponents, cells: sliverCells };
+}
+
 function printRow(step: number): void {
   let oceanicCells = 0;
   let age0to10 = 0;
@@ -1133,6 +1227,7 @@ function printRow(step: number): void {
     if (thickness > oceanicFieldMax) oceanicFieldMax = thickness;
     oceanicFieldAbsDevSum += Math.abs(thickness - 7);
   }
+  const slivers = thinSliverStats(components);
   const row = [
     options.seed,
     options.n,
@@ -1247,6 +1342,26 @@ function printRow(step: number): void {
     cumulativeGapByType[3]!,
     cumulativeGapByType[4]!,
     cumulativeDiffusionVolumeDeltaKm3.toFixed(1),
+    ...gapClassNames.flatMap((_, index) => [
+      intervalGapClassCells[index]!,
+      cumulativeGapClassCells[index]!,
+      intervalGapClassSamples[index]!,
+      cumulativeGapClassSamples[index]!,
+      intervalGapClassContSamples[index]!,
+      cumulativeGapClassContSamples[index]!,
+      intervalGapClassContThicknessKm[index]!.toFixed(1),
+      cumulativeGapClassContThicknessKm[index]!.toFixed(1),
+    ]),
+    initialContinental.volumeKm3 === 0
+      ? ''
+      : (
+          (cumulativeGapClassContThicknessKm[2]! *
+            ((4 * Math.PI * state.config.radiusKm ** 2) /
+              grid.cellCount)) /
+          initialContinental.volumeKm3
+        ).toFixed(6),
+    slivers.components,
+    slivers.cells,
   ].join(',');
   console.log(row);
   intervalDeleted = 0;
@@ -1260,6 +1375,10 @@ function printRow(step: number): void {
   intervalFieldContToOcean = 0;
   intervalFieldOceanToCont = 0;
   intervalPlateFlips = 0;
+  intervalGapClassCells.fill(0);
+  intervalGapClassSamples.fill(0);
+  intervalGapClassContSamples.fill(0);
+  intervalGapClassContThicknessKm.fill(0);
 }
 
 try {
@@ -1305,6 +1424,28 @@ try {
         cumulativeGapPlatePairs[index]! + d.continentalGapPlatePairs[index]!;
     }
     cumulativeDiffusionVolumeDeltaKm3 += d.diffusionVolumeDeltaKm3;
+    for (let index = 0; index < 4; index += 1) {
+      intervalGapClassCells[index] =
+        intervalGapClassCells[index]! + d.gapClassCells[index]!;
+      cumulativeGapClassCells[index] =
+        cumulativeGapClassCells[index]! + d.gapClassCells[index]!;
+      intervalGapClassSamples[index] =
+        intervalGapClassSamples[index]! + d.gapClassSamples[index]!;
+      cumulativeGapClassSamples[index] =
+        cumulativeGapClassSamples[index]! + d.gapClassSamples[index]!;
+      intervalGapClassContSamples[index] =
+        intervalGapClassContSamples[index]! +
+        d.gapClassContinentalSamples[index]!;
+      cumulativeGapClassContSamples[index] =
+        cumulativeGapClassContSamples[index]! +
+        d.gapClassContinentalSamples[index]!;
+      intervalGapClassContThicknessKm[index] =
+        intervalGapClassContThicknessKm[index]! +
+        d.gapClassContinentalThicknessKm[index]!;
+      cumulativeGapClassContThicknessKm[index] =
+        cumulativeGapClassContThicknessKm[index]! +
+        d.gapClassContinentalThicknessKm[index]!;
+    }
     const diagnosticsRecord = d as unknown as Record<string, number>;
     for (let index = 0; index < counterColumns.length; index += 1) {
       const value = diagnosticsRecord[counterColumns[index]![1]]!;
@@ -1344,6 +1485,18 @@ try {
     }
   }
   pairEntries.sort((a, b) => b.count - a.count);
+  console.error(
+    'gap_class cells/samples/cont_samples/cont_thickness_km ' +
+      gapClassNames
+        .map(
+          (name, index) =>
+            `${name}=${cumulativeGapClassCells[index]}/` +
+            `${cumulativeGapClassSamples[index]}/` +
+            `${cumulativeGapClassContSamples[index]}/` +
+            `${cumulativeGapClassContThicknessKm[index]!.toFixed(1)}`,
+        )
+        .join(' '),
+  );
   console.error(
     `cont_gap_source by_type interior=${cumulativeGapByType[0]} ` +
       `rift_divergent=${cumulativeGapByType[1]} ` +

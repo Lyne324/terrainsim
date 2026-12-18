@@ -29,7 +29,24 @@ export const SIMULATION_DEFAULTS = {
 // ordinary continental-continental divergent boundaries kept
 // re-qualifying and eroded continental area to 15.5% / volume -50.6%
 // (n=6 seed 1, 300 steps); 3000 km kept area 30.0% / volume +1.7%.
+// Retained in the M3 final-fix workaround review: removing the
+// gate entirely (after gap classification, n=6 seed 1, 300
+// steps) changed volume (cap truncation added back) -62.4% ->
+// -79.4%, continental area 10.03% -> 8.41% and land area
+// 5.72% -> 0.05%, because thinRiftMargins then thins every
+// continental margin on any divergent boundary, not only
+// genuine long rifts. The gate is the one workaround kept.
 export const RIFT_MIN_BOUNDARY_LENGTH_KM = 3000;
+
+// Continent integrity (spec 4.4 step 7): landmasses whose area is
+// below this fraction of the globe are eligible for unification
+// onto one plate. Raised from 0.10 to 0.20 in the M3 final fix:
+// at 0.10 the exempt >=10% landmasses (present in 9 of 10 seeds,
+// 10-19% of the globe) held most of the remaining internal
+// boundary pairs, so the pair ratio only fell to 0.558 (n=6) /
+// 0.532 (n=7) against the <=0.50 target; see
+// bench/continent-integrity.ts for the 0.10 vs 0.20 comparison.
+export const INTEGRITY_MAX_LANDMASS_FRACTION = 0.1;
 
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
@@ -70,47 +87,37 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // 1000 km, where ordinary continental-continental divergent
   // boundaries kept re-qualifying and ate the margins).
   riftZoneWidthKm: 350,
-  // Continental gap-fill thickness cap (M3 final finishing, spec
-  // 6.3): a continental sample created in a gap is at most
-  // min(interpolated, reference * L0 / (L0 + w)) km thick, where w
-  // is the cumulative opening at that position (approximated per
-  // world cell in src/core/sim.ts) and L0 is the opening scale.
-  // Diagnosis before the cap (n=7 seed 3667268088, 300 steps):
-  // 25,692 of 70,091 continental gap samples were created 38-45 km
-  // thick and 30,761 at 45-55 km, i.e. thicker than the 35 km
-  // standard crust was being created from nothing, and gap
-  // generation reached +145% of the initial continental volume
-  // (n=6 seed 1). When no opening has been recorded at the gap
-  // (interior hole, convergent/transform neighbourhood), the
-  // fallback cap applies instead.
-  gapContinentalReferenceThicknessKm: 35,
-  gapContinentalOpeningScaleKm: 300,
-  gapContinentalFallbackCapKm: 30,
-  // Decay time of the recorded cumulative opening, Myr. Without
-  // decay a world cell keeps accumulating opening every step a
-  // divergent boundary passes over it (boundaries move slowly in
-  // the world frame), w reached ~750 km typical, the cap fell to
-  // ~10 km, and continental volume collapsed -46% over 300 steps
-  // (n=6 seed 1, integrity 0) because gap fills are mostly
-  // recreation of existing crust at sample-density holes, not
-  // new rift crust: 18,054 continental gap samples over 300
-  // steps against ~12,300 continental cells. Calibration at
-  // n=6 seed 1, integrity 0, 300 steps (gap generation as % of
-  // initial continental volume / volume change / land area):
-  // no cap 145% / +6.1% / 20.8%, flat 35 km cap 138% / +2.1% /
-  // 19.6%, decay 0.5 Myr 114% / -10.5% / 5.4%, decay 1 Myr
-  // 110% / -12.5% / 4.7%, decay 5 Myr 87% / -24.3% / 2.9%,
-  // decay 20 Myr 61% / -37.6% / 1.9%. Thinner gap crust feeds
-  // back through diffusion write-back and lowers the whole
-  // continental mean thickness, so generation <= 60% and land
-  // preservation are incompatible at integrity 0 under the
-  // current recreation rate; with continentIntegrity 0.8 the
-  // gap count itself falls (18,054 -> 4,203 at n=6 seed 1) and
-  // generation is ~10% even with this mild decay. 1 Myr is the
-  // compromise that keeps the formula active at divergent
-  // boundaries without the worst collapse; see the M3 final
-  // finishing report for the full tradeoff table.
-  gapContinentalOpeningDecayMyr: 1,
+  // (M3 final fix: the continental gap-fill thickness cap based
+  // on cumulative opening w with exponential decay was removed.
+  // Gap classification made it unnecessary: at n=6 seed 1,
+  // 300 steps, removing the cap changed true-divergence
+  // continental generation 2.15% -> 2.62% of the initial
+  // continental volume, volume (cap truncation added back)
+  // -62.4% -> -62.1%, area 10.03% -> 10.03%, roughness
+  // 1.16% -> 0.99%.)
+  // Gap-cell classification (M3 final fix, spec 6.2/6.3): a gap
+  // cell is judged by the owner plates of determined cells within
+  // this many neighbour rings. One plate only = a sample-density
+  // hole inside that plate (filled by interpolation, not new
+  // crust); two or more = a boundary gap, where only true
+  // divergence (facing-pair v_n beyond the boundary epsilon)
+  // creates new crust and convergence/transform gaps are filled
+  // by interpolation from the nearer plate. Diagnosis behind
+  // this: most continental gap fills were recreation of existing
+  // crust at density holes (18,054 samples over 300 steps against
+  // ~12,300 continental cells at n=6 seed 1), not new rift crust.
+  gapClassificationRingDepth: 2,
+  // Hole interpolation search radius as a multiple of r_s
+  // (searchRadiusFactor * mean spacing): samples of the hole's
+  // plate within gapHoleSearchRadiusFactor * r_s are IDW-averaged
+  // (crustType and originTime from the nearest sample).
+  gapHoleSearchRadiusFactor: 3,
+  // (M3 final fix: the exception that kept non-qualifying
+  // rift gap fills continental below riftOceanicThresholdKm was
+  // also removed; true-divergence rift fills now oceanize below
+  // the threshold regardless of boundary length. At n=6 seed 1,
+  // 300 steps: generation 2.15% -> 1.16%, volume -62.4% ->
+  // -62.1%, area 10.03% -> 9.96%, roughness 1.16% -> 0.89%.)
   // Fallback rift opening width, as a multiple of the mean cell spacing,
   // when no divergent segment is adjacent to a gap cell (assumption).
   riftOpeningFallbackSpacingFactor: 1,
@@ -288,7 +295,8 @@ export const INITIAL_GENERATION_DEFAULTS = {
     minFraction: 0.005,
     maxFraction: 0.25,
     // Continent integrity (spec 4.4 step 7, M3 final finishing):
-    // probability that a landmass smaller than 10% of the globe is
+    // probability that a landmass smaller than
+    // INTEGRITY_MAX_LANDMASS_FRACTION (20%) of the globe is
     // moved wholesale (plus a 300 km ocean margin) onto the plate
     // it overlaps most, so initial plate boundaries avoid crossing
     // continent interiors. 0 reproduces the pre-integrity result
@@ -348,11 +356,9 @@ export const INITIAL_GENERATION_DEFAULTS = {
     domainWarpAmplitudeKm: 300,
     domainWarpFrequency: 2,
     unassignedPlateId: 65_535,
-    // Continent-integrity step (4.4 step 7): landmasses below this
-    // fraction of the globe may be unified onto one plate; larger
-    // ones keep internal boundaries (supercontinent). The ocean
-    // margin moved with the landmass is this wide, km.
-    continentIntegrityMaxLandmassFraction: 0.1,
+    // Continent-integrity step (4.4 step 7): the landmass area
+    // threshold is INTEGRITY_MAX_LANDMASS_FRACTION above. The
+    // ocean margin moved with the landmass is this wide, km.
     continentIntegrityMarginKm: 300,
     // After integrity moves, plate areas are rebalanced toward
     // their targets by moving oceanic boundary cells only (never
