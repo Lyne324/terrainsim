@@ -40,12 +40,17 @@ export const RIFT_MIN_BOUNDARY_LENGTH_KM = 3000;
 
 // Continent integrity (spec 4.4 step 7): landmasses whose area is
 // below this fraction of the globe are eligible for unification
-// onto one plate. Raised from 0.10 to 0.20 in the M3 final fix:
-// at 0.10 the exempt >=10% landmasses (present in 9 of 10 seeds,
-// 10-19% of the globe) held most of the remaining internal
-// boundary pairs, so the pair ratio only fell to 0.558 (n=6) /
-// 0.532 (n=7) against the <=0.50 target; see
-// bench/continent-integrity.ts for the 0.10 vs 0.20 comparison.
+// onto one plate. Kept at 0.10: 0.20 was tried in the M3 final
+// fix and cut the internal boundary pair ratio to 0.158 (n=6) /
+// 0.150 (n=7) from 0.558 / 0.532 at 0.10 (10 seeds, integrity
+// 0.8; bench/continent-integrity.ts), but it was NOT adopted
+// because the ocean-only area rebalancing breaks down at that
+// threshold: a plate unifying a 15-19% landmass reaches ~2x its
+// target area (measured max area deviation 1.043 / 1.026,
+// against 0.300 / 0.292 at 0.10) and the plate boundaries
+// become convoluted. The initial-generation quality test in
+// tests/init.test.ts guards the 0.10 behaviour (it fails at
+// 0.20); revisit only together with a rebalancing change.
 export const INTEGRITY_MAX_LANDMASS_FRACTION = 0.1;
 
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
@@ -296,7 +301,7 @@ export const INITIAL_GENERATION_DEFAULTS = {
     maxFraction: 0.25,
     // Continent integrity (spec 4.4 step 7, M3 final finishing):
     // probability that a landmass smaller than
-    // INTEGRITY_MAX_LANDMASS_FRACTION (20%) of the globe is
+    // INTEGRITY_MAX_LANDMASS_FRACTION (10%) of the globe is
     // moved wholesale (plus a 300 km ocean margin) onto the plate
     // it overlaps most, so initial plate boundaries avoid crossing
     // continent interiors. 0 reproduces the pre-integrity result

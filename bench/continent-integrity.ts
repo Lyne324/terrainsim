@@ -2,8 +2,10 @@
 // finishing). Usage:
 //   npm run diagnose:integrity
 // For n=6 and n=7, seeds 1-10, compares continentIntegrity 0 vs
-// 0.8 at step 0, at landmass thresholds 0.10 (previous) and
-// 0.20 (INTEGRITY_MAX_LANDMASS_FRACTION, M3 final fix):
+// 0.8 at step 0, at landmass thresholds 0.10
+// (INTEGRITY_MAX_LANDMASS_FRACTION, current default) and 0.20
+// (tried in the M3 final fix, not adopted: ocean-only area
+// rebalancing breaks down and boundaries become convoluted):
 // internal continental boundary pairs (adjacent
 // continental-continental cell pairs with different plateId),
 // the fraction of landmasses below the threshold that span

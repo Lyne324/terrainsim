@@ -59,22 +59,19 @@ function assertConnected(
 }
 
 describe('initial state generation', () => {
-  it('keeps each plate connected and plate areas within the measured bound', () => {
+  it('keeps each plate connected and plate areas within +/-30% of target', () => {
     // Acceptance relaxed from +/-20% to +/-30% for continent
-    // integrity (spec 4.4 step 7, default 0.8) at the previous
-    // 0.10 landmass threshold: oceanic-only rebalancing brought
-    // fill ratios back to 0.70-1.30 (measured max deviation
-    // 0.300 at n=6 and 0.292 at n=7 over seeds 1-10 in
-    // bench/continent-integrity.ts). M3 final fix raised the
-    // threshold to INTEGRITY_MAX_LANDMASS_FRACTION = 0.20 with
-    // rebalancing unchanged: internal boundary pair ratios fell
-    // to 0.158 / 0.150, but a plate unifying a 15-19% landmass
-    // can reach ~2x its target area (measured max deviation
-    // 1.043 / 1.026, fill up to 2.04), so the +/-30% area
-    // criterion is NOT met at threshold 0.20. That is a known
-    // issue left for M5 / a future rebalancing change; the
-    // bound below is the measured regression cap with headroom,
-    // not an acceptance criterion. Connectivity still holds.
+    // integrity (spec 4.4 step 7, default 0.8) at the
+    // INTEGRITY_MAX_LANDMASS_FRACTION = 0.10 landmass threshold:
+    // oceanic-only rebalancing brought fill ratios back to
+    // 0.70-1.30 (measured max deviation 0.300 at n=6 and 0.292
+    // at n=7 over seeds 1-10 in bench/continent-integrity.ts;
+    // 0.299976 for n=6 seed 5). The 0.20 threshold tried in the
+    // M3 final fix is not adopted (max deviation 1.043 / 1.026,
+    // convoluted boundaries; see defaults.ts), so the bound is
+    // back to the +/-30% acceptance value. The quality test
+    // below repeats the area check for seeds 1-10 together with
+    // boundary-shape metrics. Connectivity still holds.
     for (const subdivision of [6, 7]) {
       const grid = createSphereGrid(subdivision);
       for (let seed = 0; seed < 10; seed += 1) {
@@ -120,7 +117,90 @@ describe('initial state generation', () => {
           expect(
             Math.abs(actualFraction - state.targetFractions[plate]!) /
               state.targetFractions[plate]!,
-          ).toBeLessThanOrEqual(1.1);
+          ).toBeLessThanOrEqual(0.3);
+        }
+        assertConnected(grid, state.plateId, state.plateCount);
+      }
+    }
+  }, 120_000);
+
+  it('initial plate boundaries stay within measured quality bounds', () => {
+    // Regression guard for the initial plate shapes (spec 4.4,
+    // continentIntegrity at its default 0.8 and
+    // INTEGRITY_MAX_LANDMASS_FRACTION = 0.10), seeds 1-10 as in
+    // bench/continent-integrity.ts, step 0. Measured maxima at
+    // the current defaults:
+    //   n=6: boundary-cell fraction 0.16772 (seed 1),
+    //        boundary complexity 15.771 (seed 1),
+    //        plate-area deviation 0.299976 (seed 5)
+    //   n=7: boundary-cell fraction 0.11693 (seed 1),
+    //        boundary complexity 23.610 (seed 1),
+    //        plate-area deviation 0.291934 (seed 5)
+    // Boundary complexity is, per plate, boundary cells divided
+    // by sqrt(plate cells); its bound is 1.5x the measured
+    // maximum (23.7 at n=6, 35.5 at n=7, rounded up). The
+    // boundary-cell fraction bound is ~1.2x the measured
+    // maximum: a flat 5% bound is unattainable at these
+    // resolutions (even with continentIntegrity 0 the maxima
+    // are 0.10012 at n=6 and 0.05128 at n=7, seeds 1-10), so
+    // the measured values are used instead. Seed 1 is the
+    // outlier at both resolutions (next-highest complexity is
+    // ~10.5), i.e. rebalancing already leaves one convoluted
+    // boundary there. Raising the landmass threshold to 0.20
+    // fails this test (area deviation ~1.04; see defaults.ts).
+    const bounds: Record<number, { boundary: number; complexity: number }> = {
+      6: { boundary: 0.2, complexity: 23.7 },
+      7: { boundary: 0.14, complexity: 35.5 },
+    };
+    for (const subdivision of [6, 7]) {
+      const grid = createSphereGrid(subdivision);
+      for (let seed = 1; seed <= 10; seed += 1) {
+        const state = generateInitialState(
+          grid,
+          DEFAULT_INITIAL_GENERATION_CONFIG,
+          seed,
+        );
+        const plateCells = new Float64Array(state.plateCount);
+        const plateBoundaryCells = new Float64Array(state.plateCount);
+        const plateAreas = new Float64Array(state.plateCount);
+        let totalArea = 0;
+        let boundaryCells = 0;
+        for (let cell = 0; cell < grid.cellCount; cell += 1) {
+          const plate = state.plateId[cell]!;
+          plateCells[plate] = plateCells[plate]! + 1;
+          plateAreas[plate] = plateAreas[plate]! + grid.areas[cell]!;
+          totalArea += grid.areas[cell]!;
+          let boundary = false;
+          for (
+            let edge = grid.neighborOffsets[cell]!;
+            edge < grid.neighborOffsets[cell + 1]!;
+            edge += 1
+          ) {
+            if (state.plateId[grid.neighborIndices[edge]!] !== plate) {
+              boundary = true;
+              break;
+            }
+          }
+          if (boundary) {
+            plateBoundaryCells[plate] = plateBoundaryCells[plate]! + 1;
+            boundaryCells += 1;
+          }
+        }
+        const where = `n=${subdivision} seed=${seed}`;
+        expect(boundaryCells / grid.cellCount, where).toBeLessThanOrEqual(
+          bounds[subdivision]!.boundary,
+        );
+        for (let plate = 0; plate < state.plateCount; plate += 1) {
+          expect(
+            plateBoundaryCells[plate]! / Math.sqrt(plateCells[plate]!),
+            `${where} plate=${plate}`,
+          ).toBeLessThanOrEqual(bounds[subdivision]!.complexity);
+          const actualFraction = plateAreas[plate]! / totalArea;
+          expect(
+            Math.abs(actualFraction - state.targetFractions[plate]!) /
+              state.targetFractions[plate]!,
+            `${where} plate=${plate}`,
+          ).toBeLessThanOrEqual(0.3);
         }
         assertConnected(grid, state.plateId, state.plateCount);
       }
@@ -211,23 +291,21 @@ describe('initial state generation', () => {
   });
 
   it('continentIntegrity unifies small landmasses and cuts internal boundaries', () => {
-    // Acceptance (M3 final finishing B, threshold raised in the
-    // M3 final fix): internal continental boundary pairs at
-    // integrity 0.8 at most 50% of integrity 0 (10-seed
-    // average), small landmasses spanning multiple plates at
-    // most 20%, single connected region per plate. Measured in
-    // bench/continent-integrity.ts (seeds 1-10): at the previous
-    // 0.10 landmass threshold the pair ratio was 0.558 at n=6
-    // and 0.532 at n=7 (target missed: exempt >=10% landmasses
-    // held most remaining pairs); at the current
-    // INTEGRITY_MAX_LANDMASS_FRACTION = 0.20 it is 0.158 / 0.150,
-    // spanning landmasses 3.4% / 3.8%, components per plate 1.
-    // Trade-off recorded there: max plate-area deviation rose
-    // to 1.043 / 1.026 (a plate holding a ~15-19% landmass can
-    // reach ~2x its target area; ocean-only rebalancing cannot
-    // compensate), which is left as a known issue for M5.
-    // This test pins the measured behaviour at n=6, seeds 1-3
-    // (pair ratios 0.043, 0.717, 0.308; aggregate 0.353).
+    // Acceptance (M3 final finishing B): internal continental
+    // boundary pairs at integrity 0.8 at most 50% of integrity
+    // 0 (10-seed average), small landmasses spanning multiple
+    // plates at most 20%, single connected region per plate.
+    // Measured in bench/continent-integrity.ts (seeds 1-10) at
+    // the current INTEGRITY_MAX_LANDMASS_FRACTION = 0.10: pair
+    // ratio 0.558 at n=6 and 0.532 at n=7 (the 50% target is
+    // missed because exempt >=10% landmasses hold most
+    // remaining pairs), spanning landmasses 3.2% / 3.4%,
+    // components per plate 1, max area deviation 0.300 / 0.292.
+    // The 0.20 threshold reached pair ratios 0.158 / 0.150 but
+    // was not adopted (area deviation 1.043 / 1.026, convoluted
+    // boundaries; see defaults.ts). This test pins the measured
+    // behaviour at n=6, seeds 1-3 (pair ratios 0.043, 0.845,
+    // 0.687; aggregate 0.499).
     const grid = createSphereGrid(6);
     const config = DEFAULT_INITIAL_GENERATION_CONFIG;
     const internalPairs = (
