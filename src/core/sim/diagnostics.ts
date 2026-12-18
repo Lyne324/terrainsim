@@ -1,0 +1,241 @@
+// Diagnostics counters for one simulation step (spec 10.5):
+// the SimDiagnostics shape, its creation and per-step reset.
+
+export interface SimDiagnostics {
+  gapCells: number;
+  overlapCells: number;
+  /** Samples deleted by subduction (overlap-loser deletion), per step. */
+  deletedOverlapSamples: number;
+  /** Samples added by gap filling, per step. */
+  addedGapSamples: number;
+  /**
+   * Subset of addedGapSamples created as young oceanic crust
+   * (age in [0, dt) at creation, i.e. age < 2*dt at step end).
+   */
+  addedYoungGapSamples: number;
+  /** Samples added by divergent-band generation (fix B), per step. */
+  addedDivergentBandSamples: number;
+  /** Gap/divergent additions skipped for lack of capacity, per step. */
+  skippedCapacitySamples: number;
+  thinnedSamples: number;
+  resampleAddedSamples: number;
+  resampleSkippedCells: number;
+  // Continental-crust balance counters (M3 repair 2 diagnosis), per
+  // step. Loss causes: (a) continental-continental overlap deletion,
+  // (b) continental sample deleted at a continental-oceanic
+  // convergence (owner cell oceanic), (c) rift oceanization of a gap
+  // cell facing continental crust, (d) resample thinning / capacity
+  // thinning of continental samples, (e) other overlap deletion of a
+  // continental sample. Gains are counted alongside so the balance
+  // can be read: gap-fill continental additions, resample continental
+  // additions and island-arc continentalization.
+  deletedContinentalContContSamples: number;
+  deletedContinentalContOceanSamples: number;
+  deletedContinentalOtherSamples: number;
+  deletedOceanicOverlapSamples: number;
+  riftOceanizedGapSamples: number;
+  /** Continental margin samples oceanized by rift thinning (6.3). */
+  riftMarginOceanizedSamples: number;
+  /** Rift oceanizations with an adjacent divergent segment opening. */
+  riftOceanizedDivergentSamples: number;
+  /** Rift oceanizations using the fallback opening width. */
+  riftOceanizedFallbackSamples: number;
+  addedContinentalGapSamples: number;
+  thinnedContinentalSamples: number;
+  thinnedOceanicSamples: number;
+  resampleAddedContinentalSamples: number;
+  resampleAddedOceanicSamples: number;
+  /** Resample additions whose crustType differs from the cell field. */
+  resampleAddedCrustMismatchSamples: number;
+  islandArcContinentalizedSamples: number;
+  /** Continental samples protected from overlap deletion (owner oceanic). */
+  protectedContinentalSamples: number;
+  /** Cells reassigned by the majority filter. */
+  majorityFilteredCells: number;
+  /**
+   * Continental thickness transferred to surviving continental
+   * samples on continental-continental overlap merge / thinning,
+   * in km summed over samples (one sample ~ one cell area).
+   */
+  continentalThicknessTransferredKm: number;
+  /** Transferred thickness lost to the 70 km cap, same units. */
+  continentalThicknessCapLostKm: number;
+  // Volume-breakdown counters (M3 final repair diagnosis), per step,
+  // in km summed over samples (one sample ~ one mean cell area, so
+  // multiply by 4*pi*radiusKm^2/cellCount for km^3). The transfer
+  // counters are split by source (continental-continental merge vs
+  // thinning) and the cap loss is split into true 70 km cap
+  // truncation versus the non-transferred fraction / no-recipient
+  // loss, so "volume plus cap truncation added back" can be read.
+  deletedContinentalContContThicknessKm: number;
+  thinnedContinentalThicknessKm: number;
+  addedContinentalGapThicknessKm: number;
+  resampleAddedContinentalThicknessKm: number;
+  islandArcContinentalizedThicknessKm: number;
+  /** Arc thickening actually applied to continental samples. */
+  arcThickeningContinentalKm: number;
+  continentalThicknessTransferredMergeKm: number;
+  continentalThicknessTransferredThinningKm: number;
+  /** Thickness lost purely to the 70 km cap (transfer + arc). */
+  continentalThicknessCapTruncationKm: number;
+  /** Non-cap transfer loss: (1 - transferFraction) + no recipient. */
+  continentalThicknessTransferLossKm: number;
+  /** Stretched thickness of rift-oceanized gap crust (memo flow). */
+  riftOceanizedThicknessKm: number;
+  /**
+   * Resample additions created oceanic on a continental field cell
+   * (crustType rewrite in effect; existing samples are never
+   * rewritten continental -> oceanic).
+   */
+  resampleAddedOceanicOnContinentalFieldSamples: number;
+  // Continental gap-fill source breakdown (M3 finishing diagnosis),
+  // per step. Boundary categories, judged only from segments of
+  // the facing plate pair (chosen/other) incident to assigned
+  // neighbours of the gap cell: 0 interior/single facing plate,
+  // 1 qualifying rift (long divergent boundary), 2 divergent but
+  // not qualifying, 3 convergent, 4 other multi-plate boundary
+  // (transform same-pair segments, or no same-pair segment at
+  // all). Before the M3 final finishing the category used segments
+  // of ANY plate pair incident to the neighbours, so a convergent
+  // segment on the far side of a neighbour cell labelled the gap
+  // "convergent" even when the facing pair was diverging or
+  // transform; continentalGapCategoryDetail records that
+  // distinction: 0 interior, 1 qualifying rift, 2 divergent
+  // same-pair, 3 convergent same-pair, 4 transform same-pair,
+  // 5 no same-pair segment but another pair divergent/convergent
+  // segment incident to a neighbour (the old mislabelling),
+  // 6 no segment incident to any neighbour, 7 both divergent and
+  // convergent same-pair segments (curved boundary; counted as
+  // divergent in continentalGapByBoundaryType).
+  // Thickness histogram: 5 km bins at creation, bin k = [5k, 5k+5)
+  // km for k < 14, bin 14 = >= 70 km.
+  // Plate pairs are chosenPlate * plateCount + otherFacingPlate
+  // (other = the facing plate with most assigned neighbours besides
+  // the chosen one, or the chosen plate itself when single).
+  continentalGapByBoundaryType: Uint32Array;
+  continentalGapCategoryDetail: Uint32Array;
+  continentalGapThicknessHistogram: Uint32Array;
+  continentalGapPlatePairs: Uint32Array;
+  /**
+   * Gap classification counters (M3 final fix), per step, indexed
+   * by GAP_CLASS_*: gap cells by class, samples actually added
+   * by class, the continental subset of those samples and their
+   * thickness sum (km over samples). True-divergence continental
+   * generation is index GAP_CLASS_TRUE_DIVERGENCE_RIFT; hole and
+   * boundary interpolation (indices 0 and 3) recreate existing
+   * crust and are not new-crust generation.
+   */
+  gapClassCells: Uint32Array;
+  gapClassSamples: Uint32Array;
+  gapClassContinentalSamples: Uint32Array;
+  gapClassContinentalThicknessKm: Float64Array;
+  /** Field continental volume change from diffusion, km^3, per step. */
+  diffusionVolumeDeltaKm3: number;
+}
+export function createDiagnostics(plateCount: number): SimDiagnostics {
+  return {
+    gapCells: 0,
+    overlapCells: 0,
+    deletedOverlapSamples: 0,
+    addedGapSamples: 0,
+    addedYoungGapSamples: 0,
+    addedDivergentBandSamples: 0,
+    skippedCapacitySamples: 0,
+    thinnedSamples: 0,
+    resampleAddedSamples: 0,
+    resampleSkippedCells: 0,
+    deletedContinentalContContSamples: 0,
+    deletedContinentalContOceanSamples: 0,
+    deletedContinentalOtherSamples: 0,
+    deletedOceanicOverlapSamples: 0,
+    riftOceanizedGapSamples: 0,
+    riftMarginOceanizedSamples: 0,
+    riftOceanizedDivergentSamples: 0,
+    riftOceanizedFallbackSamples: 0,
+    addedContinentalGapSamples: 0,
+    thinnedContinentalSamples: 0,
+    thinnedOceanicSamples: 0,
+    resampleAddedContinentalSamples: 0,
+    resampleAddedOceanicSamples: 0,
+    resampleAddedCrustMismatchSamples: 0,
+    islandArcContinentalizedSamples: 0,
+    protectedContinentalSamples: 0,
+    majorityFilteredCells: 0,
+    continentalThicknessTransferredKm: 0,
+    continentalThicknessCapLostKm: 0,
+    deletedContinentalContContThicknessKm: 0,
+    thinnedContinentalThicknessKm: 0,
+    addedContinentalGapThicknessKm: 0,
+    resampleAddedContinentalThicknessKm: 0,
+    islandArcContinentalizedThicknessKm: 0,
+    arcThickeningContinentalKm: 0,
+    continentalThicknessTransferredMergeKm: 0,
+    continentalThicknessTransferredThinningKm: 0,
+    continentalThicknessCapTruncationKm: 0,
+    continentalThicknessTransferLossKm: 0,
+    riftOceanizedThicknessKm: 0,
+    resampleAddedOceanicOnContinentalFieldSamples: 0,
+    continentalGapByBoundaryType: new Uint32Array(5),
+    continentalGapCategoryDetail: new Uint32Array(8),
+    continentalGapThicknessHistogram: new Uint32Array(15),
+    continentalGapPlatePairs: new Uint32Array(plateCount * plateCount),
+    gapClassCells: new Uint32Array(4),
+    gapClassSamples: new Uint32Array(4),
+    gapClassContinentalSamples: new Uint32Array(4),
+    gapClassContinentalThicknessKm: new Float64Array(4),
+    diffusionVolumeDeltaKm3: 0,
+  };
+}
+
+export function resetDiagnostics(diagnostics: SimDiagnostics): void {
+  diagnostics.gapCells = 0;
+  diagnostics.overlapCells = 0;
+  diagnostics.deletedOverlapSamples = 0;
+  diagnostics.addedGapSamples = 0;
+  diagnostics.addedYoungGapSamples = 0;
+  diagnostics.addedDivergentBandSamples = 0;
+  diagnostics.skippedCapacitySamples = 0;
+  diagnostics.thinnedSamples = 0;
+  diagnostics.resampleAddedSamples = 0;
+  diagnostics.resampleSkippedCells = 0;
+  diagnostics.deletedContinentalContContSamples = 0;
+  diagnostics.deletedContinentalContOceanSamples = 0;
+  diagnostics.deletedContinentalOtherSamples = 0;
+  diagnostics.deletedOceanicOverlapSamples = 0;
+  diagnostics.riftOceanizedGapSamples = 0;
+  diagnostics.riftMarginOceanizedSamples = 0;
+  diagnostics.riftOceanizedDivergentSamples = 0;
+  diagnostics.riftOceanizedFallbackSamples = 0;
+  diagnostics.addedContinentalGapSamples = 0;
+  diagnostics.thinnedContinentalSamples = 0;
+  diagnostics.thinnedOceanicSamples = 0;
+  diagnostics.resampleAddedContinentalSamples = 0;
+  diagnostics.resampleAddedOceanicSamples = 0;
+  diagnostics.resampleAddedCrustMismatchSamples = 0;
+  diagnostics.islandArcContinentalizedSamples = 0;
+  diagnostics.protectedContinentalSamples = 0;
+  diagnostics.majorityFilteredCells = 0;
+  diagnostics.continentalThicknessTransferredKm = 0;
+  diagnostics.continentalThicknessCapLostKm = 0;
+  diagnostics.deletedContinentalContContThicknessKm = 0;
+  diagnostics.thinnedContinentalThicknessKm = 0;
+  diagnostics.addedContinentalGapThicknessKm = 0;
+  diagnostics.resampleAddedContinentalThicknessKm = 0;
+  diagnostics.islandArcContinentalizedThicknessKm = 0;
+  diagnostics.arcThickeningContinentalKm = 0;
+  diagnostics.continentalThicknessTransferredMergeKm = 0;
+  diagnostics.continentalThicknessTransferredThinningKm = 0;
+  diagnostics.continentalThicknessCapTruncationKm = 0;
+  diagnostics.continentalThicknessTransferLossKm = 0;
+  diagnostics.riftOceanizedThicknessKm = 0;
+  diagnostics.resampleAddedOceanicOnContinentalFieldSamples = 0;
+  diagnostics.continentalGapByBoundaryType.fill(0);
+  diagnostics.continentalGapCategoryDetail.fill(0);
+  diagnostics.continentalGapThicknessHistogram.fill(0);
+  diagnostics.continentalGapPlatePairs.fill(0);
+  diagnostics.gapClassCells.fill(0);
+  diagnostics.gapClassSamples.fill(0);
+  diagnostics.gapClassContinentalSamples.fill(0);
+  diagnostics.gapClassContinentalThicknessKm.fill(0);
+  diagnostics.diffusionVolumeDeltaKm3 = 0;
+}

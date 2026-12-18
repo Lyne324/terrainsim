@@ -1,0 +1,787 @@
+// Simulation state: constants, process config, the plate table,
+// crust samples (SoA), world fields and preallocated work buffers
+// (spec 3.2-3.4, 10.3), plus state creation and the sample-table
+// primitives (add/delete, continental thickness transfer) shared
+// by the process modules. Lowest layer: imports no process module.
+// createSimState here allocates and fills the state; index.ts
+// completes initialisation (rotation matrices, boundary
+// classification, convergence distance, elevation) so this
+// module stays below rotate/boundary/converge/fields.
+
+import {
+  PLANET_DEFAULTS,
+  SIMULATION_DEFAULTS,
+  SIMULATION_PROCESS_DEFAULTS,
+} from '../../config/defaults.ts';
+import { type SphereGrid } from '../grid.ts';
+import { type Profiler, createProfiler } from '../perf.ts';
+import { type Rng, createRng, deriveSeed } from '../rng.ts';
+import { type SimDiagnostics, createDiagnostics } from './diagnostics.ts';
+
+export const CRUST_OCEANIC = 0;
+
+export const CRUST_CONTINENTAL = 1;
+
+export const BOUNDARY_INTERIOR = 0;
+
+export const BOUNDARY_CONVERGENT = 1;
+
+export const BOUNDARY_DIVERGENT = 2;
+
+export const BOUNDARY_TRANSFORM = 3;
+
+// Convergence sub-kind stored per boundary segment (work buffer only).
+export const CONVERGENCE_NONE = 0;
+
+export const CONVERGENCE_OCEANIC_CONTINENTAL = 1;
+
+export const CONVERGENCE_OCEANIC_OCEANIC = 2;
+
+export const CONVERGENCE_CONTINENTAL_CONTINENTAL = 3;
+
+// Per-cell assignment outcome of the latest assign phase.
+export const CELL_ASSIGNED = 0;
+
+export const CELL_GAP = 1;
+
+export const CELL_OVERLAP = 2;
+
+// Gap-cell classification (M3 final fix, spec 6.2/6.3), judged
+// from the owner plates of determined cells within
+// gapClassificationRingDepth rings of the gap cell:
+// (a) one plate only: a sample-density hole inside that plate,
+//     filled by interpolation (not new crust);
+// (b) two or more plates and the facing pair diverges, oceanic
+//     facing crust: true divergence, new young oceanic crust;
+// (c) two or more plates, the facing pair diverges and both
+//     sides are continental: true divergence, continental rift;
+// (d) two or more plates but the facing pair converges or is
+//     transform: filled by interpolation from the nearer plate
+//     (not new crust).
+export const GAP_CLASS_HOLE = 0;
+
+export const GAP_CLASS_TRUE_DIVERGENCE_OCEANIC = 1;
+
+export const GAP_CLASS_TRUE_DIVERGENCE_RIFT = 2;
+
+export const GAP_CLASS_BOUNDARY_INTERPOLATION = 3;
+
+export interface SimulationProcessConfig {
+  dtMyr: number;
+  radiusKm: number;
+  profilerEnabled: boolean;
+  kmPerMyrPerCmYr: number;
+  metersPerKilometer: number;
+  sampleCapacityFactor: number;
+  searchRadiusFactor: number;
+  boundaryEpsilonCmYr: number;
+  boundaryNormalSmoothingDepth: number;
+  oceanicThicknessKm: number;
+  riftOceanicThresholdKm: number;
+  riftZoneWidthKm: number;
+  gapClassificationRingDepth: number;
+  gapHoleSearchRadiusFactor: number;
+  riftOpeningFallbackSpacingFactor: number;
+  collisionWidthKm: number;
+  arcInnerKm: number;
+  arcOuterKm: number;
+  arcThickeningKmPerMyrPerCmYr: number;
+  islandArcContinentalThresholdKm: number;
+  maxThicknessKm: number;
+  sedimentAccretionFraction: number;
+  trenchWidthKm: number;
+  trenchDepthKm: number;
+  resampleIntervalSteps: number;
+  resampleCrowdedThreshold: number;
+  sampleDensityTarget: number;
+  capacityForcedThinUsageRatio: number;
+  capacityForcedThinThreshold: number;
+  idwEpsilonSpacingSquaredFactor: number;
+  riftMinDivergentBoundaryLengthKm: number;
+  isolatedFragmentMaxAreaFraction: number;
+  majorityFilterSameNeighborMax: number;
+  majorityFilterEnabled: boolean;
+  gapContinentalNeighborFraction: number;
+  continentalOwnershipWeightFactor: number;
+  continentalThicknessTransferFraction: number;
+  crustDiffusionKm2PerMyr: number;
+  crustDiffusionStabilityLimit: number;
+  crustDiffusionWritebackRelaxation: number;
+  convergenceKernelMode: number;
+  arcKernelHalfWidthKm: number;
+  fieldConvergenceThickeningEnabled: boolean;
+}
+
+export const DEFAULT_SIMULATION_CONFIG: SimulationProcessConfig = {
+  dtMyr: SIMULATION_DEFAULTS.dtMyr,
+  radiusKm: PLANET_DEFAULTS.radiusKm,
+  profilerEnabled: true,
+  ...SIMULATION_PROCESS_DEFAULTS,
+};
+
+/** Subset of GeneratedInitialState that createSimState consumes. */
+export interface SimInitInput {
+  crustType: Uint8Array;
+  thickness: Float32Array;
+  age: Float32Array;
+  plateId: Uint16Array;
+  plateCount: number;
+  omega0: Float64Array;
+  elevationM: Float32Array;
+  boundaryType: Uint8Array;
+}
+
+export interface PlateTable {
+  count: number;
+  id: Uint16Array;
+  /** Cumulative rotation, local -> world, [x,y,z,w] per plate. */
+  quaternion: Float64Array;
+  /** Current angular velocity, world frame, rad/Myr. Fixed in M3. */
+  omega: Float64Array;
+  omega0: Float64Array;
+  /** Row-major rotation matrix per plate (work buffer). */
+  rotationMatrix: Float64Array;
+}
+
+export interface CrustSamples {
+  capacity: number;
+  aliveCount: number;
+  /** Plate-local unit vectors, 3 per sample. */
+  local: Float32Array;
+  /** World unit vectors, 3 per sample. */
+  world: Float32Array;
+  plate: Uint16Array;
+  crustType: Uint8Array;
+  thickness: Float32Array;
+  age: Float32Array;
+  volcanic: Float32Array;
+  sediment: Float32Array;
+  originTimeMyr: Float32Array;
+  /** Owning world-grid cell; also the hint for the next nearest search. */
+  cell: Int32Array;
+  alive: Uint8Array;
+  /** Compact list of alive sample indices (swap-remove on delete). */
+  aliveList: Int32Array;
+  aliveIndex: Int32Array;
+  freeList: Int32Array;
+  freeCount: number;
+}
+
+export interface WorldFields {
+  elevation: Float32Array;
+  plateId: Uint16Array;
+  crustType: Uint8Array;
+  thickness: Float32Array;
+  age: Float32Array;
+  volcanic: Float32Array;
+  sediment: Float32Array;
+  boundaryType: Uint8Array;
+}
+
+export interface SimWorkBuffers {
+  bucketCounts: Uint32Array;
+  bucketOffsets: Uint32Array;
+  bucketCursor: Uint32Array;
+  bucketEntries: Int32Array;
+  cellKind: Uint8Array;
+  cellSample: Int32Array;
+  gapCells: Int32Array;
+  gapCellCount: number;
+  overlapCells: Int32Array;
+  overlapCellCount: number;
+  cellConvergentPlateA1: Int32Array;
+  cellConvergentPlateB1: Int32Array;
+  cellConvergentPlateA2: Int32Array;
+  cellConvergentPlateB2: Int32Array;
+  candidateIndices: Int32Array;
+  candidateDistSq: Float32Array;
+  candidatePlates: Int32Array;
+  candidateBestSample: Int32Array;
+  candidateBestDistSq: Float64Array;
+  candidateWeightSum: Float64Array;
+  plateCandidateStamp: Int32Array;
+  plateCandidateSlot: Int32Array;
+  assignGeneration: number;
+  // Gap classification scratch (M3 final fix): per-gap-ordinal
+  // class, facing plates (A = nearer determined cell), facing
+  // pair v_n (cm/yr, convergent positive as in segmentVnCmYr),
+  // largest same-pair divergent component (segments) and nearest
+  // determined cell. Sized by cellCount (gap count <= cellCount).
+  gapClass: Uint8Array;
+  gapPlateA: Int32Array;
+  gapPlateB: Int32Array;
+  gapVnCmYr: Float32Array;
+  gapRiftComponentSegments: Int32Array;
+  gapNearestCell: Int32Array;
+  // Per-plate scratch while classifying one gap cell.
+  facingPlates: Int32Array;
+  facingCellCount: Int32Array;
+  facingContinentalCellCount: Int32Array;
+  facingNearestCell: Int32Array;
+  facingNearestDistSq: Float64Array;
+  segmentCellI: Int32Array;
+  segmentCellJ: Int32Array;
+  segmentPlateI: Int32Array;
+  segmentPlateJ: Int32Array;
+  segmentType: Uint8Array;
+  segmentKind: Uint8Array;
+  segmentRawVnCmYr: Float32Array;
+  segmentVnCmYr: Float32Array;
+  segmentVelocityDiff: Float32Array;
+  segmentBucketCounts: Uint32Array;
+  segmentBucketOffsets: Uint32Array;
+  segmentBucketCursor: Uint32Array;
+  segmentBucketEntries: Int32Array;
+  segmentVisitedStamp: Int32Array;
+  segmentQueue: Int32Array;
+  segmentDistance: Int32Array;
+  segmentBfsGeneration: number;
+  segmentAdjacency: Int32Array;
+  segmentAdjacencyCount: Uint8Array;
+  segmentMidpoint: Float32Array;
+  segmentNormal: Float32Array;
+  segmentSubductingPlate: Int32Array;
+  segmentUpperPlate: Int32Array;
+  /** Same-plate-pair divergent component size (segments), 0 if none. */
+  segmentComponentSize: Int32Array;
+  segmentCount: number;
+  boundaryDistanceKm: Float32Array;
+  nearestConvergentSegment: Int32Array;
+  convergenceStamp: Int32Array;
+  convergenceGeneration: number;
+  bfsQueue: Int32Array;
+  bfsVisitedStamp: Int32Array;
+  bfsDistance: Int32Array;
+  bfsGeneration: number;
+  elevationBase: Float32Array;
+  elevationSmooth: Float32Array;
+  componentId: Int32Array;
+  componentSizes: Int32Array;
+  componentPlates: Int32Array;
+  plateLargestComponent: Int32Array;
+  plateMainComponent: Int32Array;
+  flipCells: Int32Array;
+  flipTargetPlate: Int32Array;
+  flipSourceCell: Int32Array;
+  resampleSums: Float64Array;
+  resampleNearestSample: number;
+  resampleNearestDistSq: number;
+  resampleNearestContinentalSample: number;
+  resampleNearestContinentalDistSq: number;
+  resampleFoundCount: number;
+  /** Per-cell thickness delta from lateral diffusion (work). */
+  diffusionDeltaKm: Float32Array;
+  /** Top convergent-segment candidates per cell, stride 4 (work). */
+  convergenceCandidates: Int32Array;
+  convergenceParent: Int32Array;
+  convergenceCandidateDistSq: Float32Array;
+  /** Precomputed arc thickening delta per cell, km (work). */
+  convergenceDeltaKm: Float32Array;
+  convergenceDeltaKind: Uint8Array;
+  convergenceDeltaUpperPlate: Int32Array;
+}
+
+export interface SimState {
+  grid: SphereGrid;
+  config: SimulationProcessConfig;
+  timeMyr: number;
+  step: number;
+  rng: Rng;
+  profiler: Profiler;
+  fields: WorldFields;
+  plates: PlateTable;
+  samples: CrustSamples;
+  work: SimWorkBuffers;
+  diagnostics: SimDiagnostics;
+}
+
+function resolveConfig(
+  partial: Partial<SimulationProcessConfig>,
+): SimulationProcessConfig {
+  const config: SimulationProcessConfig = {
+    ...DEFAULT_SIMULATION_CONFIG,
+    ...partial,
+  };
+  const positive: (keyof SimulationProcessConfig)[] = [
+    'dtMyr',
+    'radiusKm',
+    'kmPerMyrPerCmYr',
+    'metersPerKilometer',
+    'searchRadiusFactor',
+    'oceanicThicknessKm',
+    'riftOceanicThresholdKm',
+    'riftZoneWidthKm',
+    'collisionWidthKm',
+    'arcOuterKm',
+    'islandArcContinentalThresholdKm',
+    'maxThicknessKm',
+    'trenchWidthKm',
+  ];
+  for (const key of positive) {
+    const value = config[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+      throw new RangeError(`Simulation config ${key} must be positive`);
+    }
+  }
+  if (
+    !Number.isFinite(config.sampleCapacityFactor) ||
+    config.sampleCapacityFactor < 1
+  ) {
+    throw new RangeError('sampleCapacityFactor must be at least 1');
+  }
+  if (
+    !Number.isFinite(config.boundaryEpsilonCmYr) ||
+    config.boundaryEpsilonCmYr < 0 ||
+    !Number.isFinite(config.arcInnerKm) ||
+    config.arcInnerKm < 0 ||
+    config.arcInnerKm >= config.arcOuterKm ||
+    !Number.isFinite(config.arcThickeningKmPerMyrPerCmYr) ||
+    config.arcThickeningKmPerMyrPerCmYr < 0 ||
+    !Number.isFinite(config.trenchDepthKm) ||
+    config.trenchDepthKm < 0 ||
+    !Number.isFinite(config.riftOpeningFallbackSpacingFactor) ||
+    config.riftOpeningFallbackSpacingFactor < 0 ||
+    !Number.isFinite(config.idwEpsilonSpacingSquaredFactor) ||
+    config.idwEpsilonSpacingSquaredFactor < 0 ||
+    !Number.isFinite(config.riftMinDivergentBoundaryLengthKm) ||
+    config.riftMinDivergentBoundaryLengthKm < 0 ||
+    !Number.isFinite(config.isolatedFragmentMaxAreaFraction) ||
+    config.isolatedFragmentMaxAreaFraction < 0 ||
+    config.isolatedFragmentMaxAreaFraction > 1 ||
+    !Number.isInteger(config.majorityFilterSameNeighborMax) ||
+    config.majorityFilterSameNeighborMax < 0 ||
+    !Number.isFinite(config.gapContinentalNeighborFraction) ||
+    config.gapContinentalNeighborFraction < 0 ||
+    config.gapContinentalNeighborFraction > 1 ||
+    !Number.isFinite(config.continentalOwnershipWeightFactor) ||
+    config.continentalOwnershipWeightFactor <= 0 ||
+    !Number.isFinite(config.continentalThicknessTransferFraction) ||
+    config.continentalThicknessTransferFraction < 0 ||
+    config.continentalThicknessTransferFraction > 1 ||
+    !Number.isFinite(config.crustDiffusionKm2PerMyr) ||
+    config.crustDiffusionKm2PerMyr < 0 ||
+    !Number.isFinite(config.crustDiffusionStabilityLimit) ||
+    config.crustDiffusionStabilityLimit <= 0 ||
+    config.crustDiffusionStabilityLimit >= 1 ||
+    !Number.isInteger(config.convergenceKernelMode) ||
+    config.convergenceKernelMode < 0 ||
+    config.convergenceKernelMode > 2 ||
+    !Number.isFinite(config.arcKernelHalfWidthKm) ||
+    config.arcKernelHalfWidthKm <= 0 ||
+    !Number.isInteger(config.gapClassificationRingDepth) ||
+    config.gapClassificationRingDepth < 1 ||
+    !Number.isFinite(config.gapHoleSearchRadiusFactor) ||
+    config.gapHoleSearchRadiusFactor <= 0
+  ) {
+    throw new RangeError('Invalid simulation process config value');
+  }
+  if (typeof config.majorityFilterEnabled !== 'boolean') {
+    throw new RangeError('majorityFilterEnabled must be a boolean');
+  }
+  if (typeof config.fieldConvergenceThickeningEnabled !== 'boolean') {
+    throw new RangeError('fieldConvergenceThickeningEnabled must be a boolean');
+  }
+  if (
+    !Number.isFinite(config.capacityForcedThinUsageRatio) ||
+    config.capacityForcedThinUsageRatio <= 0 ||
+    config.capacityForcedThinUsageRatio > 1 ||
+    !Number.isInteger(config.capacityForcedThinThreshold) ||
+    config.capacityForcedThinThreshold < 2
+  ) {
+    throw new RangeError(
+      'capacityForcedThinUsageRatio must be in (0, 1] and ' +
+        'capacityForcedThinThreshold an integer >= 2',
+    );
+  }
+  if (
+    !Number.isInteger(config.boundaryNormalSmoothingDepth) ||
+    config.boundaryNormalSmoothingDepth < 0 ||
+    !Number.isInteger(config.resampleIntervalSteps) ||
+    config.resampleIntervalSteps < 0 ||
+    !Number.isInteger(config.resampleCrowdedThreshold) ||
+    config.resampleCrowdedThreshold < 2 ||
+    !Number.isFinite(config.sampleDensityTarget) ||
+    config.sampleDensityTarget <= 0
+  ) {
+    throw new RangeError(
+      'resampleIntervalSteps must be an integer >= 0 and ' +
+        'resampleCrowdedThreshold an integer >= 2',
+    );
+  }
+  return config;
+}
+
+function validateInit(init: SimInitInput, grid: SphereGrid): void {
+  const cellCount = grid.cellCount;
+  if (
+    init.crustType.length !== cellCount ||
+    init.thickness.length !== cellCount ||
+    init.age.length !== cellCount ||
+    init.plateId.length !== cellCount ||
+    init.elevationM.length !== cellCount ||
+    init.boundaryType.length !== cellCount
+  ) {
+    throw new RangeError('Initial state arrays must match the grid');
+  }
+  if (
+    !Number.isInteger(init.plateCount) ||
+    init.plateCount < 1 ||
+    init.plateCount > 0xffff
+  ) {
+    throw new RangeError('plateCount must be between 1 and 65535');
+  }
+  if (init.omega0.length !== init.plateCount * 3) {
+    throw new RangeError('omega0 must hold 3 components per plate');
+  }
+  for (let index = 0; index < init.omega0.length; index += 1) {
+    if (!Number.isFinite(init.omega0[index])) {
+      throw new RangeError('omega0 must contain finite values');
+    }
+  }
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    if (init.plateId[cell]! >= init.plateCount) {
+      throw new RangeError(`plateId out of range at cell ${cell}`);
+    }
+    const crust = init.crustType[cell]!;
+    if (crust !== CRUST_OCEANIC && crust !== CRUST_CONTINENTAL) {
+      throw new RangeError(`Unknown crust type at cell ${cell}`);
+    }
+    if (!Number.isFinite(init.thickness[cell]) || init.thickness[cell]! <= 0) {
+      throw new RangeError(`Invalid thickness at cell ${cell}`);
+    }
+    if (!Number.isFinite(init.age[cell]) || init.age[cell]! < 0) {
+      throw new RangeError(`Invalid age at cell ${cell}`);
+    }
+  }
+}
+
+export function createSimState(
+  init: SimInitInput,
+  grid: SphereGrid,
+  config: Partial<SimulationProcessConfig>,
+  seed: number,
+): SimState {
+  const resolved = resolveConfig(config);
+  validateInit(init, grid);
+  const cellCount = grid.cellCount;
+  const plateCount = init.plateCount;
+  const capacity = Math.floor(cellCount * resolved.sampleCapacityFactor);
+  const edgeCount = grid.neighborIndices.length / 2;
+
+  const plates: PlateTable = {
+    count: plateCount,
+    id: new Uint16Array(plateCount),
+    quaternion: new Float64Array(plateCount * 4),
+    omega: new Float64Array(init.omega0),
+    omega0: new Float64Array(init.omega0),
+    rotationMatrix: new Float64Array(plateCount * 9),
+  };
+  for (let plate = 0; plate < plateCount; plate += 1) {
+    plates.id[plate] = plate;
+    plates.quaternion[plate * 4 + 3] = 1;
+  }
+
+  const samples: CrustSamples = {
+    capacity,
+    aliveCount: cellCount,
+    local: new Float32Array(capacity * 3),
+    world: new Float32Array(capacity * 3),
+    plate: new Uint16Array(capacity),
+    crustType: new Uint8Array(capacity),
+    thickness: new Float32Array(capacity),
+    age: new Float32Array(capacity),
+    volcanic: new Float32Array(capacity),
+    sediment: new Float32Array(capacity),
+    originTimeMyr: new Float32Array(capacity),
+    cell: new Int32Array(capacity),
+    alive: new Uint8Array(capacity),
+    aliveList: new Int32Array(capacity),
+    aliveIndex: new Int32Array(capacity),
+    freeList: new Int32Array(capacity),
+    freeCount: 0,
+  };
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    const offset = cell * 3;
+    samples.local[offset] = grid.positions[offset]!;
+    samples.local[offset + 1] = grid.positions[offset + 1]!;
+    samples.local[offset + 2] = grid.positions[offset + 2]!;
+    samples.world[offset] = grid.positions[offset]!;
+    samples.world[offset + 1] = grid.positions[offset + 1]!;
+    samples.world[offset + 2] = grid.positions[offset + 2]!;
+    samples.plate[cell] = init.plateId[cell]!;
+    samples.crustType[cell] = init.crustType[cell]!;
+    samples.thickness[cell] = init.thickness[cell]!;
+    // Continental age stays 0 (spec 3.2: unused for continental).
+    samples.age[cell] =
+      init.crustType[cell] === CRUST_CONTINENTAL ? 0 : init.age[cell]!;
+    samples.cell[cell] = cell;
+    samples.alive[cell] = 1;
+    samples.aliveList[cell] = cell;
+    samples.aliveIndex[cell] = cell;
+  }
+  // Free list as a stack; popping yields cellCount, cellCount+1, ...
+  for (let index = capacity - 1; index >= cellCount; index -= 1) {
+    samples.freeList[samples.freeCount] = index;
+    samples.freeCount += 1;
+  }
+
+  const state: SimState = {
+    grid,
+    config: resolved,
+    timeMyr: 0,
+    step: 0,
+    rng: createRng(deriveSeed(seed, 'simulation')),
+    profiler: createProfiler(resolved.profilerEnabled),
+    fields: {
+      elevation: new Float32Array(init.elevationM),
+      plateId: new Uint16Array(init.plateId),
+      crustType: new Uint8Array(init.crustType),
+      thickness: new Float32Array(init.thickness),
+      age: new Float32Array(init.age),
+      volcanic: new Float32Array(cellCount),
+      sediment: new Float32Array(cellCount),
+      boundaryType: new Uint8Array(cellCount),
+    },
+    plates,
+    samples,
+    work: {
+      bucketCounts: new Uint32Array(cellCount),
+      bucketOffsets: new Uint32Array(cellCount + 1),
+      bucketCursor: new Uint32Array(cellCount),
+      bucketEntries: new Int32Array(capacity),
+      cellKind: new Uint8Array(cellCount),
+      cellSample: new Int32Array(cellCount),
+      gapCells: new Int32Array(cellCount),
+      gapCellCount: 0,
+      overlapCells: new Int32Array(cellCount),
+      overlapCellCount: 0,
+      cellConvergentPlateA1: new Int32Array(cellCount),
+      cellConvergentPlateB1: new Int32Array(cellCount),
+      cellConvergentPlateA2: new Int32Array(cellCount),
+      cellConvergentPlateB2: new Int32Array(cellCount),
+      candidateIndices: new Int32Array(capacity),
+      candidateDistSq: new Float32Array(capacity),
+      candidatePlates: new Int32Array(plateCount),
+      candidateBestSample: new Int32Array(plateCount),
+      candidateBestDistSq: new Float64Array(plateCount),
+      candidateWeightSum: new Float64Array(plateCount),
+      plateCandidateStamp: new Int32Array(plateCount),
+      plateCandidateSlot: new Int32Array(plateCount),
+      assignGeneration: 0,
+      gapClass: new Uint8Array(cellCount),
+      gapPlateA: new Int32Array(cellCount),
+      gapPlateB: new Int32Array(cellCount),
+      gapVnCmYr: new Float32Array(cellCount),
+      gapRiftComponentSegments: new Int32Array(cellCount),
+      gapNearestCell: new Int32Array(cellCount),
+      facingPlates: new Int32Array(plateCount),
+      facingCellCount: new Int32Array(plateCount),
+      facingContinentalCellCount: new Int32Array(plateCount),
+      facingNearestCell: new Int32Array(plateCount),
+      facingNearestDistSq: new Float64Array(plateCount),
+      segmentCellI: new Int32Array(edgeCount),
+      segmentCellJ: new Int32Array(edgeCount),
+      segmentPlateI: new Int32Array(edgeCount),
+      segmentPlateJ: new Int32Array(edgeCount),
+      segmentType: new Uint8Array(edgeCount),
+      segmentKind: new Uint8Array(edgeCount),
+      segmentRawVnCmYr: new Float32Array(edgeCount),
+      segmentVnCmYr: new Float32Array(edgeCount),
+      segmentVelocityDiff: new Float32Array(edgeCount * 3),
+      segmentBucketCounts: new Uint32Array(cellCount),
+      segmentBucketOffsets: new Uint32Array(cellCount + 1),
+      segmentBucketCursor: new Uint32Array(cellCount),
+      segmentBucketEntries: new Int32Array(edgeCount * 2),
+      segmentVisitedStamp: new Int32Array(edgeCount),
+      segmentQueue: new Int32Array(edgeCount),
+      segmentDistance: new Int32Array(edgeCount),
+      segmentBfsGeneration: 0,
+      // Fixed stride 10: a segment shares an endpoint with at most
+      // 10 other segments (5 + 5 around its two endpoint cells).
+      segmentAdjacency: new Int32Array(edgeCount * 10),
+      segmentAdjacencyCount: new Uint8Array(edgeCount),
+      segmentMidpoint: new Float32Array(edgeCount * 3),
+      segmentNormal: new Float32Array(edgeCount * 3),
+      segmentSubductingPlate: new Int32Array(edgeCount),
+      segmentUpperPlate: new Int32Array(edgeCount),
+      segmentComponentSize: new Int32Array(edgeCount),
+      segmentCount: 0,
+      boundaryDistanceKm: new Float32Array(cellCount),
+      nearestConvergentSegment: new Int32Array(cellCount),
+      convergenceStamp: new Int32Array(cellCount),
+      convergenceGeneration: 0,
+      bfsQueue: new Int32Array(cellCount),
+      bfsVisitedStamp: new Int32Array(cellCount),
+      bfsDistance: new Int32Array(cellCount),
+      bfsGeneration: 0,
+      elevationBase: new Float32Array(cellCount),
+      elevationSmooth: new Float32Array(cellCount),
+      componentId: new Int32Array(cellCount),
+      componentSizes: new Int32Array(cellCount),
+      componentPlates: new Int32Array(cellCount),
+      plateLargestComponent: new Int32Array(plateCount),
+      plateMainComponent: new Int32Array(plateCount),
+      flipCells: new Int32Array(cellCount),
+      flipTargetPlate: new Int32Array(cellCount),
+      flipSourceCell: new Int32Array(cellCount),
+      resampleSums: new Float64Array(9),
+      resampleNearestSample: -1,
+      resampleNearestDistSq: Infinity,
+      resampleNearestContinentalSample: -1,
+      resampleNearestContinentalDistSq: Infinity,
+      resampleFoundCount: 0,
+      diffusionDeltaKm: new Float32Array(cellCount),
+      convergenceCandidates: new Int32Array(cellCount * 4),
+      convergenceParent: new Int32Array(cellCount),
+      convergenceCandidateDistSq: new Float32Array(cellCount * 4),
+      convergenceDeltaKm: new Float32Array(cellCount),
+      convergenceDeltaKind: new Uint8Array(cellCount),
+      convergenceDeltaUpperPlate: new Int32Array(cellCount),
+    },
+    diagnostics: createDiagnostics(plateCount),
+  };
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    if (state.fields.crustType[cell] === CRUST_CONTINENTAL) {
+      state.fields.age[cell] = 0;
+    }
+  }
+  state.work.cellSample.fill(-1);
+  state.work.nearestConvergentSegment.fill(-1);
+  state.work.boundaryDistanceKm.fill(Infinity);
+
+  return state;
+}
+
+export function deleteSample(state: SimState, sample: number): void {
+  const { samples } = state;
+  if (samples.alive[sample] === 0) {
+    return;
+  }
+  samples.alive[sample] = 0;
+  samples.aliveCount -= 1;
+  const removedIndex = samples.aliveIndex[sample]!;
+  const lastSample = samples.aliveList[samples.aliveCount]!;
+  samples.aliveList[removedIndex] = lastSample;
+  samples.aliveIndex[lastSample] = removedIndex;
+  samples.freeList[samples.freeCount] = sample;
+  samples.freeCount += 1;
+}
+
+// Adds a sample at a world position; local = M^T * world. Returns the
+// sample index, or -1 when the preallocated capacity is exhausted.
+export function addSample(
+  state: SimState,
+  plate: number,
+  worldX: number,
+  worldY: number,
+  worldZ: number,
+  crustType: number,
+  thickness: number,
+  age: number,
+  volcanic: number,
+  sediment: number,
+  cell: number,
+): number {
+  const { samples, plates } = state;
+  if (samples.freeCount === 0) {
+    return -1;
+  }
+  samples.freeCount -= 1;
+  const sample = samples.freeList[samples.freeCount]!;
+  const m = plate * 9;
+  const matrix = plates.rotationMatrix;
+  const lx =
+    matrix[m]! * worldX + matrix[m + 3]! * worldY + matrix[m + 6]! * worldZ;
+  const ly =
+    matrix[m + 1]! * worldX + matrix[m + 4]! * worldY + matrix[m + 7]! * worldZ;
+  const lz =
+    matrix[m + 2]! * worldX + matrix[m + 5]! * worldY + matrix[m + 8]! * worldZ;
+  const inverseLocal = 1 / Math.sqrt(lx * lx + ly * ly + lz * lz);
+  const inverseWorld =
+    1 / Math.sqrt(worldX * worldX + worldY * worldY + worldZ * worldZ);
+  const offset = sample * 3;
+  samples.local[offset] = lx * inverseLocal;
+  samples.local[offset + 1] = ly * inverseLocal;
+  samples.local[offset + 2] = lz * inverseLocal;
+  samples.world[offset] = worldX * inverseWorld;
+  samples.world[offset + 1] = worldY * inverseWorld;
+  samples.world[offset + 2] = worldZ * inverseWorld;
+  samples.plate[sample] = plate;
+  samples.crustType[sample] = crustType;
+  samples.thickness[sample] = thickness;
+  samples.age[sample] = crustType === CRUST_CONTINENTAL ? 0 : age;
+  samples.volcanic[sample] = volcanic;
+  samples.sediment[sample] = sediment;
+  samples.originTimeMyr[sample] = state.timeMyr;
+  samples.cell[sample] = cell;
+  samples.alive[sample] = 1;
+  samples.aliveList[samples.aliveCount] = sample;
+  samples.aliveIndex[sample] = samples.aliveCount;
+  samples.aliveCount += 1;
+  return sample;
+}
+
+// Transfers a deleted continental sample's thickness to surviving
+// continental samples of the owner plate in the same cell, split
+// equally and capped at maxThicknessKm, so
+// continental volume (thickness x cell area, one sample ~ one cell)
+// is preserved when continental crust is removed by overlap merge
+// or thinning. Excess over the cap is lost (gravity-collapse
+// simplification, 6.4) and counted in the diagnostics.
+export function transferContinentalThickness(
+  state: SimState,
+  cell: number,
+  ownerPlate: number,
+  thicknessKm: number,
+  excludeSample = -1,
+  source: 'merge' | 'thinning' = 'merge',
+): void {
+  const { samples, work, config, diagnostics } = state;
+  // Recipients are the owner plate's continental samples in the
+  // same cell only: spreading the transfer over neighbouring cells
+  // thickened a wide zone toward the cap and grew continental
+  // volume +17 to +65% over 300 steps at n=6 in diagnosis, while
+  // same-cell transfer concentrates shortening where the overlap
+  // was consumed (excess over the cap is the gravity-collapse loss).
+  let recipientCount = 0;
+  const start = work.bucketOffsets[cell]!;
+  const end = work.bucketOffsets[cell + 1]!;
+  for (let slot = start; slot < end; slot += 1) {
+    const sample = work.bucketEntries[slot]!;
+    if (
+      sample !== excludeSample &&
+      samples.alive[sample] === 1 &&
+      samples.plate[sample] === ownerPlate &&
+      samples.crustType[sample] === CRUST_CONTINENTAL
+    ) {
+      work.candidateIndices[recipientCount] = sample;
+      recipientCount += 1;
+    }
+  }
+  if (recipientCount === 0) {
+    diagnostics.continentalThicknessCapLostKm += thicknessKm;
+    diagnostics.continentalThicknessTransferLossKm += thicknessKm;
+    return;
+  }
+  const share =
+    (thicknessKm * config.continentalThicknessTransferFraction) /
+    recipientCount;
+  const fractionLoss =
+    thicknessKm * (1 - config.continentalThicknessTransferFraction);
+  diagnostics.continentalThicknessCapLostKm += fractionLoss;
+  diagnostics.continentalThicknessTransferLossKm += fractionLoss;
+  for (let index = 0; index < recipientCount; index += 1) {
+    const sample = work.candidateIndices[index]!;
+    const room = config.maxThicknessKm - samples.thickness[sample]!;
+    const added = Math.min(share, Math.max(0, room));
+    samples.thickness[sample] = samples.thickness[sample]! + added;
+    diagnostics.continentalThicknessTransferredKm += added;
+    if (source === 'merge') {
+      diagnostics.continentalThicknessTransferredMergeKm += added;
+    } else {
+      diagnostics.continentalThicknessTransferredThinningKm += added;
+    }
+    diagnostics.continentalThicknessCapLostKm += share - added;
+    diagnostics.continentalThicknessCapTruncationKm += share - added;
+  }
+}

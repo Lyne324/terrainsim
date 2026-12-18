@@ -1,0 +1,279 @@
+# terrainsim シミュレーション中核のアーキテクチャ
+
+M4(火山・侵食)とM5(力・イベント)を実装するエージェントが最初に読む文書。
+対象は `src/core/sim/`(旧 `src/core/sim.ts`、M3完了後に動作を変えず分割)。
+仕様の正は `docs/spec.md`(主に第3章データモデル、第5章プレート運動、
+第6章地学プロセス、第10章非機能要件)、作業ルールの正は `AGENTS.md`。
+本書は「どこに何があり、どの順で動き、何を壊してはいけないか」の地図である。
+
+公開APIは従来どおり `src/core/sim.ts` から import する
+(`createSimState`、`stepSimulation`、`SimState` などの型、境界・地殻・
+隙間分類の定数、`DEFAULT_SIMULATION_CONFIG`、`crustDiffusionAlpha`、
+`diffuseContinentalCrust`)。`src/core/sim.ts` は
+`export * from './sim/index.ts'` の転送だけであり、実体は
+`src/core/sim/index.ts` が再エクスポートする。UI・bench・テストの
+import パスは変えないこと。
+
+## モジュール一覧と責務
+
+| ファイル             | 行数 | 責務                                                                                                                 | 主な公開関数(モジュール内)                                                                                 |
+| -------------------- | ---: | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `sim/state.ts`       |  799 | 定数、プロセス設定、型(`SimState`、プレート表、サンプル、フィールド、ワークバッファ)、状態生成、サンプル表の基本操作 | `createSimState`(確保・初期充填)、`addSample`、`deleteSample`、`transferContinentalThickness`              |
+| `sim/diagnostics.ts` |  246 | 診断カウンタの型・生成・ステップごとのリセット                                                                       | `createDiagnostics`、`resetDiagnostics`                                                                    |
+| `sim/rotate.ts`      |   84 | プレート回転(仕様5.1)                                                                                                | `updateRotationMatrices`、`rotatePlates`                                                                   |
+| `sim/assign.ts`      |  316 | セル所属の更新、空間バケット、重なり・隙間の判定(仕様6.2)                                                            | `updateSampleCells`、`buildBuckets`、`assignCells`                                                         |
+| `sim/boundary.ts`    |  689 | 境界セグメント、v_n の計算とPCA平滑化、境界分類、多数決フィルタ(仕様5.3(a))                                          | `classifyBoundary`、`majorityFilter`、`finalizeBoundarySegments`、`recordBoundaryEdge`、`isConvergentPair` |
+| `sim/gaps.ts`        |  801 | 隙間セルの分類(穴と真の発散)と充填、リフト縁の薄化(仕様6.2/6.3)                                                      | `classifyGapCells`、`interpolateGapCrust`、`thinRiftMargins`、`fillGaps`                                   |
+| `sim/converge.ts`    |  550 | 収束:重なり敗者の削除(沈み込み・大陸マージ)、弧・衝突の厚化(仕様6.4)                                                 | `deleteOverlapLosers`、`buildConvergenceDistance`、`converge`                                              |
+| `sim/resample.ts`    |  449 | サンプル密度の制御:過密セルの間引きと定期再配分(仕様6.2)                                                             | `thinCrowdedCells`、`densityTargetAliveCount`、`forceThinIfCapacityHigh`、`resample`                       |
+| `sim/fields.ts`      |  181 | ワールドフィールド更新:加齢、大陸地殻厚さの横方向拡散、アイソスタシー標高(仕様6.5/6.8)                               | `ageCrust`、`diffuseContinentalCrust`、`computeElevation`                                                  |
+| `sim/index.ts`       |  186 | 1ステップの指揮、初期化の仕上げ、公開APIの再エクスポート                                                             | `createSimState`(公開版)、`stepSimulation`                                                                 |
+
+行数は分割直後の値。`state.ts`、`boundary.ts`、`gaps.ts` は約600行の
+目安を超えるが、いずれも仕様で割り当てられた責務(型とワークバッファの
+定義、セグメント分類一式、隙間分類と充填一式)が一体であり、追加の
+モジュールを作らずに分ける場所がないため、そのままにしている。
+
+### 依存の向き(循環なし)
+
+依存は一方向だけである。下層は上層を知らない。
+
+```text
+diagnostics            (依存なし)
+state                  -> diagnostics, config/defaults, grid, perf, rng
+rotate                 -> state
+assign                 -> state
+boundary               -> state
+fields                 -> state, isostasy
+converge               -> state, boundary
+resample               -> state, assign
+gaps                   -> state, boundary, resample
+index                  -> 上記すべて
+```
+
+判断に迷った関数の置き場所と理由:
+
+- `addSample` / `deleteSample` / `transferContinentalThickness` は
+  サンプル表そのものの操作で、assign・gaps・converge・resample の
+  全てから使われるため、最下層の `state.ts` に置いた。converge に
+  置くと resample・gaps と循環する。
+- `thinCrowdedCells` / `densityTargetAliveCount` /
+  `forceThinIfCapacityHigh` は密度制御なので `resample.ts`。
+  `fillGaps` が容量確保のために呼ぶため gaps -> resample の向きになる。
+- `ageCrust` はサンプルとフィールド両方の加齢なので `fields.ts`。
+- `deleteOverlapLosers` は境界区間(profiler名 `boundary`)で呼ばれるが、
+  処理は収束(沈み込み・マージ)なので `converge.ts`。
+- `createSimState` は二段構え。`state.ts` 版が確保と初期充填を行い、
+  `index.ts` の公開版が回転行列・境界分類・収束距離・標高の初期計算を
+  続けて呼ぶ。state が rotate/boundary/converge/fields を import すると
+  循環するためである。外部から呼ぶのは常に公開版だけ。
+
+## 1ステップの処理順序
+
+`stepSimulation`(`index.ts`)が指揮する。冒頭で診断カウンタを全て
+リセットし、`step` と `timeMyr` を進めてから、次を順に実行する。
+profiler区間名は `bench/run.ts` の区間別計測と対応する。
+
+|  順 | profiler区間 | モジュール         | 関数                                               | 内容                                                                                                    |
+| --: | ------------ | ------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+|   1 | `rotate`     | rotate             | `rotatePlates`                                     | 各プレートの累積回転Qを更新し、サンプルのワールド位置を求める                                           |
+|   2 | `assign`     | assign             | `updateSampleCells`、`buildBuckets`、`assignCells` | 最近傍セルの更新、バケット構築、セル所有の判定(IDW重み多数決)。隙間・重なりセルを記録                   |
+|   3 | `filter`     | boundary           | `majorityFilter`                                   | 孤立した小断片の所有を反転(`majorityFilterEnabled` のときだけ。大陸地殻は保持)                          |
+|   4 | `boundary`   | boundary、converge | `classifyBoundary`、`deleteOverlapLosers`          | 境界セグメント生成・v_n平滑化・分類。続けて重なり敗者を削除(海洋は沈み込み、大陸-大陸はマージ+厚さ移転) |
+|   5 | `diverge`    | gaps               | `thinRiftMargins`、`fillGaps`                      | リフト縁の薄化、隙間分類と充填(真の発散だけ新規地殻、それ以外は補間)                                    |
+|   6 | `converge`   | converge           | `converge`                                         | 収束距離場から島弧・衝突帯の厚化を適用                                                                  |
+|   7 | `age`        | fields             | `ageCrust`                                         | 海洋地殻(サンプルとフィールド)に dt を加算。大陸は年齢0のまま                                           |
+|   8 | `resample`   | resample           | `resample`                                         | `resampleIntervalSteps` ごと(既定10ステップ)にサンプル密度を再配分                                      |
+|   9 | `diffuse`    | fields             | `diffuseContinentalCrust`                          | 大陸地殻の厚さを横方向に拡散(体積保存)                                                                  |
+|  10 | `isostasy`   | fields             | `computeElevation`                                 | アイソスタシー基準標高+海溝沈降+境界平滑化で標高を確定                                                  |
+
+仕様6.1との対応:M3は固定omegaのため手順1(力によるomega更新)はなく、
+火山(手順6)はM4、侵食(手順9)はM4、離散イベント(手順10後半)はM5で
+追加する。追加位置は上表の順序を崩さず、例えばM5のomega更新は
+`rotate` の直前、M4の火山・侵食は `age` の前後(spec 6.1の順)に入れる。
+新しい処理は原則として新しいモジュールにし、index の指揮に1行足す形を
+守ること。既存モジュールへ処理を混ぜると依存が循環しやすい。
+
+初期化(`createSimState` 公開版)は、状態確保の後
+`updateRotationMatrices` -> `classifyBoundary` ->
+`buildConvergenceDistance` -> `computeElevation` の順で表示用初期状態を
+作る。初期分類はシミュレーションのステップではないので、累積開口量などの
+診断には数えない。
+
+## データ構造
+
+全て型付き配列のSoA(項目ごとの配列)。オブジェクトの配列は使わない。
+単位は長さkm(標高のみm)、時間Myr、速度km/Myr、角速度rad/Myr。
+UI表示だけ cm/yr と °/Myr(1 cm/yr = 10 km/Myr)。座標は単位ベクトル
+x=cos(lat)cos(lon)、y=cos(lat)sin(lon)、z=sin(lat)でz軸が北。
+Three.js(y軸が上)への変換は描画層だけが行う。クォータニオンは
+[x, y, z, w] の順。
+
+### SimState
+
+| フィールド         | 型                        | 意味                                                                         |
+| ------------------ | ------------------------- | ---------------------------------------------------------------------------- |
+| `grid`             | `SphereGrid`              | 正二十面体細分割グリッド(不変)。セル位置・隣接・面積                         |
+| `config`           | `SimulationProcessConfig` | プロセス設定。既定値は `src/config/defaults.ts` 由来、生成時に解決・検証済み |
+| `timeMyr` / `step` | number                    | 経過時間(Myr)とステップ数                                                    |
+| `rng`              | `Rng`                     | seed付きPRNG(`deriveSeed(seed, 'simulation')`)。`Math.random` 禁止           |
+| `profiler`         | `Profiler`                | 区間計測。無効化可能                                                         |
+| `fields`           | `WorldFields`             | セルごとのワールドフィールド(下記)                                           |
+| `plates`           | `PlateTable`              | プレート表(下記)                                                             |
+| `samples`          | `CrustSamples`            | 地殻サンプルSoA(下記)                                                        |
+| `work`             | `SimWorkBuffers`          | 事前確保した作業用バッファ群(下記)                                           |
+| `diagnostics`      | `SimDiagnostics`          | 直近1ステップの診断カウンタ(下記)                                            |
+
+### PlateTable(プレートごと、P = `count`)
+
+`id`(Uint16)、`quaternion`(Float64、4P、ローカル->ワールドの累積回転)、
+`omega`(Float64、3P、現在の角速度 rad/Myr、ワールド座標。M3では固定)、
+`omega0`(Float64、3P、初期角速度。M5の自動変化の基準)、
+`rotationMatrix`(Float64、9P、行優先の回転行列、作業用派生値)。
+
+### CrustSamples(サンプルごと、容量 = セル数 x `sampleCapacityFactor`)
+
+`local` / `world`(Float32、3個/サンプル、単位ベクトル。world = Q・local)、
+`plate`(Uint16)、`crustType`(Uint8、0=海洋 `CRUST_OCEANIC`、
+1=大陸 `CRUST_CONTINENTAL`)、`thickness`(Float32、km)、
+`age`(Float32、Myr。大陸は0)、`volcanic`(Float32、km。M4で使用)、
+`sediment`(Float32、km。M4で使用)、`originTimeMyr`(Float32、生成時刻)、
+`cell`(Int32、所有セル。次回最近傍探索のヒントを兼ねる)、
+`alive`(Uint8)、`aliveList` / `aliveIndex`(Int32、生存サンプルの
+コンパクトなリストと逆引き。削除はswap-remove)、
+`freeList` / `freeCount`(空きスロットの再利用)。
+`aliveCount` が生存数。密度上限はセルあたり約1.25
+(`sampleDensityTarget`)で、容量に迫ると強制間引きが働く。
+
+### WorldFields(セルごと)
+
+`elevation`(Float32、m)、`plateId`(Uint16)、`crustType`(Uint8)、
+`thickness`(Float32、km)、`age`(Float32、Myr)、`volcanic`(Float32、km)、
+`sediment`(Float32、km)、`boundaryType`(Uint8、0=内部
+`BOUNDARY_INTERIOR`、1=収束、2=発散、3=すれ違い)。
+フィールドは表示と次ステップの判定に使う「セルの代表値」で、正の状態は
+サンプル側にある。assign がサンプルからフィールドを毎ステップ再構成する。
+
+### SimWorkBuffers
+
+ステップ中の確保を避けるため全て生成時に確保し再利用する。主な群:
+バケット(`bucketCounts`/`bucketOffsets`/`bucketCursor`/`bucketEntries`)、
+セル判定(`cellKind` は `CELL_ASSIGNED`/`CELL_GAP`/`CELL_OVERLAP`、
+`cellSample`、`gapCells`/`overlapCells` とその数、収束ペア記録、
+候補スクラッチと世代スタンプ)、隙間分類(`gapClass` は
+`GAP_CLASS_*`、向かい合うプレートA/B、v_n、リフト連結成分サイズ、
+最近傍確定セル、プレート別スクラッチ)、境界セグメント
+(両端セル・プレート・種別・生v_n・平滑化v_n・速度差、セグメント用
+バケット、BFS用キューと世代スタンプ、隣接、中点、法線、沈み込む側/
+上側プレート、発散連結成分サイズ、`segmentCount`)、収束距離
+(`boundaryDistanceKm`、`nearestConvergentSegment`、候補4件/セル、
+厚化デルタとその種別・上側プレート)、標高(`elevationBase`、
+`elevationSmooth`)、多数決フィルタ(連結成分と反転対象)、
+再配分スクラッチ(`resampleSums` など)、拡散デルタ
+(`diffusionDeltaKm`)。世代スタンプ方式のバッファは、値の初期化の
+代わりに世代番号の一致で有効判定する。新しい作業領域が要る場合は
+ここに足し、`createSimState` で確保すること。ステップ中に
+`new` しない。
+
+### 設定
+
+暫定値・係数は全て `src/config/defaults.ts` に集約し、コードに
+マジックナンバーを書かない。較正の理由は defaults.ts のコメントにある
+(例:`INTEGRITY_MAX_LANDMASS_FRACTION = 0.1`。0.20は面積再均衡が破綻する
+ため不採用)。`SimulationProcessConfig` はその解決済みコピーで、
+`createSimState` の部分指定で上書きできる。
+
+## 守るべき不変条件
+
+1. 動作の同一性:`tests/sim.golden.test.ts` のハッシュ(n=5、シード1-3、
+   continentIntegrity 0と既定、各50ステップ)が一致し続けること。
+   一致しない場合はハッシュを更新せず、原因を調べて直す。意図的に
+   動作を変える変更(M4/M5の新機能など)では、変更理由とともに
+   ハッシュを更新し、その旨を報告する。
+2. 性能(仕様10.3):ステップ中のメモリ確保禁止、O(N^2)近傍探索禁止
+   (プレート数PとのO(N・P)は可)、ホットループで sin/cos/acos 禁止、
+   距離比較は内積か弦長の2乗、クォータニオン・行列演算で小さな
+   オブジェクトを作らない。`src/core` はDOM非依存(Nodeでテストと
+   ベンチが回る)。
+3. 乱数は seed付きPRNGのみ。モジュールごとに
+   `deriveSeed(seed, 名前)` でサブシードを作る。
+4. 大陸地殻は沈み込まない。海洋-大陸では海洋側が削除され、
+   大陸-大陸ではマージして厚さの一部を移転する
+   (`continentalThicknessTransferFraction`、上限 `maxThicknessKm`)。
+   大陸の年齢は常に0。
+5. 新規地殻は真の発散でのみ生まれる。隙間分類で、単一プレート内の
+   密度ホール(`GAP_CLASS_HOLE`)と収束・すれ違い境界の隙間
+   (`GAP_CLASS_BOUNDARY_INTERPOLATION`)は補間で埋め、新規生成に
+   数えない。真の発散は海洋(`GAP_CLASS_TRUE_DIVERGENCE_OCEANIC`)と
+   大陸リフト(`GAP_CLASS_TRUE_DIVERGENCE_RIFT`)の2種。
+6. リフトの海洋化には発散境界の長さ条件
+   (`riftMinDivergentBoundaryLengthKm`、既定3000km)が付く。外すと
+   陸地がほぼ消える実測があるため、M5のリフトイベントで置換するまで
+   残す唯一の回避策である。
+7. 診断カウンタはステップ冒頭で全てリセットされ、直近1ステップ分だけを
+   表す。累積が要る場合は呼び出し側(bench/diagnose.ts)で積算する。
+8. 依存の向きは上記のDAGを守る。下層モジュールが上層を import しない。
+   共有の基本操作は state、共有の判定は boundary のように、置き場所は
+   呼び出し関係から決める。
+9. 既知の未達・保留(M3基準外):固定omegaでの大陸面積・体積の長期減少は
+   M5の衝突ロック・omega変化で評価する。大きな孤立断片・薄い切れ端も
+   M5の離散イベント対象。棚の最小厚さなど spec との小さな逸脱は
+   defaults.ts のコメントに理由がある。
+
+## 診断カウンタ一覧
+
+全て1ステップ分。個数はサンプル数、厚さ系はサンプルあたりkmの合計
+(1サンプル≒1セル面積なので、平均セル面積を掛けると体積になる)。
+詳細な定義は `diagnostics.ts` のコメントが正。
+
+- 隙間・重なり:`gapCells`、`overlapCells`、`deletedOverlapSamples`、
+  `addedGapSamples`、`addedYoungGapSamples`(若い海洋地殻の部分集合)、
+  `addedDivergentBandSamples`、`skippedCapacitySamples`(容量不足で
+  見送った追加)、`majorityFilteredCells`、`protectedContinentalSamples`
+  (削除から守られた大陸サンプル)。
+- 間引き・再配分:`thinnedSamples`、`thinnedContinentalSamples`、
+  `thinnedOceanicSamples`、`resampleAddedSamples`、
+  `resampleSkippedCells`、`resampleAddedContinentalSamples`、
+  `resampleAddedOceanicSamples`、`resampleAddedCrustMismatchSamples`、
+  `resampleAddedOceanicOnContinentalFieldSamples`。
+- 大陸収支(削除):`deletedContinentalContContSamples`(大陸-大陸)、
+  `deletedContinentalContOceanSamples`(大陸-海洋)、
+  `deletedContinentalOtherSamples`、`deletedOceanicOverlapSamples`、
+  および厚さ版 `deletedContinentalContContThicknessKm`、
+  `thinnedContinentalThicknessKm`。
+- リフト:`riftOceanizedGapSamples`、`riftMarginOceanizedSamples`、
+  `riftOceanizedDivergentSamples`、`riftOceanizedFallbackSamples`、
+  `riftOceanizedThicknessKm`。
+- 大陸の増加:`addedContinentalGapSamples`、
+  `addedContinentalGapThicknessKm`、`resampleAddedContinentalThicknessKm`、
+  `islandArcContinentalizedSamples`、
+  `islandArcContinentalizedThicknessKm`、`arcThickeningContinentalKm`。
+- 厚さ移転:`continentalThicknessTransferredKm` と内訳
+  `continentalThicknessTransferredMergeKm` /
+  `continentalThicknessTransferredThinningKm`、上限で失われた分
+  `continentalThicknessCapLostKm` と内訳
+  `continentalThicknessCapTruncationKm`(真の上限切り捨て)/
+  `continentalThicknessTransferLossKm`(移転率の残り・受け手なし)。
+- 隙間分類:`gapClassCells`、`gapClassSamples`、
+  `gapClassContinentalSamples`、`gapClassContinentalThicknessKm`
+  (いずれも `GAP_CLASS_*` で添字付け。真の発散による大陸生成は
+  リフトの添字だけを見る)。
+- 大陸隙間充填の内訳:`continentalGapByBoundaryType`(5分類)、
+  `continentalGapCategoryDetail`(8分類)、
+  `continentalGapThicknessHistogram`(5km刻み15ビン)、
+  `continentalGapPlatePairs`(プレートペア別)。
+- 拡散:`diffusionVolumeDeltaKm3`(フィールド大陸体積の変化、km^3)。
+
+## 検証コマンド
+
+```sh
+npm test                  # 全テスト(ゴールデンを含む)
+npm run lint
+npm run build
+npm run typecheck:core    # src/core のみ、DOMなしで型検査
+npm run bench -- --n 7 --steps 100 --seed 1 --warmup 3
+npm run diagnose -- --help  # 長期診断(CSV)。引数は bench/diagnose.ts 参照
+```
+
+性能の目安は仕様10.2(n=7の区間別予算)。分割前後の比較は
+warmup 3、100ステップを3回平均し、+5%以内を基準とする。
