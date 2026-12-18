@@ -131,6 +131,39 @@ export interface SimDiagnostics {
   gapClassContinentalThicknessKm: Float64Array;
   /** Field continental volume change from diffusion, km^3, per step. */
   diffusionVolumeDeltaKm3: number;
+  // Volcano counters (M4, spec 6.7), per step. Additions are the
+  // capped increments actually applied to samples, in km summed
+  // over samples; maxVolcanicKm is the largest sample volcanic
+  // body after decay. All stay 0 when volcano is disabled.
+  hotspotVolcanicAddedKm: number;
+  arcVolcanicAddedKm: number;
+  maxVolcanicKm: number;
+  // Erosion routing counters (M4, spec 6.6), set by
+  // buildErosionFlowTree: land cells routed to a sea outlet and
+  // the largest drainage area (km^2, at a river mouth).
+  erosionLandCells: number;
+  erosionMaxDrainageAreaKm2: number;
+  // Implicit erosion / deposition counters (M4 step 3, spec
+  // 6.6), per step. Eroded and deposited volumes are field
+  // volumes in km^3 (applied depth x cell area, summed over
+  // cells); deposition is normalised per river mouth, so the
+  // two totals agree to float rounding whenever erosion runs
+  // (acceptance: within 1%). Both stay 0 when erosion is off.
+  erosionErodedVolumeKm3: number;
+  erosionDepositedVolumeKm3: number;
+  /** Largest applied erosion depth this step, m. */
+  erosionMaxDepthM: number;
+  /** Land cells whose receiver is a sea cell (river mouths). */
+  erosionMouthCells: number;
+  /** Largest field sediment thickness after deposition, km. */
+  maxSedimentKm: number;
+  // Sediment accretion on subduction (spec 6.4), per step, in
+  // km of sediment thickness summed over deleted oceanic
+  // samples: the part actually added to an upper-plate
+  // continental sample, and the part lost (no recipient within
+  // the search radius, or the thickness cap).
+  sedimentAccretedKm: number;
+  sedimentAccretionLostKm: number;
 }
 export function createDiagnostics(plateCount: number): SimDiagnostics {
   return {
@@ -184,6 +217,18 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     gapClassContinentalSamples: new Uint32Array(4),
     gapClassContinentalThicknessKm: new Float64Array(4),
     diffusionVolumeDeltaKm3: 0,
+    hotspotVolcanicAddedKm: 0,
+    arcVolcanicAddedKm: 0,
+    maxVolcanicKm: 0,
+    erosionLandCells: 0,
+    erosionMaxDrainageAreaKm2: 0,
+    erosionErodedVolumeKm3: 0,
+    erosionDepositedVolumeKm3: 0,
+    erosionMaxDepthM: 0,
+    erosionMouthCells: 0,
+    maxSedimentKm: 0,
+    sedimentAccretedKm: 0,
+    sedimentAccretionLostKm: 0,
   };
 }
 
@@ -238,4 +283,16 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.gapClassContinentalSamples.fill(0);
   diagnostics.gapClassContinentalThicknessKm.fill(0);
   diagnostics.diffusionVolumeDeltaKm3 = 0;
+  diagnostics.hotspotVolcanicAddedKm = 0;
+  diagnostics.arcVolcanicAddedKm = 0;
+  diagnostics.maxVolcanicKm = 0;
+  diagnostics.erosionLandCells = 0;
+  diagnostics.erosionMaxDrainageAreaKm2 = 0;
+  diagnostics.erosionErodedVolumeKm3 = 0;
+  diagnostics.erosionDepositedVolumeKm3 = 0;
+  diagnostics.erosionMaxDepthM = 0;
+  diagnostics.erosionMouthCells = 0;
+  diagnostics.maxSedimentKm = 0;
+  diagnostics.sedimentAccretedKm = 0;
+  diagnostics.sedimentAccretionLostKm = 0;
 }

@@ -121,8 +121,9 @@ export function diffuseContinentalCrust(state: SimState): void {
 }
 
 // (j) Elevation from e_base (6.5) with trench deepening and one
-// smoothing pass over crust-transition cells. Volcanic/sediment are 0
-// until M4 but the 6.8 composition is already applied.
+// smoothing pass over crust-transition cells, composed as
+// e_base + 1000 * volcanic + 500 * sediment (spec 6.8). Volcanic
+// arrives with M4 volcanoes; sediment with M4 erosion deposition.
 export function computeElevation(state: SimState): void {
   const { grid, fields, work, config } = state;
   computeBaseElevation(

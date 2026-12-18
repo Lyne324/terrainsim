@@ -9,10 +9,16 @@
 // module stays below rotate/boundary/converge/fields.
 
 import {
+  PARAMETER_RANGES,
   PLANET_DEFAULTS,
   SIMULATION_DEFAULTS,
   SIMULATION_PROCESS_DEFAULTS,
 } from '../../config/defaults.ts';
+import {
+  type ClimateProvider,
+  type ClimateType,
+  createClimateProvider,
+} from '../climate.ts';
 import { type SphereGrid } from '../grid.ts';
 import { type Profiler, createProfiler } from '../perf.ts';
 import { type Rng, createRng, deriveSeed } from '../rng.ts';
@@ -69,6 +75,8 @@ export const GAP_CLASS_BOUNDARY_INTERPOLATION = 3;
 export interface SimulationProcessConfig {
   dtMyr: number;
   radiusKm: number;
+  /** Sea level, m; land is elevation above this (spec 6.6, 6.8). */
+  seaLevelM: number;
   profilerEnabled: boolean;
   kmPerMyrPerCmYr: number;
   metersPerKilometer: number;
@@ -110,11 +118,61 @@ export interface SimulationProcessConfig {
   convergenceKernelMode: number;
   arcKernelHalfWidthKm: number;
   fieldConvergenceThickeningEnabled: boolean;
+  // M4: climate provider (spec 6.6), volcano/erosion switches and
+  // hotspot/volcano coefficients (spec 6.7). Defaults in
+  // src/config/defaults.ts.
+  climateType: ClimateType;
+  uniformPrecipitation: number;
+  uniformTemperatureC: number;
+  precipitationReference: number;
+  volcanoEnabled: boolean;
+  erosionEnabled: boolean;
+  hotspotCount: number;
+  /** Manual hotspots; when non-null, overrides hotspotCount. */
+  hotspots: readonly HotspotInput[] | null;
+  hotspotStrengthMin: number;
+  hotspotStrengthMax: number;
+  hotspotRadiusKm: number;
+  hotspotGaussianSigmaKm: number;
+  hotspotVolcanicRateKmPerMyr: number;
+  hotspotVolcanicMaxKm: number;
+  arcVolcanicRateKmPerMyr: number;
+  arcVolcanicReferenceVnCmYr: number;
+  arcVolcanicMaxKm: number;
+  volcanicDecayTauMyr: number;
+  erosionFloodEpsilonM: number;
+  /** Stream-power coefficient K (spec 6.6); K_eff = K * P / P0. */
+  erosionCoefficientK: number;
+  /** Continental thickness floor under erosion, km. */
+  erosionContinentalMinThicknessKm: number;
+  /** Deposition spread radius from a river mouth, km. */
+  depositionRadiusKm: number;
+  /** Deposition weight decay length, km: exp(-d / decay). */
+  depositionDecayKm: number;
+  /** Search radius for the sediment-accretion recipient, km. */
+  sedimentAccretionSearchRadiusKm: number;
+}
+
+/** Manual hotspot definition: mantle-frame position and strength. */
+export interface HotspotInput {
+  /** Unit vector (normalised on use); does not follow any plate. */
+  position: readonly [number, number, number];
+  /** Strength, within [hotspotStrengthMin, hotspotStrengthMax]. */
+  strength: number;
+}
+
+/** Hotspots in use (SoA, capacity = PARAMETER_RANGES.hotspotCount.max). */
+export interface HotspotTable {
+  count: number;
+  /** Mantle-frame unit vectors, 3 per hotspot. */
+  position: Float64Array;
+  strength: Float64Array;
 }
 
 export const DEFAULT_SIMULATION_CONFIG: SimulationProcessConfig = {
   dtMyr: SIMULATION_DEFAULTS.dtMyr,
   radiusKm: PLANET_DEFAULTS.radiusKm,
+  seaLevelM: PLANET_DEFAULTS.seaLevelM,
   profilerEnabled: true,
   ...SIMULATION_PROCESS_DEFAULTS,
 };
@@ -279,6 +337,43 @@ export interface SimWorkBuffers {
   convergenceDeltaKm: Float32Array;
   convergenceDeltaKind: Uint8Array;
   convergenceDeltaUpperPlate: Int32Array;
+  // Erosion flow routing (M4, spec 6.6): receiver tree from
+  // Priority-Flood, land cells in downstream-first pop order,
+  // receiver chord distance, filled elevation, drainage area,
+  // and the binary-heap / visited-stamp scratch. Filled by
+  // buildErosionFlowTree in erosion.ts.
+  flowReceiver: Int32Array;
+  flowOrder: Int32Array;
+  flowOrderCount: number;
+  flowDistanceKm: Float32Array;
+  filledElevationM: Float64Array;
+  drainageAreaKm2: Float64Array;
+  flowHeapCells: Int32Array;
+  flowVisitedStamp: Int32Array;
+  flowGeneration: number;
+  // Implicit erosion / deposition (M4 step 3, spec 6.6): solved
+  // elevation h* and applied erosion depth per land cell, the
+  // sediment volume flux accumulated downstream (km^3), the
+  // deposition thickness delta per sea cell, river-mouth source
+  // aggregation, and the deposition BFS scratch. Filled by
+  // applyErosion in erosion.ts; cleared at the start of each
+  // erosion step.
+  erosionElevationStarM: Float64Array;
+  erosionDepthM: Float64Array;
+  erosionSedimentFluxKm3: Float64Array;
+  depositionDeltaKm: Float64Array;
+  depositionSourceVolumeKm3: Float64Array;
+  depositionSources: Int32Array;
+  depositionQueue: Int32Array;
+  depositionDistanceKm: Float64Array;
+  depositionWeight: Float64Array;
+  depositionVisitedStamp: Int32Array;
+  depositionGeneration: number;
+  // Arc-volcano delta per cell, km this step, and its upper plate
+  // (M4, spec 6.7). Precomputed once per volcano step from the
+  // convergence distance field so sample/field loops are lookups.
+  arcVolcanicDeltaKm: Float32Array;
+  arcVolcanicUpperPlate: Int32Array;
 }
 
 export interface SimState {
@@ -291,6 +386,10 @@ export interface SimState {
   fields: WorldFields;
   plates: PlateTable;
   samples: CrustSamples;
+  /** Climate provider selected by config.climateType (spec 6.6). */
+  climate: ClimateProvider;
+  /** Hotspots in use; filled by initializeHotspots (volcano.ts). */
+  hotspots: HotspotTable;
   work: SimWorkBuffers;
   diagnostics: SimDiagnostics;
 }
@@ -407,6 +506,94 @@ function resolveConfig(
       'resampleIntervalSteps must be an integer >= 0 and ' +
         'resampleCrowdedThreshold an integer >= 2',
     );
+  }
+  if (config.climateType !== 'uniform') {
+    throw new RangeError(`Unknown climate type: ${String(config.climateType)}`);
+  }
+  if (
+    !Number.isFinite(config.uniformPrecipitation) ||
+    config.uniformPrecipitation < 0 ||
+    !Number.isFinite(config.uniformTemperatureC) ||
+    !Number.isFinite(config.precipitationReference) ||
+    config.precipitationReference <= 0
+  ) {
+    throw new RangeError('Invalid climate config value');
+  }
+  if (typeof config.volcanoEnabled !== 'boolean') {
+    throw new RangeError('volcanoEnabled must be a boolean');
+  }
+  if (typeof config.erosionEnabled !== 'boolean') {
+    throw new RangeError('erosionEnabled must be a boolean');
+  }
+  if (
+    !Number.isInteger(config.hotspotCount) ||
+    config.hotspotCount < PARAMETER_RANGES.hotspotCount.min ||
+    config.hotspotCount > PARAMETER_RANGES.hotspotCount.max ||
+    !Number.isFinite(config.hotspotStrengthMin) ||
+    config.hotspotStrengthMin <= 0 ||
+    !Number.isFinite(config.hotspotStrengthMax) ||
+    config.hotspotStrengthMax < config.hotspotStrengthMin ||
+    !Number.isFinite(config.hotspotRadiusKm) ||
+    config.hotspotRadiusKm <= 0 ||
+    !Number.isFinite(config.hotspotGaussianSigmaKm) ||
+    config.hotspotGaussianSigmaKm <= 0 ||
+    !Number.isFinite(config.hotspotVolcanicRateKmPerMyr) ||
+    config.hotspotVolcanicRateKmPerMyr < 0 ||
+    !Number.isFinite(config.hotspotVolcanicMaxKm) ||
+    config.hotspotVolcanicMaxKm <= 0 ||
+    !Number.isFinite(config.arcVolcanicRateKmPerMyr) ||
+    config.arcVolcanicRateKmPerMyr < 0 ||
+    !Number.isFinite(config.arcVolcanicReferenceVnCmYr) ||
+    config.arcVolcanicReferenceVnCmYr <= 0 ||
+    !Number.isFinite(config.arcVolcanicMaxKm) ||
+    config.arcVolcanicMaxKm <= 0 ||
+    !Number.isFinite(config.volcanicDecayTauMyr) ||
+    config.volcanicDecayTauMyr <= 0 ||
+    !Number.isFinite(config.erosionFloodEpsilonM) ||
+    config.erosionFloodEpsilonM <= 0 ||
+    !Number.isFinite(config.erosionCoefficientK) ||
+    config.erosionCoefficientK < 0 ||
+    !Number.isFinite(config.erosionContinentalMinThicknessKm) ||
+    config.erosionContinentalMinThicknessKm <= 0 ||
+    !Number.isFinite(config.depositionRadiusKm) ||
+    config.depositionRadiusKm <= 0 ||
+    !Number.isFinite(config.depositionDecayKm) ||
+    config.depositionDecayKm <= 0 ||
+    !Number.isFinite(config.sedimentAccretionSearchRadiusKm) ||
+    config.sedimentAccretionSearchRadiusKm <= 0 ||
+    !Number.isFinite(config.sedimentAccretionFraction) ||
+    config.sedimentAccretionFraction < 0 ||
+    config.sedimentAccretionFraction > 1 ||
+    !Number.isFinite(config.seaLevelM)
+  ) {
+    throw new RangeError('Invalid volcano/hotspot config value');
+  }
+  if (config.hotspots !== null) {
+    if (
+      !Array.isArray(config.hotspots) ||
+      config.hotspots.length > PARAMETER_RANGES.hotspotCount.max
+    ) {
+      throw new RangeError(
+        `hotspots must be an array of at most ${PARAMETER_RANGES.hotspotCount.max} entries`,
+      );
+    }
+    for (const hotspot of config.hotspots) {
+      const [x, y, z] = hotspot.position;
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        !Number.isFinite(z) ||
+        x * x + y * y + z * z <= 0 ||
+        !Number.isFinite(hotspot.strength) ||
+        hotspot.strength < config.hotspotStrengthMin ||
+        hotspot.strength > config.hotspotStrengthMax
+      ) {
+        throw new RangeError(
+          'Each hotspot needs a finite non-zero position and a ' +
+            'strength within [hotspotStrengthMin, hotspotStrengthMax]',
+        );
+      }
+    }
   }
   return config;
 }
@@ -544,6 +731,16 @@ export function createSimState(
     },
     plates,
     samples,
+    climate: createClimateProvider(
+      resolved.climateType,
+      resolved.uniformPrecipitation,
+      resolved.uniformTemperatureC,
+    ),
+    hotspots: {
+      count: 0,
+      position: new Float64Array(PARAMETER_RANGES.hotspotCount.max * 3),
+      strength: new Float64Array(PARAMETER_RANGES.hotspotCount.max),
+    },
     work: {
       bucketCounts: new Uint32Array(cellCount),
       bucketOffsets: new Uint32Array(cellCount + 1),
@@ -637,6 +834,28 @@ export function createSimState(
       convergenceDeltaKm: new Float32Array(cellCount),
       convergenceDeltaKind: new Uint8Array(cellCount),
       convergenceDeltaUpperPlate: new Int32Array(cellCount),
+      flowReceiver: new Int32Array(cellCount),
+      flowOrder: new Int32Array(cellCount),
+      flowOrderCount: 0,
+      flowDistanceKm: new Float32Array(cellCount),
+      filledElevationM: new Float64Array(cellCount),
+      drainageAreaKm2: new Float64Array(cellCount),
+      flowHeapCells: new Int32Array(cellCount),
+      flowVisitedStamp: new Int32Array(cellCount),
+      flowGeneration: 0,
+      erosionElevationStarM: new Float64Array(cellCount),
+      erosionDepthM: new Float64Array(cellCount),
+      erosionSedimentFluxKm3: new Float64Array(cellCount),
+      depositionDeltaKm: new Float64Array(cellCount),
+      depositionSourceVolumeKm3: new Float64Array(cellCount),
+      depositionSources: new Int32Array(cellCount),
+      depositionQueue: new Int32Array(cellCount),
+      depositionDistanceKm: new Float64Array(cellCount),
+      depositionWeight: new Float64Array(cellCount),
+      depositionVisitedStamp: new Int32Array(cellCount),
+      depositionGeneration: 0,
+      arcVolcanicDeltaKm: new Float32Array(cellCount),
+      arcVolcanicUpperPlate: new Int32Array(cellCount),
     },
     diagnostics: createDiagnostics(plateCount),
   };

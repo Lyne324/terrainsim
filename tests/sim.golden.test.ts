@@ -3,6 +3,11 @@
 // behaviour). If a hash changes, the behaviour changed: find and
 // fix the cause instead of updating the expected values.
 //
+// M4: these cases run with volcano and erosion disabled, which
+// must reproduce the M3 (post-split) hashes exactly. The M4-on
+// behaviour gets its own separate hash test when erosion lands;
+// these expected values are not updated.
+//
 // Each case runs n=5, 50 steps, with continentIntegrity 0 and
 // the default, for three seeds. The hash is FNV-1a 64-bit over
 // the raw bytes of the world fields (elevation, plateId,
@@ -112,7 +117,12 @@ describe('sim golden hashes (pre-refactor behaviour)', () => {
             ? configWithIntegrity(0)
             : DEFAULT_INITIAL_GENERATION_CONFIG;
         const initial = generateInitialState(grid, config, seed);
-        const state = createSimState(initial, grid, {}, seed);
+        const state = createSimState(
+          initial,
+          grid,
+          { volcanoEnabled: false, erosionEnabled: false },
+          seed,
+        );
         for (let step = 0; step < 50; step += 1) {
           stepSimulation(state);
         }

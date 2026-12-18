@@ -56,4 +56,16 @@ export interface GeneratedInitialState {
   omega0: Float64Array;
   elevationM: Float32Array;
   boundaryType: Uint8Array;
+  // M4 display fields, present when the state comes from a
+  // running simulation (App's display adapter shares the sim
+  // field arrays); absent for a freshly generated initial
+  // state, where both are zero everywhere.
+  volcanic?: Float32Array;
+  sediment?: Float32Array;
+  /** Hotspots in use (mantle frame), for the overlay. */
+  hotspots?: {
+    count: number;
+    position: Float64Array;
+    strength: Float64Array;
+  };
 }

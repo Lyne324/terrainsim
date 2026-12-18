@@ -30,6 +30,16 @@
 // reused (the profiler only touches pre-existing Map entries after the
 // first step).
 //
+// M4: climate provider (src/core/climate.ts, uniform only),
+// volcanoes/hotspots (volcano.ts, spec 6.7) wired after
+// converge, and erosion/deposition (erosion.ts, spec 6.6
+// Priority-Flood routing + implicit stream-power solver +
+// river-mouth deposition) wired after isostasy, followed by a
+// second elevation computation. Sediment accretion on
+// subduction (spec 6.4) lives in converge.ts. With volcano and
+// erosion off the M3 golden hashes are reproduced exactly; the
+// M4-on behaviour is pinned by its own golden test.
+//
 // Split into src/core/sim/ modules (see docs/ARCHITECTURE.md):
 // state/diagnostics are the lowest layer, the process modules
 // (rotate, assign, boundary, gaps, converge, resample, fields)
@@ -53,6 +63,8 @@ import {
 import { fillGaps, thinRiftMargins } from './gaps.ts';
 import { resample } from './resample.ts';
 import { rotatePlates, updateRotationMatrices } from './rotate.ts';
+import { applyErosion } from './erosion.ts';
+import { applyVolcano, initializeHotspots } from './volcano.ts';
 import {
   type SimInitInput,
   type SimState,
@@ -88,9 +100,19 @@ export type {
   WorldFields,
   SimWorkBuffers,
   SimState,
+  HotspotInput,
+  HotspotTable,
 } from './state.ts';
 export type { SimDiagnostics } from './diagnostics.ts';
 export { crustDiffusionAlpha, diffuseContinentalCrust } from './fields.ts';
+export { applyVolcano, initializeHotspots } from './volcano.ts';
+export { applyErosion, buildErosionFlowTree } from './erosion.ts';
+export {
+  UniformClimate,
+  createClimateProvider,
+  type ClimateProvider,
+  type ClimateType,
+} from '../climate.ts';
 
 export function createSimState(
   init: SimInitInput,
@@ -99,6 +121,7 @@ export function createSimState(
   seed: number,
 ): SimState {
   const state = createSimStateBase(init, grid, config, seed);
+  initializeHotspots(state, seed);
   updateRotationMatrices(state);
   classifyBoundary(state);
   // The initial classification is display state, not a simulated
@@ -112,7 +135,9 @@ export function createSimState(
  * Advances the simulation by one step (config.dtMyr), mutating state
  * in place. Omega is fixed (no automatic change in M3). Sections are
  * profiled as rotate / assign / filter / boundary / diverge /
- * converge / age / resample / diffuse / isostasy.
+ * converge / volcano / age / resample / diffuse / isostasy /
+ * erosion / elevationAfterErosion (the last two only when
+ * erosion is enabled).
  */
 export function stepSimulation(state: SimState): void {
   const { profiler, config, diagnostics } = state;
@@ -150,6 +175,10 @@ export function stepSimulation(state: SimState): void {
   converge(state);
   profiler.end('converge');
 
+  profiler.begin('volcano');
+  applyVolcano(state);
+  profiler.end('volcano');
+
   profiler.begin('age');
   ageCrust(state);
   profiler.end('age');
@@ -170,4 +199,18 @@ export function stepSimulation(state: SimState): void {
   profiler.begin('isostasy');
   computeElevation(state);
   profiler.end('isostasy');
+
+  if (config.erosionEnabled) {
+    profiler.begin('erosion');
+    applyErosion(state);
+    profiler.end('erosion');
+
+    // Erosion changed thickness/volcanic/sediment fields, so
+    // elevation is recomputed in full. The cost is profiled
+    // separately (elevationAfterErosion) so bench can judge
+    // whether a changed-cells-only recomputation is needed.
+    profiler.begin('elevationAfterErosion');
+    computeElevation(state);
+    profiler.end('elevationAfterErosion');
+  }
 }

@@ -7,11 +7,17 @@ import {
 } from '../core/init/index.ts';
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
-import { createSimState, stepSimulation, type SimState } from '../core/sim.ts';
+import {
+  createSimState,
+  initializeHotspots,
+  stepSimulation,
+  type SimState,
+} from '../core/sim.ts';
 import {
   PARAMETER_RANGES,
   RENDER_DEFAULTS,
   SIMULATION_DEFAULTS,
+  SIMULATION_PROCESS_DEFAULTS,
 } from '../config/defaults.ts';
 import {
   createGlobe,
@@ -26,11 +32,22 @@ import {
   type MapProjection,
 } from '../render/map2d.ts';
 
+interface ProcessSettings {
+  volcanoEnabled: boolean;
+  erosionEnabled: boolean;
+  erosionCoefficientK: number;
+  hotspotCount: number;
+  // Seed for hotspot placement; regenerating hotspots changes
+  // this without touching the world seed.
+  hotspotSeed: number;
+}
+
 interface GenerationRequest {
   generation: number;
   subdivision: number;
   seed: number;
   config: InitialGenerationConfig;
+  process: ProcessSettings;
 }
 
 interface WorldState {
@@ -50,6 +67,7 @@ const INITIAL_OVERLAYS: MapOverlays = {
   boundaries: true,
   velocity: true,
   graticule: false,
+  hotspots: true,
 };
 
 const LAYER_LABELS: Record<DisplayLayer, string> = {
@@ -59,6 +77,8 @@ const LAYER_LABELS: Record<DisplayLayer, string> = {
   thickness: '地殻厚さ',
   age: '海洋地殻の年齢',
   boundaryType: '境界タイプ',
+  volcanic: '火山体',
+  sediment: '堆積物',
 };
 
 const PROJECTION_LABELS: Record<MapProjection, string> = {
@@ -83,6 +103,7 @@ function makeRequest(
   crust: InitialGenerationConfig['initial']['crust'],
   plates: InitialGenerationConfig['initial']['plates'],
   motion: InitialGenerationConfig['initial']['motion'],
+  process: ProcessSettings,
 ): GenerationRequest {
   return {
     generation,
@@ -92,6 +113,7 @@ function makeRequest(
       planet: INITIAL_CONFIG.planet,
       initial: { crust, plates, motion },
     },
+    process,
   };
 }
 
@@ -158,6 +180,18 @@ function getLegend(layer: DisplayLayer) {
     return [
       { label: '若い 0 Myr', color: '#26b4dc' },
       { label: '古い 100 Myr', color: '#ee433d' },
+    ];
+  }
+  if (layer === 'volcanic') {
+    return [
+      { label: 'なし 0 km', color: '#242834' },
+      { label: '火山体 5 km', color: '#ff783c' },
+    ];
+  }
+  if (layer === 'sediment') {
+    return [
+      { label: 'なし 0 km', color: '#18465a' },
+      { label: '堆積物 2 km以上', color: '#f0dc6e' },
     ];
   }
   return [
@@ -235,8 +269,28 @@ export default function App() {
       INITIAL_CONFIG.initial.crust,
       INITIAL_CONFIG.initial.plates,
       INITIAL_CONFIG.initial.motion,
+      {
+        volcanoEnabled: SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
+        erosionEnabled: SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
+        erosionCoefficientK: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
+        hotspotCount: SIMULATION_PROCESS_DEFAULTS.hotspotCount,
+        hotspotSeed: 1,
+      },
     ),
   );
+  const [volcanoEnabled, setVolcanoEnabled] = useState<boolean>(
+    SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
+  );
+  const [erosionEnabled, setErosionEnabled] = useState<boolean>(
+    SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
+  );
+  const [erosionCoefficientK, setErosionCoefficientK] = useState<number>(
+    SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
+  );
+  const [hotspotCount, setHotspotCount] = useState<number>(
+    SIMULATION_PROCESS_DEFAULTS.hotspotCount,
+  );
+  const [hotspotSeed, setHotspotSeed] = useState(1);
   const [fps, setFps] = useState<number | null>(null);
   const [simStep, setSimStep] = useState(0);
   const [simTimeMyr, setSimTimeMyr] = useState(0);
@@ -266,7 +320,20 @@ export default function App() {
         gridCacheRef.current.set(request.subdivision, grid);
       }
       const initial = generateInitialState(grid, request.config, request.seed);
-      const sim = createSimState(initial, grid, {}, request.seed);
+      const sim = createSimState(
+        initial,
+        grid,
+        {
+          volcanoEnabled: request.process.volcanoEnabled,
+          erosionEnabled: request.process.erosionEnabled,
+          erosionCoefficientK: request.process.erosionCoefficientK,
+          hotspotCount: request.process.hotspotCount,
+        },
+        request.seed,
+      );
+      if (request.process.hotspotSeed !== request.seed) {
+        initializeHotspots(sim, request.process.hotspotSeed);
+      }
       const display: GeneratedInitialState = {
         crustType: sim.fields.crustType,
         thickness: sim.fields.thickness,
@@ -278,6 +345,9 @@ export default function App() {
         omega0: sim.plates.omega,
         elevationM: sim.fields.elevation,
         boundaryType: sim.fields.boundaryType,
+        volcanic: sim.fields.volcanic,
+        sediment: sim.fields.sediment,
+        hotspots: sim.hotspots,
       };
       if (active) {
         setIsRunning(false);
@@ -439,6 +509,13 @@ export default function App() {
           continentIntegrity,
         },
         { minSpeedCmYr, maxSpeedCmYr },
+        {
+          volcanoEnabled,
+          erosionEnabled,
+          erosionCoefficientK,
+          hotspotCount,
+          hotspotSeed,
+        },
       ),
     );
   };
@@ -452,6 +529,44 @@ export default function App() {
     setOverlays((current) => ({ ...current, [key]: value }));
   };
 
+  // M4 process settings apply to the running simulation
+  // immediately and are also carried into the next generation.
+  const refreshRenderers = (): void => {
+    if (world === null) return;
+    globeRef.current?.updateState(world.display);
+    mapRef.current?.updateState(world.display);
+  };
+  const handleVolcanoEnabled = (value: boolean): void => {
+    setVolcanoEnabled(value);
+    if (world !== null) world.sim.config.volcanoEnabled = value;
+  };
+  const handleErosionEnabled = (value: boolean): void => {
+    setErosionEnabled(value);
+    if (world !== null) world.sim.config.erosionEnabled = value;
+  };
+  const handleErosionCoefficientK = (value: number): void => {
+    setErosionCoefficientK(value);
+    if (world !== null) world.sim.config.erosionCoefficientK = value;
+  };
+  const handleHotspotCount = (value: number): void => {
+    setHotspotCount(value);
+    if (world !== null) {
+      world.sim.config.hotspotCount = value;
+      world.sim.config.hotspots = null;
+      initializeHotspots(world.sim, hotspotSeed);
+      refreshRenderers();
+    }
+  };
+  const handleRegenerateHotspots = (): void => {
+    const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
+    setHotspotSeed(nextSeed);
+    if (world !== null) {
+      world.sim.config.hotspots = null;
+      initializeHotspots(world.sim, nextSeed);
+      refreshRenderers();
+    }
+  };
+
   const activeCell =
     world !== null && selectedCell !== null
       ? {
@@ -462,6 +577,8 @@ export default function App() {
           crust: world.display.crustType[selectedCell] === 1 ? '大陸' : '海洋',
           thickness: world.display.thickness[selectedCell]!,
           age: world.display.age[selectedCell]!,
+          volcanic: world.display.volcanic?.[selectedCell] ?? 0,
+          sediment: world.display.sediment?.[selectedCell] ?? 0,
         }
       : null;
 
@@ -480,7 +597,7 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M3</span>
+          <span className="eyebrow">TECTOSIM · M4</span>
           <h1>初期生成とプレート運動</h1>
         </div>
 
@@ -730,6 +847,57 @@ export default function App() {
           </p>
         </section>
 
+        <section className="simulation-section" aria-label="火山・侵食設定">
+          <div className="section-heading">
+            <h2>火山・侵食</h2>
+            <span>M4</span>
+          </div>
+          <div className="overlay-options">
+            <label>
+              <input
+                type="checkbox"
+                checked={volcanoEnabled}
+                onChange={(event) => handleVolcanoEnabled(event.target.checked)}
+              />
+              火山・ホットスポット
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={erosionEnabled}
+                onChange={(event) => handleErosionEnabled(event.target.checked)}
+              />
+              侵食・堆積
+            </label>
+          </div>
+          <Slider
+            label="ホットスポットの個数"
+            min={PARAMETER_RANGES.hotspotCount.min}
+            max={PARAMETER_RANGES.hotspotCount.max}
+            step={1}
+            value={hotspotCount}
+            onChange={handleHotspotCount}
+          />
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={handleRegenerateHotspots}
+          >
+            ホットスポットを再生成
+          </button>
+          <Slider
+            label="侵食係数 K"
+            min={PARAMETER_RANGES.erosionCoefficientK.min}
+            max={PARAMETER_RANGES.erosionCoefficientK.max}
+            step={10}
+            value={erosionCoefficientK}
+            onChange={handleErosionCoefficientK}
+          />
+          <p className="field-note">
+            設定は実行中のシミュレーションに即時反映され、次回の初期生成にも引き継がれます。
+          </p>
+        </section>
+
         <section className="display-section" aria-label="表示設定">
           <h2>表示レイヤー</h2>
           <label className="compact-field">
@@ -829,6 +997,16 @@ export default function App() {
             <label>
               <input
                 type="checkbox"
+                checked={overlays.hotspots}
+                onChange={(event) =>
+                  updateOverlay('hotspots', event.target.checked)
+                }
+              />
+              ホットスポット
+            </label>
+            <label>
+              <input
+                type="checkbox"
                 checked={overlays.graticule}
                 onChange={(event) =>
                   updateOverlay('graticule', event.target.checked)
@@ -875,6 +1053,10 @@ export default function App() {
             {activeCell.crust}地殻 · {activeCell.thickness.toFixed(1)} km
           </span>
           <span>年齢 {activeCell.age.toFixed(1)} Myr</span>
+          <span>
+            火山体 {activeCell.volcanic.toFixed(2)} km · 堆積物{' '}
+            {activeCell.sediment.toFixed(2)} km
+          </span>
           <span>プレート {activeCell.plate}</span>
         </aside>
       )}

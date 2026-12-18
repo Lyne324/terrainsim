@@ -164,6 +164,27 @@ function writeColor(
     target[offset + 2] = 0.86 - amount * 0.27;
     return;
   }
+  if (state !== null && layer === 'volcanic') {
+    // Volcanic body 0..5 km: dark basalt to bright orange-red,
+    // matching the 2D map.
+    const amount = Math.min(1, Math.max(0, (state.volcanic?.[cell] ?? 0) / 5));
+    target[offset] = 0.14 + amount * 0.86;
+    target[offset + 1] = 0.16 + amount * 0.31;
+    target[offset + 2] = 0.2 - amount * 0.08;
+    return;
+  }
+  if (state !== null && layer === 'sediment') {
+    // Sediment, square-root scale saturating at 2 km: deep
+    // teal to pale yellow, matching the 2D map.
+    const amount = Math.min(
+      1,
+      Math.sqrt(Math.max(0, (state.sediment?.[cell] ?? 0) / 2)),
+    );
+    target[offset] = 0.09 + amount * 0.85;
+    target[offset + 1] = 0.27 + amount * 0.59;
+    target[offset + 2] = 0.35 - amount * 0.04;
+    return;
+  }
   if (state !== null && layer === 'boundaryType') {
     const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
     target[offset] = color[0];
@@ -345,6 +366,23 @@ export function createGlobe(
   selectionMarker.visible = false;
   scene.add(selectionMarker);
 
+  // Hotspot overlay markers (M4): a fixed pool of spheres at
+  // the mantle-frame hotspot positions, scaled by strength.
+  const hotspotMarkers: Mesh<SphereGeometry, MeshLambertMaterial>[] = [];
+  for (let index = 0; index < PARAMETER_RANGES.hotspotCount.max; index += 1) {
+    const marker = new Mesh(
+      new SphereGeometry(
+        INITIAL_GENERATION_DEFAULTS.map.globeHotspotMarkerRadius,
+        12,
+        8,
+      ),
+      new MeshLambertMaterial({ color: '#ff5a2a' }),
+    );
+    marker.visible = false;
+    overlayGroup.add(marker);
+    hotspotMarkers.push(marker);
+  }
+
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
@@ -372,6 +410,7 @@ export function createGlobe(
     boundaries: false,
     velocity: false,
     graticule: false,
+    hotspots: false,
   };
   let selectedCell: number | null = null;
   let exaggeration = options.exaggeration;
@@ -435,6 +474,32 @@ export function createGlobe(
       );
       arrows.push(arrow);
       overlayGroup.add(arrow);
+    }
+  };
+  const updateHotspotMarkers = (): void => {
+    const hotspots = state?.hotspots;
+    for (let index = 0; index < hotspotMarkers.length; index += 1) {
+      const marker = hotspotMarkers[index]!;
+      if (
+        !overlays.hotspots ||
+        hotspots === undefined ||
+        index >= hotspots.count
+      ) {
+        marker.visible = false;
+        continue;
+      }
+      const offset = index * 3;
+      const lift = INITIAL_GENERATION_DEFAULTS.map.globeHotspotLift;
+      // World (x, y, z-north) -> Three.js (x, z-north, -y),
+      // the same conversion as the cell positions.
+      marker.position.set(
+        hotspots.position[offset]! * lift,
+        hotspots.position[offset + 2]! * lift,
+        -hotspots.position[offset + 1]! * lift,
+      );
+      const scale = 0.6 + 0.4 * hotspots.strength[index]!;
+      marker.scale.setScalar(scale);
+      marker.visible = true;
     }
   };
   const updateGeometry = (): void => {
@@ -618,6 +683,7 @@ export function createGlobe(
       updateGeometry();
       updateBoundaryLines();
       setArrowData();
+      updateHotspotMarkers();
     },
     setLayer(nextLayer): void {
       layer = nextLayer;
@@ -628,6 +694,7 @@ export function createGlobe(
       updateBoundaryLines();
       setArrowData();
       updateGeometry();
+      updateHotspotMarkers();
     },
     setVisible(visible): void {
       renderer.setAnimationLoop(visible ? renderFrame : null);
@@ -657,6 +724,10 @@ export function createGlobe(
       graticuleMaterial.dispose();
       selectionMarker.geometry.dispose();
       selectionMarker.material.dispose();
+      for (const marker of hotspotMarkers) {
+        marker.geometry.dispose();
+        marker.material.dispose();
+      }
       for (const arrow of arrows) arrow.dispose();
       renderer.dispose();
       renderer.domElement.remove();
