@@ -1,0 +1,665 @@
+import {
+  AmbientLight,
+  ArrowHelper,
+  BufferAttribute,
+  BufferGeometry,
+  Color,
+  DirectionalLight,
+  Group,
+  LineBasicMaterial,
+  LineSegments,
+  Mesh,
+  MeshLambertMaterial,
+  PerspectiveCamera,
+  Raycaster,
+  Scene,
+  SRGBColorSpace,
+  SphereGeometry,
+  Vector2,
+  Vector3,
+  WebGLRenderer,
+} from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import {
+  INITIAL_GENERATION_DEFAULTS,
+  PARAMETER_RANGES,
+  RENDER_DEFAULTS,
+} from '../config/defaults.ts';
+import type { SphereGrid } from '../core/grid.ts';
+import { findNearestCell } from '../core/grid.ts';
+import type { GeneratedInitialState } from '../core/init/types.ts';
+import type { DisplayLayer, MapOverlays } from './map2d.ts';
+
+interface ColorStop {
+  elevationM: number;
+  red: number;
+  green: number;
+  blue: number;
+}
+
+export interface ElevationLegendEntry {
+  label: string;
+  elevationM: number;
+  color: string;
+}
+
+export interface GlobeOptions {
+  radiusKm: number;
+  exaggeration: number;
+  onFps?: (fps: number) => void;
+  onSelectCell?: (cell: number) => void;
+}
+
+export interface Globe {
+  updateElevation(elevationM: Float32Array): void;
+  updateState(state: GeneratedInitialState): void;
+  setLayer(layer: DisplayLayer): void;
+  setOverlays(overlays: MapOverlays): void;
+  setVisible(visible: boolean): void;
+  setSelectedCell(cell: number | null): void;
+  setExaggeration(exaggeration: number): void;
+  dispose(): void;
+}
+
+const OCEAN_STOPS: readonly ColorStop[] = [
+  { elevationM: -6000, red: 0.02, green: 0.08, blue: 0.24 },
+  { elevationM: -3000, red: 0.04, green: 0.27, blue: 0.53 },
+  { elevationM: 0, red: 0.18, green: 0.68, blue: 0.78 },
+];
+
+const LAND_STOPS: readonly ColorStop[] = [
+  { elevationM: 0, red: 0.18, green: 0.46, blue: 0.22 },
+  { elevationM: 1200, red: 0.48, green: 0.58, blue: 0.25 },
+  { elevationM: 2800, red: 0.48, green: 0.31, blue: 0.19 },
+  { elevationM: 4500, red: 0.72, green: 0.68, blue: 0.61 },
+  { elevationM: 6000, red: 0.97, green: 0.98, blue: 1 },
+];
+
+const LAYER_COLORS = [
+  [0.16, 0.45, 0.69],
+  [0.89, 0.49, 0.21],
+  [0.37, 0.61, 0.36],
+  [0.68, 0.45, 0.74],
+  [0.83, 0.72, 0.25],
+  [0.17, 0.65, 0.62],
+  [0.8, 0.36, 0.44],
+  [0.48, 0.52, 0.58],
+  [0.47, 0.65, 0.26],
+  [0.29, 0.49, 0.82],
+  [0.78, 0.55, 0.34],
+  [0.3, 0.62, 0.53],
+] as const;
+
+export const ELEVATION_COLOR_LEGEND: readonly ElevationLegendEntry[] = [
+  { label: '深海 −6000 m', elevationM: -6000, color: '#05143d' },
+  { label: '浅海 0 m', elevationM: 0, color: '#2eadd0' },
+  { label: '低地 0 m', elevationM: 0, color: '#2e7638' },
+  { label: '高地 2800 m', elevationM: 2800, color: '#7a4f30' },
+  { label: '高山 +6000 m', elevationM: 6000, color: '#f8fafc' },
+];
+
+function assertExaggeration(exaggeration: number): void {
+  const { min, max } = PARAMETER_RANGES.elevationExaggeration;
+  if (
+    !Number.isFinite(exaggeration) ||
+    exaggeration < min ||
+    exaggeration > max
+  ) {
+    throw new RangeError(
+      `Elevation exaggeration must be between ${min} and ${max}`,
+    );
+  }
+}
+
+// Boundary colours (spec 5.5): convergent red, divergent blue,
+// transform green. Index by boundaryType (0 = interior, unused).
+const BOUNDARY_COLORS: readonly (readonly [number, number, number])[] = [
+  [0.1, 0.16, 0.2],
+  [0.96, 0.3, 0.23],
+  [0.25, 0.55, 0.95],
+  [0.3, 0.85, 0.45],
+];
+
+function writeColor(
+  elevationM: number,
+  state: GeneratedInitialState | null,
+  layer: DisplayLayer,
+  cell: number,
+  boundaryOverlay: boolean,
+  target: Float32Array,
+  offset: number,
+): void {
+  if (boundaryOverlay && state !== null && state.boundaryType[cell] !== 0) {
+    const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
+    return;
+  }
+  if (state !== null && layer === 'plateId') {
+    const color = LAYER_COLORS[state.plateId[cell]! % LAYER_COLORS.length]!;
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
+    return;
+  }
+  if (state !== null && layer === 'crustType') {
+    const continental = state.crustType[cell] === 1;
+    target[offset] = continental ? 0.83 : 0.18;
+    target[offset + 1] = continental ? 0.61 : 0.48;
+    target[offset + 2] = continental ? 0.32 : 0.69;
+    return;
+  }
+  if (state !== null && layer === 'thickness') {
+    const amount = Math.min(1, Math.max(0, (state.thickness[cell]! - 7) / 63));
+    target[offset] = 0.16 + amount * 0.8;
+    target[offset + 1] = 0.43 + (1 - amount) * 0.35;
+    target[offset + 2] = 0.84 - amount * 0.67;
+    return;
+  }
+  if (state !== null && layer === 'age') {
+    const amount = Math.min(1, Math.max(0, state.age[cell]! / 100));
+    target[offset] = 0.15 + amount * 0.78;
+    target[offset + 1] = 0.71 - amount * 0.45;
+    target[offset + 2] = 0.86 - amount * 0.27;
+    return;
+  }
+  if (state !== null && layer === 'boundaryType') {
+    const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
+    target[offset] = color[0];
+    target[offset + 1] = color[1];
+    target[offset + 2] = color[2];
+    return;
+  }
+  const stops = elevationM < 0 ? OCEAN_STOPS : LAND_STOPS;
+  let lower = stops[0]!;
+  let upper = stops[stops.length - 1]!;
+  for (let index = 1; index < stops.length; index += 1) {
+    if (elevationM <= stops[index]!.elevationM) {
+      upper = stops[index]!;
+      lower = stops[index - 1]!;
+      break;
+    }
+  }
+  const amount =
+    upper.elevationM === lower.elevationM
+      ? 0
+      : Math.min(
+          1,
+          Math.max(
+            0,
+            (elevationM - lower.elevationM) /
+              (upper.elevationM - lower.elevationM),
+          ),
+        );
+  target[offset] = lower.red + (upper.red - lower.red) * amount;
+  target[offset + 1] = lower.green + (upper.green - lower.green) * amount;
+  target[offset + 2] = lower.blue + (upper.blue - lower.blue) * amount;
+}
+
+export function createGlobe(
+  container: HTMLElement,
+  grid: SphereGrid,
+  options: GlobeOptions,
+): Globe {
+  if (!Number.isFinite(options.radiusKm) || options.radiusKm <= 0) {
+    throw new RangeError('Planet radius must be a positive finite number');
+  }
+  assertExaggeration(options.exaggeration);
+
+  const scene = new Scene();
+  scene.background = new Color('#101820');
+  scene.add(new AmbientLight(0xffffff, 1.5));
+  const sunlight = new DirectionalLight(0xffffff, 2.2);
+  sunlight.position.set(-3, 4, 5);
+  scene.add(sunlight);
+
+  const camera = new PerspectiveCamera(38, 1, 0.01, 100);
+  camera.position.set(0, 0, 3.2);
+
+  const renderer = new WebGLRenderer({
+    antialias: false,
+    powerPreference: 'high-performance',
+  });
+  renderer.outputColorSpace = SRGBColorSpace;
+  renderer.setPixelRatio(
+    Math.min(window.devicePixelRatio || 1, RENDER_DEFAULTS.maxPixelRatio),
+  );
+  container.appendChild(renderer.domElement);
+
+  const geometry = new BufferGeometry();
+  const positionValues = new Float32Array(grid.positions.length);
+  const colorValues = new Float32Array(grid.positions.length);
+  const positionAttribute = new BufferAttribute(positionValues, 3);
+  const colorAttribute = new BufferAttribute(colorValues, 3);
+  geometry.setAttribute('position', positionAttribute);
+  geometry.setAttribute('color', colorAttribute);
+  geometry.setIndex(new BufferAttribute(grid.triangles, 1));
+
+  const material = new MeshLambertMaterial({
+    vertexColors: true,
+  });
+  const mesh = new Mesh(geometry, material);
+  scene.add(mesh);
+
+  const overlayGroup = new Group();
+  scene.add(overlayGroup);
+  const boundaryPositions = new Float32Array(
+    (grid.neighborIndices.length / 2) * 6,
+  );
+  const boundaryColors = new Float32Array(boundaryPositions.length);
+  const boundaryGeometry = new BufferGeometry();
+  const boundaryAttribute = new BufferAttribute(boundaryPositions, 3);
+  const boundaryColorAttribute = new BufferAttribute(boundaryColors, 3);
+  boundaryGeometry.setAttribute('position', boundaryAttribute);
+  boundaryGeometry.setAttribute('color', boundaryColorAttribute);
+  const boundaryMaterial = new LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.9,
+  });
+  const boundaryLines = new LineSegments(boundaryGeometry, boundaryMaterial);
+  overlayGroup.add(boundaryLines);
+
+  const graticulePositions: number[] = [];
+  const graticuleSpacingDeg =
+    INITIAL_GENERATION_DEFAULTS.map.graticuleSpacingDeg;
+  const graticuleSampleStepDeg =
+    INITIAL_GENERATION_DEFAULTS.map.graticuleSampleStepDeg;
+  const appendLinePair = (
+    firstLatitudeDeg: number,
+    firstLongitudeDeg: number,
+    secondLatitudeDeg: number,
+    secondLongitudeDeg: number,
+  ): void => {
+    for (const [latitudeDeg, longitudeDeg] of [
+      [firstLatitudeDeg, firstLongitudeDeg],
+      [secondLatitudeDeg, secondLongitudeDeg],
+    ]) {
+      const latitude = (latitudeDeg! * Math.PI) / 180;
+      const longitude = (longitudeDeg! * Math.PI) / 180;
+      graticulePositions.push(
+        Math.cos(latitude) * Math.cos(longitude),
+        Math.sin(latitude),
+        -Math.cos(latitude) * Math.sin(longitude),
+      );
+    }
+  };
+  for (
+    let longitudeDeg = -180;
+    longitudeDeg <= 180;
+    longitudeDeg += graticuleSpacingDeg
+  ) {
+    for (
+      let latitudeDeg = -90;
+      latitudeDeg < 90;
+      latitudeDeg += graticuleSampleStepDeg
+    ) {
+      appendLinePair(
+        latitudeDeg,
+        longitudeDeg,
+        Math.min(90, latitudeDeg + graticuleSampleStepDeg),
+        longitudeDeg,
+      );
+    }
+  }
+  for (
+    let latitudeDeg = -75;
+    latitudeDeg <= 75;
+    latitudeDeg += graticuleSpacingDeg
+  ) {
+    for (
+      let longitudeDeg = -180;
+      longitudeDeg < 180;
+      longitudeDeg += graticuleSampleStepDeg
+    ) {
+      appendLinePair(
+        latitudeDeg,
+        longitudeDeg,
+        latitudeDeg,
+        Math.min(180, longitudeDeg + graticuleSampleStepDeg),
+      );
+    }
+  }
+  const graticuleGeometry = new BufferGeometry();
+  graticuleGeometry.setAttribute(
+    'position',
+    new BufferAttribute(new Float32Array(graticulePositions), 3),
+  );
+  const graticuleMaterial = new LineBasicMaterial({
+    color: '#d7e4ea',
+    transparent: true,
+    opacity: 0.3,
+  });
+  const graticuleLines = new LineSegments(graticuleGeometry, graticuleMaterial);
+  overlayGroup.add(graticuleLines);
+
+  const selectionMarker = new Mesh(
+    new SphereGeometry(
+      INITIAL_GENERATION_DEFAULTS.map.globeSelectionMarkerRadius,
+      8,
+      6,
+    ),
+    new MeshLambertMaterial({ color: '#fff3a8' }),
+  );
+  selectionMarker.visible = false;
+  scene.add(selectionMarker);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.minDistance = 1.08;
+  controls.maxDistance = 8;
+  controls.zoomSpeed = 0.8;
+
+  const resize = (): void => {
+    const width = Math.max(container.clientWidth, 1);
+    const height = Math.max(container.clientHeight, 1);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    renderer.setSize(width, height, false);
+  };
+  const resizeObserver = new ResizeObserver(resize);
+  resizeObserver.observe(container);
+  resize();
+
+  let elevationM: Float32Array<ArrayBufferLike> = new Float32Array(
+    grid.cellCount,
+  );
+  let state: GeneratedInitialState | null = null;
+  let layer: DisplayLayer = 'elevation';
+  let overlays: MapOverlays = {
+    boundaries: false,
+    velocity: false,
+    graticule: false,
+  };
+  let selectedCell: number | null = null;
+  let exaggeration = options.exaggeration;
+  const arrows: ArrowHelper[] = [];
+  const raycaster = new Raycaster();
+  const pointer = new Vector2();
+  let pointerStartX = -1;
+  let pointerStartY = -1;
+  const setArrowData = (): void => {
+    for (const arrow of arrows) {
+      overlayGroup.remove(arrow);
+      arrow.dispose();
+    }
+    arrows.length = 0;
+    if (!overlays.velocity || state === null) return;
+    const centroids = new Float64Array(state.plateCount * 3);
+    const areas = new Float64Array(state.plateCount);
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const plate = state.plateId[cell]!;
+      const area = grid.areas[cell]!;
+      const offset = cell * 3;
+      const target = plate * 3;
+      centroids[target] = centroids[target]! + grid.positions[offset]! * area;
+      centroids[target + 1] =
+        centroids[target + 1]! + grid.positions[offset + 1]! * area;
+      centroids[target + 2] =
+        centroids[target + 2]! + grid.positions[offset + 2]! * area;
+      areas[plate] = areas[plate]! + area;
+    }
+    for (let plate = 0; plate < state.plateCount; plate += 1) {
+      const offset = plate * 3;
+      const length = Math.hypot(
+        centroids[offset]!,
+        centroids[offset + 1]!,
+        centroids[offset + 2]!,
+      );
+      if (length === 0 || areas[plate] === 0) continue;
+      const x = centroids[offset]! / length;
+      const y = centroids[offset + 1]! / length;
+      const z = centroids[offset + 2]! / length;
+      const omegaOffset = plate * 3;
+      const vx =
+        state.omega0[omegaOffset + 1]! * z - state.omega0[omegaOffset + 2]! * y;
+      const vy =
+        state.omega0[omegaOffset + 2]! * x - state.omega0[omegaOffset]! * z;
+      const vz =
+        state.omega0[omegaOffset]! * y - state.omega0[omegaOffset + 1]! * x;
+      const speed = Math.hypot(vx, vy, vz);
+      if (speed === 0) continue;
+      const direction = new Vector3(vx / speed, vz / speed, -vy / speed);
+      const origin = new Vector3(x, z, -y).multiplyScalar(
+        INITIAL_GENERATION_DEFAULTS.map.globeArrowLift,
+      );
+      const arrow = new ArrowHelper(
+        direction,
+        origin,
+        INITIAL_GENERATION_DEFAULTS.map.globeArrowLength,
+        '#fff3a8',
+        INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadLength,
+        INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadWidth,
+      );
+      arrows.push(arrow);
+      overlayGroup.add(arrow);
+    }
+  };
+  const updateGeometry = (): void => {
+    const positions = positionValues;
+    const colors = colorValues;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const elevation = elevationM[cell]!;
+      if (!Number.isFinite(elevation)) {
+        throw new RangeError(`Elevation for cell ${cell} must be finite`);
+      }
+      const sourceOffset = cell * 3;
+      const scale = 1 + (elevation / 1000 / options.radiusKm) * exaggeration;
+      positions[sourceOffset] = grid.positions[sourceOffset]! * scale;
+      positions[sourceOffset + 1] = grid.positions[sourceOffset + 2]! * scale;
+      positions[sourceOffset + 2] = -grid.positions[sourceOffset + 1]! * scale;
+      writeColor(
+        elevation,
+        state,
+        layer,
+        cell,
+        overlays.boundaries,
+        colors,
+        sourceOffset,
+      );
+    }
+    positionAttribute.needsUpdate = true;
+    colorAttribute.needsUpdate = true;
+    geometry.computeVertexNormals();
+    geometry.computeBoundingSphere();
+  };
+
+  const updateBoundaryLines = (): void => {
+    let lineCount = 0;
+    if (state !== null && overlays.boundaries) {
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        for (
+          let edge = grid.neighborOffsets[cell]!;
+          edge < grid.neighborOffsets[cell + 1]!;
+          edge += 1
+        ) {
+          const neighbor = grid.neighborIndices[edge]!;
+          if (
+            neighbor <= cell ||
+            state.plateId[neighbor] === state.plateId[cell]
+          ) {
+            continue;
+          }
+          const first = cell * 3;
+          const second = neighbor * 3;
+          const target = lineCount * 6;
+          const firstScale =
+            1 +
+            (elevationM[cell]! / 1000 / options.radiusKm) * exaggeration +
+            INITIAL_GENERATION_DEFAULTS.map.globeBoundaryLift;
+          const secondScale =
+            1 +
+            (elevationM[neighbor]! / 1000 / options.radiusKm) * exaggeration +
+            INITIAL_GENERATION_DEFAULTS.map.globeBoundaryLift;
+          boundaryPositions[target] = grid.positions[first]! * firstScale;
+          boundaryPositions[target + 1] =
+            grid.positions[first + 2]! * firstScale;
+          boundaryPositions[target + 2] =
+            -grid.positions[first + 1]! * firstScale;
+          boundaryPositions[target + 3] = grid.positions[second]! * secondScale;
+          boundaryPositions[target + 4] =
+            grid.positions[second + 2]! * secondScale;
+          boundaryPositions[target + 5] =
+            -grid.positions[second + 1]! * secondScale;
+          // Colour by the stronger boundary type of the two cells
+          // (convergent > divergent > transform).
+          const typeFirst = state.boundaryType[cell]!;
+          const typeSecond = state.boundaryType[neighbor]!;
+          const priority = (type: number): number =>
+            type === 1 ? 3 : type === 2 ? 2 : type === 3 ? 1 : 0;
+          const lineType =
+            priority(typeFirst) >= priority(typeSecond)
+              ? typeFirst
+              : typeSecond;
+          const lineColor = BOUNDARY_COLORS[lineType === 0 ? 1 : lineType]!;
+          boundaryColors[target] = lineColor[0];
+          boundaryColors[target + 1] = lineColor[1];
+          boundaryColors[target + 2] = lineColor[2];
+          boundaryColors[target + 3] = lineColor[0];
+          boundaryColors[target + 4] = lineColor[1];
+          boundaryColors[target + 5] = lineColor[2];
+          lineCount += 1;
+        }
+      }
+    }
+    boundaryAttribute.needsUpdate = true;
+    boundaryColorAttribute.needsUpdate = true;
+    boundaryGeometry.setDrawRange(0, lineCount * 2);
+    boundaryLines.visible = overlays.boundaries;
+    graticuleLines.visible = overlays.graticule;
+  };
+
+  const setMarker = (cell: number | null): void => {
+    if (cell === null) {
+      selectionMarker.visible = false;
+      return;
+    }
+    if (!Number.isInteger(cell) || cell < 0 || cell >= grid.cellCount) {
+      throw new RangeError('Selected cell must be a valid grid index');
+    }
+    const offset = cell * 3;
+    const scale =
+      1 +
+      (elevationM[cell]! / 1000 / options.radiusKm) * exaggeration +
+      INITIAL_GENERATION_DEFAULTS.map.globeSelectionLift;
+    selectionMarker.position.set(
+      grid.positions[offset]! * scale,
+      grid.positions[offset + 2]! * scale,
+      -grid.positions[offset + 1]! * scale,
+    );
+    selectedCell = cell;
+    selectionMarker.visible = true;
+  };
+
+  const pointerDown = (event: PointerEvent): void => {
+    pointerStartX = event.clientX;
+    pointerStartY = event.clientY;
+  };
+  const pointerUp = (event: PointerEvent): void => {
+    if (
+      Math.hypot(event.clientX - pointerStartX, event.clientY - pointerStartY) >
+      4
+    ) {
+      return;
+    }
+    const bounds = renderer.domElement.getBoundingClientRect();
+    pointer.set(
+      ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
+      -((event.clientY - bounds.top) / bounds.height) * 2 + 1,
+    );
+    raycaster.setFromCamera(pointer, camera);
+    const intersection = raycaster.intersectObject(mesh, false)[0];
+    if (intersection === undefined) return;
+    const point = intersection.point;
+    const cell = findNearestCell(grid, point.x, -point.z, point.y);
+    options.onSelectCell?.(cell);
+  };
+  renderer.domElement.addEventListener('pointerdown', pointerDown);
+  renderer.domElement.addEventListener('pointerup', pointerUp);
+
+  updateGeometry();
+  updateBoundaryLines();
+
+  let frameCount = 0;
+  let lastFpsTime = performance.now();
+  const renderFrame = (): void => {
+    controls.update();
+    renderer.render(scene, camera);
+    frameCount += 1;
+    const currentTime = performance.now();
+    const elapsed = currentTime - lastFpsTime;
+    if (elapsed >= 1000) {
+      options.onFps?.(Math.round((frameCount * 1000) / elapsed));
+      frameCount = 0;
+      lastFpsTime = currentTime;
+    }
+  };
+  renderer.setAnimationLoop(renderFrame);
+
+  return {
+    updateElevation(nextElevation): void {
+      if (nextElevation.length !== grid.cellCount) {
+        throw new RangeError(
+          `Expected ${grid.cellCount} elevation values, received ${nextElevation.length}`,
+        );
+      }
+      elevationM = nextElevation;
+      updateGeometry();
+      updateBoundaryLines();
+    },
+    updateState(nextState): void {
+      if (nextState.plateId.length !== grid.cellCount) {
+        throw new RangeError('Globe state does not match the sphere grid');
+      }
+      state = nextState;
+      elevationM = nextState.elevationM;
+      updateGeometry();
+      updateBoundaryLines();
+      setArrowData();
+    },
+    setLayer(nextLayer): void {
+      layer = nextLayer;
+      updateGeometry();
+    },
+    setOverlays(nextOverlays): void {
+      overlays = { ...nextOverlays };
+      updateBoundaryLines();
+      setArrowData();
+      updateGeometry();
+    },
+    setVisible(visible): void {
+      renderer.setAnimationLoop(visible ? renderFrame : null);
+    },
+    setSelectedCell(cell): void {
+      selectedCell = cell;
+      setMarker(cell);
+    },
+    setExaggeration(nextExaggeration): void {
+      assertExaggeration(nextExaggeration);
+      exaggeration = nextExaggeration;
+      updateGeometry();
+      updateBoundaryLines();
+      if (selectedCell !== null) setMarker(selectedCell);
+    },
+    dispose(): void {
+      renderer.setAnimationLoop(null);
+      renderer.domElement.removeEventListener('pointerdown', pointerDown);
+      renderer.domElement.removeEventListener('pointerup', pointerUp);
+      resizeObserver.disconnect();
+      controls.dispose();
+      geometry.dispose();
+      material.dispose();
+      boundaryGeometry.dispose();
+      boundaryMaterial.dispose();
+      graticuleGeometry.dispose();
+      graticuleMaterial.dispose();
+      selectionMarker.geometry.dispose();
+      selectionMarker.material.dispose();
+      for (const arrow of arrows) arrow.dispose();
+      renderer.dispose();
+      renderer.domElement.remove();
+    },
+  };
+}

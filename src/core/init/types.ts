@@ -1,0 +1,59 @@
+export interface CrustGenerationParams {
+  landFraction: number;
+  continentCount: number;
+  sizeVariation: number;
+  coastRoughness: number;
+  radiusKm: number;
+}
+
+export interface PlateGenerationParams {
+  plateCountMin: number;
+  plateCountMax: number;
+  sizeVariation: number;
+  minFraction: number;
+  maxFraction: number;
+  /**
+   * Continent integrity (spec 4.4 step 7), 0-1: probability that
+   * a landmass below 10% of the globe is unified onto the plate
+   * it overlaps most (plus a 300 km ocean margin). 0 = off,
+   * reproducing the pre-integrity plate shapes exactly.
+   */
+  continentIntegrity: number;
+  radiusKm: number;
+}
+
+export interface MotionGenerationParams {
+  minSpeedCmYr: number;
+  maxSpeedCmYr: number;
+  radiusKm: number;
+}
+
+export interface InitialGenerationConfig {
+  planet: {
+    radiusKm: number;
+    crustThicknessKm: {
+      continental: number;
+      oceanic: number;
+      continentalMin: number;
+      continentalMax: number;
+    };
+  };
+  initial: {
+    crust: Omit<CrustGenerationParams, 'radiusKm'>;
+    plates: Omit<PlateGenerationParams, 'radiusKm'>;
+    motion: Omit<MotionGenerationParams, 'radiusKm'>;
+  };
+}
+
+export interface GeneratedInitialState {
+  crustType: Uint8Array;
+  thickness: Float32Array;
+  age: Float32Array;
+  plateId: Uint16Array;
+  plateCount: number;
+  seedPositions: Float32Array;
+  targetFractions: Float32Array;
+  omega0: Float64Array;
+  elevationM: Float32Array;
+  boundaryType: Uint8Array;
+}
