@@ -157,6 +157,26 @@ export interface SimDiagnostics {
   erosionMouthCells: number;
   /** Largest field sediment thickness after deposition, km. */
   maxSedimentKm: number;
+  // Write-back accounting (M4 confirmation diagnosis), per step,
+  // km^3. Sample volumes convert each sample's actual delta
+  // (km) with its cell's area, so a cell with two owning-plate
+  // samples counts its delta twice (amplification) and a cell
+  // with none counts zero (loss); floors/crust mismatch also
+  // reduce the erosion figure. The no-owner figures are the
+  // field volumes in cells holding no owning-plate sample.
+  // Diagnostic only: these counters do not feed back into the
+  // simulation.
+  erosionSampleErodedVolumeKm3: number;
+  erosionSampleDepositedVolumeKm3: number;
+  erosionWritebackNoOwnerErodedVolumeKm3: number;
+  erosionWritebackNoOwnerDepositedVolumeKm3: number;
+  // Deposition overflow that did not fit within the river-mouth
+  // radius accommodation and bypassed to the remaining sea
+  // (capacity-proportional, then uniform stacking, then the
+  // no-sea outlet), km^3 per step, and the distinct cells that
+  // received a positive bypass delta.
+  depositionBypassVolumeKm3: number;
+  depositionBypassCells: number;
   // Sediment accretion on subduction (spec 6.4), per step, in
   // km of sediment thickness summed over deleted oceanic
   // samples: the part actually added to an upper-plate
@@ -227,6 +247,12 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     erosionMaxDepthM: 0,
     erosionMouthCells: 0,
     maxSedimentKm: 0,
+    erosionSampleErodedVolumeKm3: 0,
+    erosionSampleDepositedVolumeKm3: 0,
+    erosionWritebackNoOwnerErodedVolumeKm3: 0,
+    erosionWritebackNoOwnerDepositedVolumeKm3: 0,
+    depositionBypassVolumeKm3: 0,
+    depositionBypassCells: 0,
     sedimentAccretedKm: 0,
     sedimentAccretionLostKm: 0,
   };
@@ -293,6 +319,12 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.erosionMaxDepthM = 0;
   diagnostics.erosionMouthCells = 0;
   diagnostics.maxSedimentKm = 0;
+  diagnostics.erosionSampleErodedVolumeKm3 = 0;
+  diagnostics.erosionSampleDepositedVolumeKm3 = 0;
+  diagnostics.erosionWritebackNoOwnerErodedVolumeKm3 = 0;
+  diagnostics.erosionWritebackNoOwnerDepositedVolumeKm3 = 0;
+  diagnostics.depositionBypassVolumeKm3 = 0;
+  diagnostics.depositionBypassCells = 0;
   diagnostics.sedimentAccretedKm = 0;
   diagnostics.sedimentAccretionLostKm = 0;
 }

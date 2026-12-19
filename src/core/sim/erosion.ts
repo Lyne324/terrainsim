@@ -569,7 +569,25 @@ export function applyErosion(state: SimState): void {
   // proportion to capacity; if the ocean is full, stack the
   // rest uniformly over sea cells by area (volume is always
   // conserved). With no sea at all, the outlet source takes it.
+  // Diagnostic only (M4 confirmation): bypass volume and the
+  // distinct cells receiving it. Receivers are marked with a
+  // fresh deposition generation in the scratch stamp buffer.
+  let bypassVolumeKm3 = 0;
+  let bypassCells = 0;
+  work.depositionGeneration += 1;
+  if (work.depositionGeneration >= 0x7fff_ffff) {
+    visited.fill(0);
+    work.depositionGeneration = 1;
+  }
+  const bypassGeneration = work.depositionGeneration;
+  const markBypassCell = (cell: number, deltaKm: number): void => {
+    if (deltaKm > 0 && visited[cell] !== bypassGeneration) {
+      visited[cell] = bypassGeneration;
+      bypassCells += 1;
+    }
+  };
   if (overflowKm3 > 0) {
+    bypassVolumeKm3 = overflowKm3;
     let totalCapacityKm3 = 0;
     let seaAreaKm2 = 0;
     for (let cell = 0; cell < cellCount; cell += 1) {
@@ -598,6 +616,7 @@ export function applyErosion(state: SimState): void {
           cellAreaKm2;
         depositionDeltaKm[cell] = depositionDeltaKm[cell]! + deltaKm;
         depositedVolumeKm3 += deltaKm * cellAreaKm2;
+        markBypassCell(cell, deltaKm);
       }
       overflowKm3 -= bypassKm3;
     }
@@ -610,6 +629,7 @@ export function applyErosion(state: SimState): void {
         const deltaKm = (overflowKm3 * cellAreaKm2) / seaAreaKm2 / cellAreaKm2;
         depositionDeltaKm[cell] = depositionDeltaKm[cell]! + deltaKm;
         depositedVolumeKm3 += deltaKm * cellAreaKm2;
+        markBypassCell(cell, deltaKm);
       }
     } else if (overflowKm3 > 0 && sourceCount > 0) {
       const source = work.depositionSources[0]!;
@@ -617,6 +637,7 @@ export function applyErosion(state: SimState): void {
       depositionDeltaKm[source] =
         depositionDeltaKm[source]! + overflowKm3 / cellAreaKm2;
       depositedVolumeKm3 += overflowKm3;
+      markBypassCell(source, overflowKm3 / cellAreaKm2);
     }
   }
 
@@ -658,44 +679,82 @@ export function applyErosion(state: SimState): void {
   }
 
   // Sample write-back: same delta to owning-plate samples in
-  // the cell, floors applied per sample.
+  // the cell, floors applied per sample. The volume tallies are
+  // diagnostic only (see diagnostics.ts): each sample's actual
+  // delta is converted with its cell area, and cells holding an
+  // owning-plate sample are marked so the field volume in
+  // owner-less cells can be reported as the write-back loss.
+  let sampleErodedVolumeKm3 = 0;
+  let sampleDepositedVolumeKm3 = 0;
+  work.depositionGeneration += 1;
+  if (work.depositionGeneration >= 0x7fff_ffff) {
+    visited.fill(0);
+    work.depositionGeneration = 1;
+  }
+  const ownerGeneration = work.depositionGeneration;
   for (let index = 0; index < samples.aliveCount; index += 1) {
     const sample = samples.aliveList[index]!;
     const cell = samples.cell[sample]!;
     if (samples.plate[sample] !== fields.plateId[cell]!) {
       continue;
     }
+    visited[cell] = ownerGeneration;
+    const cellAreaKm2 = grid.areas[cell]! * radiusSq;
     const appliedKm = depthM[cell]! / config.metersPerKilometer;
     if (appliedKm > 0) {
       let remainingKm = appliedKm;
       const sedimentTakenKm = Math.min(samples.sediment[sample]!, remainingKm);
       samples.sediment[sample] = samples.sediment[sample]! - sedimentTakenKm;
       remainingKm -= sedimentTakenKm;
+      let baseTakenKm = 0;
       if (
         remainingKm > 0 &&
         samples.crustType[sample] === fields.crustType[cell]!
       ) {
         if (samples.crustType[sample] === CRUST_CONTINENTAL) {
+          const beforeKm = samples.thickness[sample]!;
           samples.thickness[sample] = Math.max(
             config.erosionContinentalMinThicknessKm,
-            samples.thickness[sample]! - remainingKm,
+            beforeKm - remainingKm,
           );
+          baseTakenKm = beforeKm - samples.thickness[sample]!;
         } else {
-          samples.volcanic[sample] = Math.max(
-            0,
-            samples.volcanic[sample]! - remainingKm,
-          );
+          const beforeKm = samples.volcanic[sample]!;
+          samples.volcanic[sample] = Math.max(0, beforeKm - remainingKm);
+          baseTakenKm = beforeKm - samples.volcanic[sample]!;
         }
       }
+      sampleErodedVolumeKm3 +=
+        (sedimentTakenKm + baseTakenKm) * cellAreaKm2;
     }
     const deltaKm = depositionDeltaKm[cell]!;
     if (deltaKm > 0) {
       samples.sediment[sample] = samples.sediment[sample]! + deltaKm;
+      sampleDepositedVolumeKm3 += deltaKm * cellAreaKm2;
     }
+  }
+  let noOwnerErodedVolumeKm3 = 0;
+  let noOwnerDepositedVolumeKm3 = 0;
+  for (let cell = 0; cell < cellCount; cell += 1) {
+    if (visited[cell] === ownerGeneration) {
+      continue;
+    }
+    const cellAreaKm2 = grid.areas[cell]! * radiusSq;
+    noOwnerErodedVolumeKm3 +=
+      (depthM[cell]! / config.metersPerKilometer) * cellAreaKm2;
+    noOwnerDepositedVolumeKm3 += depositionDeltaKm[cell]! * cellAreaKm2;
   }
   diagnostics.erosionErodedVolumeKm3 = erodedVolumeKm3;
   diagnostics.erosionDepositedVolumeKm3 = depositedVolumeKm3;
   diagnostics.erosionMaxDepthM = maxDepthM;
   diagnostics.erosionMouthCells = mouthCells;
   diagnostics.maxSedimentKm = maxSedimentKm;
+  diagnostics.erosionSampleErodedVolumeKm3 = sampleErodedVolumeKm3;
+  diagnostics.erosionSampleDepositedVolumeKm3 = sampleDepositedVolumeKm3;
+  diagnostics.erosionWritebackNoOwnerErodedVolumeKm3 =
+    noOwnerErodedVolumeKm3;
+  diagnostics.erosionWritebackNoOwnerDepositedVolumeKm3 =
+    noOwnerDepositedVolumeKm3;
+  diagnostics.depositionBypassVolumeKm3 = bypassVolumeKm3;
+  diagnostics.depositionBypassCells = bypassCells;
 }

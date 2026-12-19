@@ -1,7 +1,9 @@
 // M4 step (1): climate provider, hotspots and volcanoes
 // (spec 6.6, 6.7). Erosion flow routing is covered separately in
-// tests/erosion-flow.test.ts; erosion/deposition proper is M4
-// step (3) and not implemented yet.
+// tests/erosion-flow.test.ts. The hotspot trail test tracks
+// volcanic formation time inside the test (see below); the
+// quantitative stationary/passage checks were added with the
+// M4 confirmation diagnostics (bench/m4-diagnostics.ts).
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid, type SphereGrid } from '../src/core/grid.ts';
@@ -342,7 +344,7 @@ describe('volcano process (6.7)', () => {
     expect(maxFieldVolcanic).toBeGreaterThan(0);
   }, 60_000);
 
-  it('forms a hotspot trail whose peaks are older downstream', () => {
+  it('forms a hotspot trail whose peaks formed earlier downstream', () => {
     const grid = createSphereGrid(5);
     // Hotspot on a cell centre nearest the equator at lon 0, so a
     // sample row passes through it as the plate rotates eastward
@@ -363,7 +365,6 @@ describe('volcano process (6.7)', () => {
     ];
     const hotspotLat = grid.lat[hotspotCell]!;
     const hotspotLon = grid.lon[hotspotCell]!;
-    const omegaMagnitude = (10 * 10) / RADIUS_KM;
     const init = makeScenarioInit(grid, {
       plateOf: () => 0,
       crustOf: () => CRUST_OCEANIC,
@@ -382,25 +383,60 @@ describe('volcano process (6.7)', () => {
       },
       1,
     );
-    // Crust origin-time gradient: crust was generated at a ridge
-    // to the west and moves east, so originTime decreases (older)
-    // eastward. A sample passing the hotspot at time t therefore
-    // carries originTime ~= t, and trail peaks further downstream
-    // (east) passed earlier and must be older.
+    // Formation-time tracking, kept in the test so samples need
+    // no extra attribute. originTimeMyr is the crust generation
+    // time, not when its volcanic body formed, so it cannot
+    // date the trail (an earlier version of this test imposed
+    // an origin-time gradient by hand and only verified that
+    // gradient, not the volcano process). Instead, each step
+    // estimates the hotspot addition from the volcanic change
+    // (after = min(cap, before + addition) * decay, arc
+    // additions are absent on a single plate, erosion and
+    // resample are off) and accumulates an addition-weighted
+    // mean formation time per sample.
+    const decayFactor = Math.exp(-0.5 / 15);
+    const capacity = state.samples.volcanic.length;
+    const previousVolcanic = new Float64Array(capacity);
+    const additionWeight = new Float64Array(capacity);
+    const weightedFormationTime = new Float64Array(capacity);
+    let alivePrevious = new Uint8Array(capacity);
     for (let index = 0; index < state.samples.aliveCount; index += 1) {
       const sample = state.samples.aliveList[index]!;
-      const cell = state.samples.cell[sample]!;
-      state.samples.originTimeMyr[sample] = -grid.lon[cell]! / omegaMagnitude;
+      alivePrevious[sample] = 1;
+      previousVolcanic[sample] = state.samples.volcanic[sample]!;
     }
     for (let step = 0; step < 60; step += 1) {
       stepSimulation(state);
+      const aliveNow = new Uint8Array(capacity);
+      for (let index = 0; index < state.samples.aliveCount; index += 1) {
+        const sample = state.samples.aliveList[index]!;
+        aliveNow[sample] = 1;
+        const volcanic = state.samples.volcanic[sample]!;
+        if (alivePrevious[sample] === 1) {
+          const additionEstimate =
+            volcanic / decayFactor - previousVolcanic[sample]!;
+          if (additionEstimate > 1e-4) {
+            additionWeight[sample] =
+              additionWeight[sample]! + additionEstimate;
+            weightedFormationTime[sample] =
+              weightedFormationTime[sample]! +
+              additionEstimate * state.timeMyr;
+          }
+        } else {
+          // New (or reused-slot) sample: start tracking afresh.
+          additionWeight[sample] = 0;
+          weightedFormationTime[sample] = 0;
+        }
+        previousVolcanic[sample] = volcanic;
+      }
+      alivePrevious = aliveNow;
     }
     // Peak volcanic sample in longitude bins east of the hotspot,
     // near the hotspot latitude.
     const binWidthRad = 0.07;
     const binCount = 6;
     const peakVolcanic = new Float64Array(binCount).fill(-1);
-    const peakOriginTime = new Float64Array(binCount).fill(NaN);
+    const peakFormationTime = new Float64Array(binCount).fill(NaN);
     for (let index = 0; index < state.samples.aliveCount; index += 1) {
       const sample = state.samples.aliveList[index]!;
       const offset = sample * 3;
@@ -421,15 +457,122 @@ describe('volcano process (6.7)', () => {
       const volcanic = state.samples.volcanic[sample]!;
       if (volcanic > peakVolcanic[bin]!) {
         peakVolcanic[bin] = volcanic;
-        peakOriginTime[bin] = state.samples.originTimeMyr[sample]!;
+        peakFormationTime[bin] =
+          additionWeight[sample]! > 0
+            ? weightedFormationTime[sample]! / additionWeight[sample]!
+            : NaN;
       }
     }
     for (let bin = 0; bin < binCount; bin += 1) {
       expect(peakVolcanic[bin]!).toBeGreaterThan(0.03);
+      expect(Number.isFinite(peakFormationTime[bin]!)).toBe(true);
       if (bin > 0) {
-        // Older downstream: originTime strictly decreases eastward.
-        expect(peakOriginTime[bin]!).toBeLessThan(peakOriginTime[bin - 1]!);
+        // Older downstream: the volcanic body formed strictly
+        // earlier (smaller formation time) further east, in the
+        // direction of plate motion away from the hotspot.
+        expect(peakFormationTime[bin]!).toBeLessThan(
+          peakFormationTime[bin - 1]!,
+        );
       }
     }
   }, 120_000);
+
+  it('stationary hotspot saturates at the cap, below the uncapped fixed point', () => {
+    // Recurrence at the centre (dt = 1 Myr, strength 1):
+    // v <- min(5, v + 0.4) * a with a = exp(-1/15). The
+    // uncapped fixed point 0.4a/(1-a) ~= 5.80 km exceeds the
+    // 5 km cap, so the body saturates at 5a after each step.
+    const grid = createSphereGrid(3);
+    const centre: [number, number, number] = [
+      grid.positions[0]!,
+      grid.positions[1]!,
+      grid.positions[2]!,
+    ];
+    const state = createSimState(
+      singleOceanicPlateInit(grid),
+      grid,
+      {
+        dtMyr: 1,
+        erosionEnabled: false,
+        resampleIntervalSteps: 0,
+        hotspots: [{ position: centre, strength: 1 }],
+      },
+      1,
+    );
+    for (let step = 0; step < 50; step += 1) {
+      stepSimulation(state);
+    }
+    const a = Math.exp(-1 / 15);
+    expect((0.4 * a) / (1 - a)).toBeGreaterThan(5);
+    expect(state.samples.volcanic[0]!).toBeCloseTo(5 * a, 3);
+  }, 60_000);
+
+  it.each([1, 10])(
+    'hotspot passage peak at %i cm/yr is below the no-decay integral',
+    (speedCmYr) => {
+      // A tracked sample passes through the hotspot centre
+      // (hotspot placed on its trajectory). The no-decay
+      // analytic integral is 0.4 * sqrt(pi) * 50 km / v with
+      // v in km/Myr (1 cm/yr = 10 km/Myr); decay during the
+      // passage and the 100 km reach cutoff make the measured
+      // peak smaller, more so at low speed.
+      const grid = createSphereGrid(3);
+      const speedKmMyr = speedCmYr * 10;
+      const omegaMagnitude = speedKmMyr / RADIUS_KM;
+      const init = makeScenarioInit(grid, {
+        plateOf: () => 0,
+        crustOf: () => CRUST_OCEANIC,
+        thicknessOf: () => 7,
+        ageOf: () => 50,
+        omega: [omegaForSpeed([0, 0, 1], speedCmYr)],
+      });
+      const probe = createSimState(
+        init,
+        grid,
+        {
+          dtMyr: 0.1,
+          erosionEnabled: false,
+          resampleIntervalSteps: 0,
+          hotspotCount: 0,
+        },
+        1,
+      );
+      const lat = Math.asin(
+        Math.max(-1, Math.min(1, probe.samples.world[2]!)),
+      );
+      const lon = Math.atan2(probe.samples.world[1]!, probe.samples.world[0]!);
+      const hotspotLon = lon + 300 / (RADIUS_KM * Math.cos(lat));
+      const state = createSimState(
+        init,
+        grid,
+        {
+          dtMyr: 0.1,
+          erosionEnabled: false,
+          resampleIntervalSteps: 0,
+          hotspots: [
+            {
+              position: [
+                Math.cos(lat) * Math.cos(hotspotLon),
+                Math.cos(lat) * Math.sin(hotspotLon),
+                Math.sin(lat),
+              ],
+              strength: 1,
+            },
+          ],
+        },
+        1,
+      );
+      const steps = Math.ceil(700 / speedKmMyr / 0.1);
+      let peakKm = 0;
+      for (let step = 0; step < steps; step += 1) {
+        stepSimulation(state);
+        peakKm = Math.max(peakKm, state.samples.volcanic[0]!);
+      }
+      const analyticKm = (0.4 * Math.sqrt(Math.PI) * 50) / speedKmMyr;
+      expect(peakKm).toBeGreaterThan(0.5 * analyticKm);
+      expect(peakKm).toBeLessThan(analyticKm);
+      void omegaMagnitude;
+    },
+    120_000,
+  );
 });
