@@ -33,6 +33,124 @@ import {
 //   by construction at the overlap actually consumed, whereas
 //   delta-T thickens a whole 800 km zone whether or not crust was
 //   consumed there; running both would double-count shortening).
+
+// Sediment accretion (spec 6.4): before an oceanic sample is
+// deleted by subduction, sedimentAccretionFraction of its
+// sediment thickness is added to the nearest continental
+// sample of the upper plate within
+// sedimentAccretionSearchRadiusKm (chord distance, no trig).
+// The search BFS-expands over neighbour cells from the deleted
+// sample's cell and inspects bucket samples; buckets are
+// current here (assign ran earlier this step) and dead samples
+// are skipped. Recipient thickness is capped at maxThicknessKm;
+// the excess, and the whole amount when no recipient exists
+// within the radius (e.g. oceanic-oceanic subduction far from
+// any continent), is counted as lost. The recipient cell's
+// field thickness is updated in parallel when it belongs to
+// the upper plate, matching converge()'s field handling.
+// Skipped entirely when the sample carries no sediment, so
+// erosion-off runs (sediment always 0) are bit-identical.
+function accreteSediment(
+  state: SimState,
+  sample: number,
+  upperPlate: number,
+): void {
+  const { grid, samples, fields, work, config, diagnostics } = state;
+  const amountKm = samples.sediment[sample]! * config.sedimentAccretionFraction;
+  if (amountKm <= 0) {
+    return;
+  }
+  const sampleOffset = sample * 3;
+  const sx = samples.world[sampleOffset]!;
+  const sy = samples.world[sampleOffset + 1]!;
+  const sz = samples.world[sampleOffset + 2]!;
+  const radiusKm = config.sedimentAccretionSearchRadiusKm;
+  const radiusSq = radiusKm * radiusKm;
+  const planetRadiusSq = config.radiusKm * config.radiusKm;
+  // BFS over cells whose centre is within the radius plus one
+  // spacing (a recipient sample in such a cell can still be
+  // within the radius of the deleted sample).
+  const cellReachKm = radiusKm + grid.meanSpacing * config.radiusKm;
+  const cellReachSq = cellReachKm * cellReachKm;
+  work.bfsGeneration += 1;
+  if (work.bfsGeneration >= 0x7fff_ffff) {
+    work.bfsVisitedStamp.fill(0);
+    work.bfsGeneration = 1;
+  }
+  const generation = work.bfsGeneration;
+  let head = 0;
+  let tail = 0;
+  const startCell = samples.cell[sample]!;
+  work.bfsVisitedStamp[startCell] = generation;
+  work.bfsQueue[tail] = startCell;
+  tail += 1;
+  let recipient = -1;
+  let recipientDistSq = Infinity;
+  while (head < tail) {
+    const cell = work.bfsQueue[head]!;
+    head += 1;
+    const bucketStart = work.bucketOffsets[cell]!;
+    const bucketEnd = work.bucketOffsets[cell + 1]!;
+    for (let slot = bucketStart; slot < bucketEnd; slot += 1) {
+      const candidate = work.bucketEntries[slot]!;
+      if (
+        candidate === sample ||
+        samples.alive[candidate] === 0 ||
+        samples.plate[candidate] !== upperPlate ||
+        samples.crustType[candidate] !== CRUST_CONTINENTAL
+      ) {
+        continue;
+      }
+      const offset = candidate * 3;
+      const dx = samples.world[offset]! - sx;
+      const dy = samples.world[offset + 1]! - sy;
+      const dz = samples.world[offset + 2]! - sz;
+      const distSq = (dx * dx + dy * dy + dz * dz) * planetRadiusSq;
+      if (distSq <= radiusSq && distSq < recipientDistSq) {
+        recipientDistSq = distSq;
+        recipient = candidate;
+      }
+    }
+    const start = grid.neighborOffsets[cell]!;
+    const end = grid.neighborOffsets[cell + 1]!;
+    for (let edge = start; edge < end; edge += 1) {
+      const neighbor = grid.neighborIndices[edge]!;
+      if (work.bfsVisitedStamp[neighbor] === generation) {
+        continue;
+      }
+      const offset = neighbor * 3;
+      const dx = grid.positions[offset]! - sx;
+      const dy = grid.positions[offset + 1]! - sy;
+      const dz = grid.positions[offset + 2]! - sz;
+      if ((dx * dx + dy * dy + dz * dz) * planetRadiusSq > cellReachSq) {
+        continue;
+      }
+      work.bfsVisitedStamp[neighbor] = generation;
+      work.bfsQueue[tail] = neighbor;
+      tail += 1;
+    }
+  }
+  if (recipient < 0) {
+    diagnostics.sedimentAccretionLostKm += amountKm;
+    return;
+  }
+  const roomKm = config.maxThicknessKm - samples.thickness[recipient]!;
+  const appliedKm = Math.min(amountKm, Math.max(0, roomKm));
+  samples.thickness[recipient] = samples.thickness[recipient]! + appliedKm;
+  diagnostics.sedimentAccretedKm += appliedKm;
+  diagnostics.sedimentAccretionLostKm += amountKm - appliedKm;
+  const recipientCell = samples.cell[recipient]!;
+  if (
+    fields.plateId[recipientCell] === upperPlate &&
+    fields.crustType[recipientCell] === CRUST_CONTINENTAL
+  ) {
+    fields.thickness[recipientCell] = Math.min(
+      config.maxThicknessKm,
+      fields.thickness[recipientCell]! + appliedKm,
+    );
+  }
+}
+
 export function deleteOverlapLosers(state: SimState): void {
   const { samples, fields, work, diagnostics } = state;
   for (let o = 0; o < work.overlapCellCount; o += 1) {
@@ -78,18 +196,19 @@ export function deleteOverlapLosers(state: SimState): void {
       if (samples.crustType[sample] === CRUST_OCEANIC) {
         // Oceanic crust subducts under continental crust of another
         // plate even when the oceanic plate still owns the cell.
-        let subductsUnderContinental = false;
+        let upperContinentalPlate = -1;
         for (let k = 0; k < continentalPlateCount; k += 1) {
           const continentalPlate = work.candidatePlates[k]!;
           if (
             continentalPlate !== otherPlate &&
             isConvergentPair(state, cell, otherPlate, continentalPlate)
           ) {
-            subductsUnderContinental = true;
+            upperContinentalPlate = continentalPlate;
             break;
           }
         }
-        if (subductsUnderContinental) {
+        if (upperContinentalPlate >= 0) {
+          accreteSediment(state, sample, upperContinentalPlate);
           diagnostics.deletedOceanicOverlapSamples += 1;
           deleteSample(state, sample);
           diagnostics.deletedOverlapSamples += 1;
@@ -119,6 +238,7 @@ export function deleteOverlapLosers(state: SimState): void {
           samples.thickness[sample]!,
         );
       } else {
+        accreteSediment(state, sample, ownerPlate);
         diagnostics.deletedOceanicOverlapSamples += 1;
       }
       deleteSample(state, sample);
@@ -464,7 +584,8 @@ export function buildMultiSegmentArcDelta(
 // are updated in parallel with the same rule so this step's elevation
 // and display reflect the thickening (fields are re-derived from
 // samples at the next assign phase, so nothing double-counts).
-// Sediment accretion (30%) stays 0 until sediment arrives in M4.
+// Sediment accretion (30%, spec 6.4) happens in
+// deleteOverlapLosers above, before subduction deletion.
 // Oceanic samples only thicken in the island-arc case
 // (oceanic-oceanic, upper plate); oceanic crust on the upper plate
 // of an oceanic-continental boundary stays 7 km (M3 finishing).

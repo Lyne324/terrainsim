@@ -255,8 +255,19 @@ export function assignCells(state: SimState): void {
     let weightSum = 0;
     let thicknessSum = 0;
     let ageSum = 0;
-    let volcanicSum = 0;
-    let sedimentSum = 0;
+    // Volcanic/sediment IDW is crust-matched (M4 final fix):
+    // sums are kept per crust type and only the field crust
+    // type's samples contribute. Diagnosis showed thick
+    // sediment on continental field cells was dominated by
+    // same-plate oceanic samples carrying sea-floor sediment
+    // into the continental cell's IDW (and symmetrically
+    // continental sediment could lift oceanic cells); thickness
+    // and age were already crust-specific for the same reason.
+    let continentalVolcanicSum = 0;
+    let continentalSedimentSum = 0;
+    let oceanicVolcanicSum = 0;
+    let oceanicSedimentSum = 0;
+    let assignedContinentalWeightSum = 0;
     let continentalWeightSum = 0;
     let continentalThicknessSum = 0;
     let oceanicWeightSum = 0;
@@ -280,8 +291,14 @@ export function assignCells(state: SimState): void {
         oceanicAgeSum += weight * samples.age[sample]!;
         oceanicThicknessSum += weight * samples.thickness[sample]!;
       }
-      volcanicSum += weight * samples.volcanic[sample]!;
-      sedimentSum += weight * samples.sediment[sample]!;
+      if (samples.crustType[sample] === CRUST_CONTINENTAL) {
+        assignedContinentalWeightSum += weight;
+        continentalVolcanicSum += weight * samples.volcanic[sample]!;
+        continentalSedimentSum += weight * samples.sediment[sample]!;
+      } else {
+        oceanicVolcanicSum += weight * samples.volcanic[sample]!;
+        oceanicSedimentSum += weight * samples.sediment[sample]!;
+      }
     }
     fields.plateId[cell] = assignedPlate;
     if (hasContinentalInCell && continentalWeightSum > 0) {
@@ -309,8 +326,21 @@ export function assignCells(state: SimState): void {
             ? oceanicAgeSum / oceanicWeightSum
             : ageSum / weightSum;
     }
-    fields.volcanic[cell] = volcanicSum / weightSum;
-    fields.sediment[cell] = sedimentSum / weightSum;
+    if (fields.crustType[cell] === CRUST_CONTINENTAL) {
+      fields.volcanic[cell] =
+        assignedContinentalWeightSum > 0
+          ? continentalVolcanicSum / assignedContinentalWeightSum
+          : 0;
+      fields.sediment[cell] =
+        assignedContinentalWeightSum > 0
+          ? continentalSedimentSum / assignedContinentalWeightSum
+          : 0;
+    } else {
+      fields.volcanic[cell] =
+        oceanicWeightSum > 0 ? oceanicVolcanicSum / oceanicWeightSum : 0;
+      fields.sediment[cell] =
+        oceanicWeightSum > 0 ? oceanicSedimentSum / oceanicWeightSum : 0;
+    }
     work.cellSample[cell] = assignedSample;
   }
 }

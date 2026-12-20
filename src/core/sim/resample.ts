@@ -153,7 +153,11 @@ export function forceThinIfCapacityHigh(state: SimState): boolean {
 }
 
 // Accumulates same-plate samples from one bucket into the resample
-// scratch sums (weight, thickness, age, volcanic, sediment).
+// scratch sums (weight, thickness, age, volcanic, sediment, then
+// oceanic weight/age/thickness, continental thickness, and the
+// crust-specific volcanic/sediment sums at indices 9-12 used
+// since the M4 final fix so interpolation does not mix
+// sea-floor sediment into recreated continental crust).
 export function considerResampleBucket(
   state: SimState,
   bucketCell: number,
@@ -213,9 +217,17 @@ export function considerResampleBucket(
         work.resampleSums[6]! + weight * samples.age[sample]!;
       work.resampleSums[7] =
         work.resampleSums[7]! + weight * samples.thickness[sample]!;
+      work.resampleSums[11] =
+        work.resampleSums[11]! + weight * samples.volcanic[sample]!;
+      work.resampleSums[12] =
+        work.resampleSums[12]! + weight * samples.sediment[sample]!;
     } else {
       work.resampleSums[8] =
         work.resampleSums[8]! + weight * samples.thickness[sample]!;
+      work.resampleSums[9] =
+        work.resampleSums[9]! + weight * samples.volcanic[sample]!;
+      work.resampleSums[10] =
+        work.resampleSums[10]! + weight * samples.sediment[sample]!;
     }
     if (
       distSq < work.resampleNearestDistSq ||
@@ -400,14 +412,34 @@ export function resample(state: SimState): void {
           : weightSum > 0
             ? work.resampleSums[2]! / weightSum
             : fields.age[cell]!;
+    // Crust-matched volcanic/sediment (M4 final fix), falling
+    // back to the field value only when no same-plate sample
+    // was in range at all; with samples of the other crust type
+    // only, the recreated crust starts with none of either.
     const volcanic =
-      weightSum > 0
-        ? work.resampleSums[3]! / weightSum
-        : fields.volcanic[cell]!;
+      crustType === CRUST_CONTINENTAL
+        ? continentalWeightSum > 0
+          ? work.resampleSums[9]! / continentalWeightSum
+          : weightSum > 0
+            ? 0
+            : fields.volcanic[cell]!
+        : work.resampleSums[5]! > 0
+          ? work.resampleSums[11]! / work.resampleSums[5]!
+          : weightSum > 0
+            ? 0
+            : fields.volcanic[cell]!;
     const sediment =
-      weightSum > 0
-        ? work.resampleSums[4]! / weightSum
-        : fields.sediment[cell]!;
+      crustType === CRUST_CONTINENTAL
+        ? continentalWeightSum > 0
+          ? work.resampleSums[10]! / continentalWeightSum
+          : weightSum > 0
+            ? 0
+            : fields.sediment[cell]!
+        : work.resampleSums[5]! > 0
+          ? work.resampleSums[12]! / work.resampleSums[5]!
+          : weightSum > 0
+            ? 0
+            : fields.sediment[cell]!;
     const added = addSample(
       state,
       owner,

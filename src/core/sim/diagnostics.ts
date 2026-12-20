@@ -131,6 +131,87 @@ export interface SimDiagnostics {
   gapClassContinentalThicknessKm: Float64Array;
   /** Field continental volume change from diffusion, km^3, per step. */
   diffusionVolumeDeltaKm3: number;
+  // Volcano counters (M4, spec 6.7), per step. Additions are the
+  // capped increments actually applied to samples, in km summed
+  // over samples; maxVolcanicKm is the largest sample volcanic
+  // body after decay. All stay 0 when volcano is disabled.
+  hotspotVolcanicAddedKm: number;
+  arcVolcanicAddedKm: number;
+  maxVolcanicKm: number;
+  // Erosion routing counters (M4, spec 6.6), set by
+  // buildErosionFlowTree: land cells routed to a sea outlet and
+  // the largest drainage area (km^2, at a river mouth).
+  erosionLandCells: number;
+  erosionMaxDrainageAreaKm2: number;
+  // Implicit erosion / deposition counters (M4 step 3, spec
+  // 6.6), per step. Volumes are field volumes in km^3 (applied
+  // depth x cell area, summed over cells). Since the M4 final
+  // fix the balance is eroded = deposited (net) + consolidated
+  // + far-ocean outflow, where gross deposition is what was
+  // actually laid down this step and net = gross - consolidated
+  // (consolidation converts sediment stock, including earlier
+  // steps' deposits, into crust thickness, so net can be
+  // negative in a step that mostly consolidates old stock).
+  // All stay 0 when erosion is off.
+  erosionErodedVolumeKm3: number;
+  /** Net deposition: gross deposited minus consolidated. */
+  erosionDepositedVolumeKm3: number;
+  /** Gross sediment laid down this step, km^3. */
+  erosionDepositedGrossVolumeKm3: number;
+  /** Sediment converted to crust thickness this step, km^3. */
+  sedimentConsolidatedVolumeKm3: number;
+  /**
+   * Oceanic-land sediment excess moved to adjacent sea cells
+   * instead of consolidating, km^3 (internal relocation; not
+   * part of the eroded/deposited balance).
+   */
+  sedimentConsolidationTransferredVolumeKm3: number;
+  /** Cells whose sediment consolidated this step. */
+  sedimentConsolidatedCells: number;
+  /** Overflow discarded beyond the bypass radius, km^3. */
+  depositionOutflowVolumeKm3: number;
+  /** Largest applied erosion depth this step, m. */
+  erosionMaxDepthM: number;
+  /** Land cells whose receiver is a sea cell (river mouths). */
+  erosionMouthCells: number;
+  /** Largest field sediment thickness after deposition, km. */
+  maxSedimentKm: number;
+  // Write-back accounting (M4 confirmation diagnosis), per step,
+  // km^3. Sample volumes convert each sample's actual delta
+  // (km) with its cell's area, so a cell with two owning-plate
+  // samples counts its delta twice (amplification) and a cell
+  // with none counts zero (loss); floors/crust mismatch also
+  // reduce the erosion figure. The no-owner figures are the
+  // field volumes in cells holding no owning-plate sample.
+  // Diagnostic only: these counters do not feed back into the
+  // simulation.
+  erosionSampleErodedVolumeKm3: number;
+  erosionSampleDepositedVolumeKm3: number;
+  // Mean-per-cell write-back volumes (M4 final-fix diagnosis):
+  // sum over cells of (mean actual delta of owning-plate
+  // samples in the cell) * cell area. Unlike the sample sums
+  // above, duplicate owners do not double-count, so this is
+  // the definition comparable with the field volumes; the
+  // remaining gap is owner-less cells plus floors/mismatch.
+  erosionSampleMeanErodedVolumeKm3: number;
+  erosionSampleMeanDepositedVolumeKm3: number;
+  erosionWritebackNoOwnerErodedVolumeKm3: number;
+  erosionWritebackNoOwnerDepositedVolumeKm3: number;
+  // Deposition overflow that did not fit within the river-mouth
+  // radius accommodation, km^3 per step, and the distinct cells
+  // that received a positive bypass delta. Since the M4 final
+  // fix bypass reaches only sea cells within
+  // sedimentBypassRadiusKm of an overflowing river mouth
+  // (capacity-proportional); the rest is far-ocean outflow.
+  depositionBypassVolumeKm3: number;
+  depositionBypassCells: number;
+  // Sediment accretion on subduction (spec 6.4), per step, in
+  // km of sediment thickness summed over deleted oceanic
+  // samples: the part actually added to an upper-plate
+  // continental sample, and the part lost (no recipient within
+  // the search radius, or the thickness cap).
+  sedimentAccretedKm: number;
+  sedimentAccretionLostKm: number;
 }
 export function createDiagnostics(plateCount: number): SimDiagnostics {
   return {
@@ -184,6 +265,31 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     gapClassContinentalSamples: new Uint32Array(4),
     gapClassContinentalThicknessKm: new Float64Array(4),
     diffusionVolumeDeltaKm3: 0,
+    hotspotVolcanicAddedKm: 0,
+    arcVolcanicAddedKm: 0,
+    maxVolcanicKm: 0,
+    erosionLandCells: 0,
+    erosionMaxDrainageAreaKm2: 0,
+    erosionErodedVolumeKm3: 0,
+    erosionDepositedVolumeKm3: 0,
+    erosionDepositedGrossVolumeKm3: 0,
+    sedimentConsolidatedVolumeKm3: 0,
+    sedimentConsolidationTransferredVolumeKm3: 0,
+    sedimentConsolidatedCells: 0,
+    depositionOutflowVolumeKm3: 0,
+    erosionMaxDepthM: 0,
+    erosionMouthCells: 0,
+    maxSedimentKm: 0,
+    erosionSampleErodedVolumeKm3: 0,
+    erosionSampleDepositedVolumeKm3: 0,
+    erosionSampleMeanErodedVolumeKm3: 0,
+    erosionSampleMeanDepositedVolumeKm3: 0,
+    erosionWritebackNoOwnerErodedVolumeKm3: 0,
+    erosionWritebackNoOwnerDepositedVolumeKm3: 0,
+    depositionBypassVolumeKm3: 0,
+    depositionBypassCells: 0,
+    sedimentAccretedKm: 0,
+    sedimentAccretionLostKm: 0,
   };
 }
 
@@ -238,4 +344,29 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.gapClassContinentalSamples.fill(0);
   diagnostics.gapClassContinentalThicknessKm.fill(0);
   diagnostics.diffusionVolumeDeltaKm3 = 0;
+  diagnostics.hotspotVolcanicAddedKm = 0;
+  diagnostics.arcVolcanicAddedKm = 0;
+  diagnostics.maxVolcanicKm = 0;
+  diagnostics.erosionLandCells = 0;
+  diagnostics.erosionMaxDrainageAreaKm2 = 0;
+  diagnostics.erosionErodedVolumeKm3 = 0;
+  diagnostics.erosionDepositedVolumeKm3 = 0;
+  diagnostics.erosionDepositedGrossVolumeKm3 = 0;
+  diagnostics.sedimentConsolidatedVolumeKm3 = 0;
+  diagnostics.sedimentConsolidationTransferredVolumeKm3 = 0;
+  diagnostics.sedimentConsolidatedCells = 0;
+  diagnostics.depositionOutflowVolumeKm3 = 0;
+  diagnostics.erosionMaxDepthM = 0;
+  diagnostics.erosionMouthCells = 0;
+  diagnostics.maxSedimentKm = 0;
+  diagnostics.erosionSampleErodedVolumeKm3 = 0;
+  diagnostics.erosionSampleDepositedVolumeKm3 = 0;
+  diagnostics.erosionSampleMeanErodedVolumeKm3 = 0;
+  diagnostics.erosionSampleMeanDepositedVolumeKm3 = 0;
+  diagnostics.erosionWritebackNoOwnerErodedVolumeKm3 = 0;
+  diagnostics.erosionWritebackNoOwnerDepositedVolumeKm3 = 0;
+  diagnostics.depositionBypassVolumeKm3 = 0;
+  diagnostics.depositionBypassCells = 0;
+  diagnostics.sedimentAccretedKm = 0;
+  diagnostics.sedimentAccretionLostKm = 0;
 }

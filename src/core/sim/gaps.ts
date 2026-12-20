@@ -288,7 +288,10 @@ export function classifyGapCells(state: SimState): void {
 // crustType and originTime come from the nearest such sample;
 // thickness is IDW over samples of that crust type (no cap: this
 // recreates existing crust, it is not new generation), age IDW
-// over oceanic samples, volcanic/sediment IDW over all of them.
+// over oceanic samples, volcanic/sediment IDW over samples of
+// the created crust type only (M4 final fix: mixing sea-floor
+// sediment from oceanic samples into recreated continental
+// crust was a measured source of thick continental sediment).
 // Falls back to the nearest plate sample in range regardless of
 // radius, then to the nearest determined cell's field values.
 // Results are written into work.resampleSums as
@@ -353,8 +356,10 @@ export function interpolateGapCrust(
   let fallbackSample = -1;
   let fallbackDistSq = Infinity;
   let weightSum = 0;
-  let volcanicSum = 0;
-  let sedimentSum = 0;
+  let continentalVolcanicSum = 0;
+  let continentalSedimentSum = 0;
+  let oceanicVolcanicSum = 0;
+  let oceanicSedimentSum = 0;
   let continentalWeightSum = 0;
   let continentalThicknessSum = 0;
   let oceanicWeightSum = 0;
@@ -390,15 +395,17 @@ export function interpolateGapCrust(
       }
       const weight = 1 / (distSq + idwEpsilon);
       weightSum += weight;
-      volcanicSum += weight * samples.volcanic[sample]!;
-      sedimentSum += weight * samples.sediment[sample]!;
       if (samples.crustType[sample] === CRUST_CONTINENTAL) {
         continentalWeightSum += weight;
         continentalThicknessSum += weight * samples.thickness[sample]!;
+        continentalVolcanicSum += weight * samples.volcanic[sample]!;
+        continentalSedimentSum += weight * samples.sediment[sample]!;
       } else {
         oceanicWeightSum += weight;
         oceanicThicknessSum += weight * samples.thickness[sample]!;
         oceanicAgeSum += weight * samples.age[sample]!;
+        oceanicVolcanicSum += weight * samples.volcanic[sample]!;
+        oceanicSedimentSum += weight * samples.sediment[sample]!;
       }
     }
   }
@@ -413,8 +420,14 @@ export function interpolateGapCrust(
         : oceanicThicknessSum / oceanicWeightSum;
     sums[2] =
       crustType === CRUST_CONTINENTAL ? 0 : oceanicAgeSum / oceanicWeightSum;
-    sums[3] = volcanicSum / weightSum;
-    sums[4] = sedimentSum / weightSum;
+    sums[3] =
+      crustType === CRUST_CONTINENTAL
+        ? continentalVolcanicSum / continentalWeightSum
+        : oceanicVolcanicSum / oceanicWeightSum;
+    sums[4] =
+      crustType === CRUST_CONTINENTAL
+        ? continentalSedimentSum / continentalWeightSum
+        : oceanicSedimentSum / oceanicWeightSum;
     sums[5] = samples.originTimeMyr[nearestSample]!;
     sums[6] = nearestSample;
   } else if (fallbackSample >= 0) {

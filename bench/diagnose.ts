@@ -154,6 +154,16 @@
 // production behaviour): --diffusion <km2/Myr>, --kernel
 // hop|continuous|multi, --field-thickening on|off, --idw-epsilon
 // <factor>, --transfer-fraction <0..1>.
+// M4 columns (appended): volcano/erosion counters as interval and
+// cumulative sums (hotspot/arc volcanic added km, eroded and
+// deposited volume km^3, sediment accreted/lost km, river-mouth
+// cells), instantaneous max volcanic body (km, samples), max
+// sediment (km, fields), max erosion depth (m), routed land
+// cells, max drainage area (km^2), max elevation (m), and the
+// profiler section averages for volcano / erosion /
+// elevationAfterErosion (ms per step since start). Overrides:
+// --volcano on|off, --erosion on|off, --erosion-k <K> (both on
+// by default, matching production).
 // On exception the CSV rows completed so far stay on stdout, the error
 // goes to stderr and the exit code is 1.
 
@@ -189,6 +199,9 @@ interface DiagnoseOptions {
   riftZoneWidthKm: number | null;
   diffusionRelaxation: number | null;
   continentIntegrity: number | null;
+  volcanoEnabled: boolean | null;
+  erosionEnabled: boolean | null;
+  erosionCoefficientK: number | null;
 }
 
 function readOptions(args: string[]): DiagnoseOptions {
@@ -208,6 +221,9 @@ function readOptions(args: string[]): DiagnoseOptions {
     riftZoneWidthKm: null,
     diffusionRelaxation: null,
     continentIntegrity: null,
+    volcanoEnabled: null,
+    erosionEnabled: null,
+    erosionCoefficientK: null,
   };
   for (let index = 0; index < args.length; index += 1) {
     const key = args[index];
@@ -233,6 +249,16 @@ function readOptions(args: string[]): DiagnoseOptions {
       index += 1;
       continue;
     }
+    if (key === '--volcano' || key === '--erosion') {
+      const value = args[index + 1];
+      if (value !== 'on' && value !== 'off') {
+        throw new Error(`Expected on or off after ${key}`);
+      }
+      if (key === '--volcano') options.volcanoEnabled = value === 'on';
+      else options.erosionEnabled = value === 'on';
+      index += 1;
+      continue;
+    }
     if (key === '--filter') {
       const value = args[index + 1];
       if (value !== 'on' && value !== 'off') {
@@ -254,6 +280,7 @@ function readOptions(args: string[]): DiagnoseOptions {
       key !== '--rift-zone-width' &&
       key !== '--diffusion-relaxation' &&
       key !== '--continent-integrity' &&
+      key !== '--erosion-k' &&
       key !== '--gap-opening-decay'
     ) {
       throw new Error(`Unknown diagnose argument: ${key}`);
@@ -273,6 +300,7 @@ function readOptions(args: string[]): DiagnoseOptions {
     if (key === '--rift-zone-width') options.riftZoneWidthKm = value;
     if (key === '--diffusion-relaxation') options.diffusionRelaxation = value;
     if (key === '--continent-integrity') options.continentIntegrity = value;
+    if (key === '--erosion-k') options.erosionCoefficientK = value;
     index += 1;
   }
   if (
@@ -449,6 +477,15 @@ const state = createSimState(
     ...(options.diffusionRelaxation !== null
       ? { crustDiffusionWritebackRelaxation: options.diffusionRelaxation }
       : {}),
+    ...(options.volcanoEnabled !== null
+      ? { volcanoEnabled: options.volcanoEnabled }
+      : {}),
+    ...(options.erosionEnabled !== null
+      ? { erosionEnabled: options.erosionEnabled }
+      : {}),
+    ...(options.erosionCoefficientK !== null
+      ? { erosionCoefficientK: options.erosionCoefficientK }
+      : {}),
   },
   options.seed,
 );
@@ -492,16 +529,10 @@ const counterColumns: readonly (readonly [string, string])[] = [
   ['cont_thickness_transferred_km', 'continentalThicknessTransferredKm'],
   ['cont_thickness_cap_lost_km', 'continentalThicknessCapLostKm'],
   // Final-repair volume-breakdown counters (km over samples).
-  [
-    'contcont_deleted_thickness_km',
-    'deletedContinentalContContThicknessKm',
-  ],
+  ['contcont_deleted_thickness_km', 'deletedContinentalContContThicknessKm'],
   ['thinned_continental_thickness_km', 'thinnedContinentalThicknessKm'],
   ['gap_continental_thickness_km', 'addedContinentalGapThicknessKm'],
-  [
-    'resample_continental_thickness_km',
-    'resampleAddedContinentalThicknessKm',
-  ],
+  ['resample_continental_thickness_km', 'resampleAddedContinentalThicknessKm'],
   ['island_arc_thickness_km', 'islandArcContinentalizedThicknessKm'],
   ['arc_thickening_continental_km', 'arcThickeningContinentalKm'],
   [
@@ -512,16 +543,21 @@ const counterColumns: readonly (readonly [string, string])[] = [
     'cont_thickness_transferred_thinning_km',
     'continentalThicknessTransferredThinningKm',
   ],
-  [
-    'cont_thickness_cap_truncation_km',
-    'continentalThicknessCapTruncationKm',
-  ],
+  ['cont_thickness_cap_truncation_km', 'continentalThicknessCapTruncationKm'],
   ['cont_thickness_transfer_loss_km', 'continentalThicknessTransferLossKm'],
   ['rift_oceanized_thickness_km', 'riftOceanizedThicknessKm'],
   [
     'resample_rewrite_cont_to_ocean',
     'resampleAddedOceanicOnContinentalFieldSamples',
   ],
+  // M4 volcano / erosion counters.
+  ['volcano_hotspot_added_km', 'hotspotVolcanicAddedKm'],
+  ['volcano_arc_added_km', 'arcVolcanicAddedKm'],
+  ['erosion_eroded_km3', 'erosionErodedVolumeKm3'],
+  ['erosion_deposited_km3', 'erosionDepositedVolumeKm3'],
+  ['erosion_mouth_cells', 'erosionMouthCells'],
+  ['sediment_accreted_km', 'sedimentAccretedKm'],
+  ['sediment_accretion_lost_km', 'sedimentAccretionLostKm'],
 ];
 const intervalCounters = new Float64Array(counterColumns.length);
 const cumulativeCounters = new Float64Array(counterColumns.length);
@@ -689,6 +725,16 @@ const header = [
   'gap_c_cont_generation_initial_volume_fraction_cumulative',
   'thin_sliver_components',
   'thin_sliver_cells',
+  // M4 instantaneous columns.
+  'max_volcanic_km',
+  'max_sediment_km',
+  'erosion_max_depth_m',
+  'erosion_land_cells',
+  'erosion_max_drainage_area_km2',
+  'max_elevation_m',
+  'volcano_section_ms_avg',
+  'erosion_section_ms_avg',
+  'elevation_after_erosion_ms_avg',
 ].join(',');
 console.log(header);
 
@@ -911,8 +957,7 @@ function finalRepairColumns(
   },
 ): (string | number)[] {
   const radiusKm = state.config.radiusKm;
-  const meanCellAreaKm2 =
-    (4 * Math.PI * radiusKm * radiusKm) / grid.cellCount;
+  const meanCellAreaKm2 = (4 * Math.PI * radiusKm * radiusKm) / grid.cellCount;
   const toKm3 = (kmOverSamples: number): number =>
     kmOverSamples * meanCellAreaKm2;
   const volume0 = initialContinental.volumeKm3;
@@ -920,12 +965,8 @@ function finalRepairColumns(
     cumulativeCounter('cont_thickness_cap_truncation_km'),
   );
   const gapGain = toKm3(cumulativeCounter('gap_continental_thickness_km'));
-  const islandArcGain = toKm3(
-    cumulativeCounter('island_arc_thickness_km'),
-  );
-  const arcGain = toKm3(
-    cumulativeCounter('arc_thickening_continental_km'),
-  );
+  const islandArcGain = toKm3(cumulativeCounter('island_arc_thickness_km'));
+  const arcGain = toKm3(cumulativeCounter('arc_thickening_continental_km'));
   const mergeNet =
     -toKm3(cumulativeCounter('contcont_deleted_thickness_km')) +
     toKm3(cumulativeCounter('cont_thickness_transferred_merge_km'));
@@ -939,8 +980,7 @@ function finalRepairColumns(
     (gapGain + islandArcGain + arcGain + mergeNet + resampleNet);
   const continentalAreaKm2 =
     continental.areaFraction * 4 * Math.PI * radiusKm * radiusKm;
-  const fragments =
-    step === options.steps ? topFragments() : [];
+  const fragments = step === options.steps ? topFragments() : [];
   const fragmentValues: (string | number)[] = [];
   for (let rank = 0; rank < 5; rank += 1) {
     const fragment = fragments[rank];
@@ -1025,7 +1065,9 @@ function thinSliverStats(components: ComponentStats): {
       edge < grid.neighborOffsets[cell + 1]!;
       edge += 1
     ) {
-      if (fields.plateId[grid.neighborIndices[edge]!] !== fields.plateId[cell]) {
+      if (
+        fields.plateId[grid.neighborIndices[edge]!] !== fields.plateId[cell]
+      ) {
         boundary = true;
         break;
       }
@@ -1228,6 +1270,18 @@ function printRow(step: number): void {
     oceanicFieldAbsDevSum += Math.abs(thickness - 7);
   }
   const slivers = thinSliverStats(components);
+  let maxElevationM = -Infinity;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (state.fields.elevation[cell]! > maxElevationM) {
+      maxElevationM = state.fields.elevation[cell]!;
+    }
+  }
+  const sectionAverageMs = (name: string): string => {
+    const entry = state.profiler
+      .report()
+      .find((section) => section.name === name);
+    return entry === undefined ? '' : entry.averageMs.toFixed(3);
+  };
   const row = [
     options.seed,
     options.n,
@@ -1314,28 +1368,18 @@ function printRow(step: number): void {
     elevDiffMean,
     elevDiffSd,
     contPairs === 0 ? '' : (elevDiffGt1515 / contPairs).toFixed(6),
-    continental.cells === 0
-      ? ''
-      : (cap70Cells / continental.cells).toFixed(6),
+    continental.cells === 0 ? '' : (cap70Cells / continental.cells).toFixed(6),
     ...Array.from(thicknessHist, (count) =>
-      continental.cells === 0
-        ? ''
-        : (count / continental.cells).toFixed(6),
+      continental.cells === 0 ? '' : (count / continental.cells).toFixed(6),
     ),
     oceanicSampleMax.toFixed(3),
-    oceanicSamples === 0
-      ? ''
-      : (oceanicSampleNe7 / oceanicSamples).toFixed(6),
+    oceanicSamples === 0 ? '' : (oceanicSampleNe7 / oceanicSamples).toFixed(6),
     oceanicSamples === 0
       ? '0'
       : (oceanicSampleDevSum / oceanicSamples).toFixed(4),
-    oceanicSamples === 0
-      ? '0'
-      : (oceanicSampleGt8 / oceanicSamples).toFixed(6),
+    oceanicSamples === 0 ? '0' : (oceanicSampleGt8 / oceanicSamples).toFixed(6),
     oceanicFieldMax.toFixed(3),
-    oceanicCells === 0
-      ? ''
-      : (oceanicFieldAbsDevSum / oceanicCells).toFixed(4),
+    oceanicCells === 0 ? '' : (oceanicFieldAbsDevSum / oceanicCells).toFixed(4),
     cumulativeGapByType[0]!,
     cumulativeGapByType[1]!,
     cumulativeGapByType[2]!,
@@ -1356,12 +1400,20 @@ function printRow(step: number): void {
       ? ''
       : (
           (cumulativeGapClassContThicknessKm[2]! *
-            ((4 * Math.PI * state.config.radiusKm ** 2) /
-              grid.cellCount)) /
+            ((4 * Math.PI * state.config.radiusKm ** 2) / grid.cellCount)) /
           initialContinental.volumeKm3
         ).toFixed(6),
     slivers.components,
     slivers.cells,
+    state.diagnostics.maxVolcanicKm.toFixed(4),
+    state.diagnostics.maxSedimentKm.toFixed(4),
+    state.diagnostics.erosionMaxDepthM.toFixed(2),
+    state.diagnostics.erosionLandCells,
+    state.diagnostics.erosionMaxDrainageAreaKm2.toFixed(1),
+    maxElevationM.toFixed(1),
+    sectionAverageMs('volcano'),
+    sectionAverageMs('erosion'),
+    sectionAverageMs('elevationAfterErosion'),
   ].join(',');
   console.log(row);
   intervalDeleted = 0;

@@ -500,7 +500,15 @@ describe('M3 simple scenarios (n=5)', () => {
       ageOf: () => 0,
       omega: [omegaForSpeed([0, 0, 1], 5), omegaForSpeed([0, 0, -1], 5)],
     });
-    const state = createSimState(init, grid, { dtMyr: 2 }, 7);
+    // Volcano/erosion off: this M3 scenario isolates collision
+    // thickening; with M4 erosion on, the thickened crust is
+    // eroded back below 40 km within these 8 steps.
+    const state = createSimState(
+      init,
+      grid,
+      { dtMyr: 2, volcanoEnabled: false, erosionEnabled: false },
+      7,
+    );
     for (let step = 0; step < 8; step += 1) {
       stepSimulation(state);
     }

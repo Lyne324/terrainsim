@@ -23,6 +23,17 @@ export const SIMULATION_DEFAULTS = {
   subdivision: 7,
 } as const;
 
+// Climate provider (spec 6.6): M4 ships only the uniform provider
+// (P = 1.0 relative to the reference P0 = 1.0, T = 15 C). A future
+// climate module implements the same interface and is selected by
+// type here.
+export const CLIMATE_DEFAULTS = {
+  type: 'uniform',
+  uniformPrecipitation: 1,
+  uniformTemperatureC: 15,
+  precipitationReference: 1,
+} as const;
+
 // 暫定: 1000 kmにすると大陸が侵食される。M5のリフトイベント(5.4)で
 // 置き換える予定。大陸リフトの薄化・海洋化を、長さこの値以上の連続
 // 発散境界に限る条件 (spec 6.3)。M3 finishing diagnosis: at 1000 km
@@ -52,6 +63,23 @@ export const RIFT_MIN_BOUNDARY_LENGTH_KM = 3000;
 // tests/init.test.ts guards the 0.10 behaviour (it fails at
 // 0.20); revisit only together with a rebalancing change.
 export const INTEGRITY_MAX_LANDMASS_FRACTION = 0.1;
+
+// Sediment handling (M4 final fix, spec 6.6/6.8). The elevation
+// contribution of sediment is 300 m per km of thickness (was
+// 500): diagnostics showed sediment supplying 80-88% of the
+// highest cells' elevation and lifting 153-246 oceanic-crust
+// cells above sea level on its own. Both the 6.8 elevation
+// composition and the deposition accommodation capacity derive
+// from this one constant. Sediment thickness is capped at 6 km
+// (accommodation is min(capacity to sea level, cap - current)).
+// Deposition overflow (bypass) may only reach sea cells within
+// 1000 km of a river mouth; the remainder is discarded as
+// far-ocean outflow (diagnostics.depositionOutflowVolumeKm3)
+// instead of draping the whole ocean (29-40% of deposition used
+// to reach ~80% of all cells every step).
+export const SEDIMENT_ELEVATION_M_PER_KM = 300;
+export const SEDIMENT_MAX_KM = 6;
+export const SEDIMENT_BYPASS_RADIUS_KM = 1000;
 
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
@@ -137,9 +165,13 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   islandArcContinentalThresholdKm: 25,
   // Crust thickness cap, km (6.4).
   maxThicknessKm: 70,
-  // Fraction of subducting sediment accreted to the margin (6.4).
-  // Sediment itself arrives in M4, so this is currently unused (0 effect).
+  // Fraction of subducting sediment accreted to the margin (6.4):
+  // before an oceanic sample is deleted by subduction, this
+  // fraction of its sediment thickness is added to the nearest
+  // continental sample of the upper plate within
+  // sedimentAccretionSearchRadiusKm (see converge.ts).
   sedimentAccretionFraction: 0.3,
+  sedimentAccretionSearchRadiusKm: 300,
   // Trench band width and depth on the oceanic side (6.5).
   trenchWidthKm: 100,
   trenchDepthKm: 2.5,
@@ -255,6 +287,91 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // (production); off exists only for the hypothesis-(a) experiment
   // in bench/diagnose.ts --field-thickening off.
   fieldConvergenceThickeningEnabled: true,
+  // Climate provider selection and uniform values (spec 6.6).
+  climateType: CLIMATE_DEFAULTS.type,
+  uniformPrecipitation: CLIMATE_DEFAULTS.uniformPrecipitation,
+  uniformTemperatureC: CLIMATE_DEFAULTS.uniformTemperatureC,
+  precipitationReference: CLIMATE_DEFAULTS.precipitationReference,
+  // M4 process switches. Both default on; turning both off must
+  // reproduce the M3 golden hashes exactly (tests/sim.golden.test.ts).
+  volcanoEnabled: true,
+  erosionEnabled: true,
+  // Hotspots (spec 6.7): count default 4 (range 0-20 in
+  // PARAMETER_RANGES), auto-generated uniformly on the sphere from
+  // deriveSeed(seed, 'hotspots') unless a manual array is given in
+  // the process config (hotspots: [{ position, strength }, ...],
+  // which then overrides the count). Positions are unit vectors in
+  // the mantle frame; they do not follow plates.
+  hotspotCount: 4,
+  hotspots: null,
+  hotspotStrengthMin: 0.5,
+  hotspotStrengthMax: 1.5,
+  // Samples within this radius of a hotspot gain volcanic body,
+  // Gaussian-weighted with the sigma below (spec 6.7):
+  // volcanic += rate * strength * exp(-(d / sigma)^2) * dt,
+  // capped at hotspotVolcanicMaxKm.
+  // M4 final fix: the old coefficients (rate 0.4, cap 5, sigma
+  // 50, reach 100, tau 15) gave passage peaks of only 0.33 km at
+  // 10 cm/yr and no volcanic islands in real worlds. Rate 4.0,
+  // cap 9, sigma 75 with a 1.5*sigma = 112.5 km cutoff and
+  // tau 30 give a 10 cm/yr strength-1 passage peak in the
+  // 4-6 km band (bench/m4-diagnostics.ts).
+  hotspotRadiusKm: 112.5,
+  hotspotGaussianSigmaKm: 75,
+  hotspotVolcanicRateKmPerMyr: 4.0,
+  hotspotVolcanicMaxKm: 9,
+  // Arc volcanoes (spec 6.7) in the arcInnerKm..arcOuterKm band on
+  // the upper plate: volcanic += rate * (v_n / referenceVn) * dt,
+  // capped at arcVolcanicMaxKm.
+  // Arc rate unchanged in the M4 final fix. With tau_v = 30 Myr
+  // the arc-only fixed point at v_n = 5 cm/yr is
+  // 0.1 * a / (1 - a) ~= 2.95 km (a = exp(-1/30)), still inside
+  // the 3 km cap; faster convergence is held by the cap itself,
+  // and a cap never lowers a hotspot body built above it.
+  arcVolcanicRateKmPerMyr: 0.1,
+  arcVolcanicReferenceVnCmYr: 5,
+  arcVolcanicMaxKm: 3,
+  // Volcanic decay time constant tau_v, Myr (spec 6.7):
+  // volcanic *= exp(-dt / tau_v) each step.
+  volcanicDecayTauMyr: 30,
+  // Priority-Flood epsilon, m (spec 6.6): filled elevation rises
+  // by at least this much per cell inland, so flats and closed
+  // depressions still drain to the sea along the flow tree.
+  erosionFloodEpsilonM: 0.001,
+  // Stream-power erosion coefficient K (spec 6.6): the implicit
+  // solver uses F = K_eff * sqrt(A[km^2]) * dt / (1000 * L[km])
+  // with K_eff = K * (P / P0). The erosion depth D[m] is applied
+  // as a thickness decrease of D/1000 km, so the surface lowering
+  // through isostasy is only ~15% of D for continental crust;
+  // K is calibrated under that premise. M4 calibration on the
+  // orogen-decay acceptance scenario (60 km continental cap,
+  // omega = 0, volcano off, n=5, 200 Myr; tests/erosion.test.ts):
+  // max elevation ratio after 200 Myr was 0.95 at K=100, 0.83 at
+  // K=150, 0.62 at K=200, 0.39 at K=250 and 0.18 at K=300, so
+  // the spec provisional 300 is retained (it is the smallest
+  // tested value with a comfortable margin under the 0.5
+  // criterion; the divide cells erode slowly until downstream
+  // incision reaches them, hence the sharp threshold).
+  erosionCoefficientK: 300,
+  // Continental thickness floor under erosion, km (spec 6.6):
+  // erosion never thins continental crust below this.
+  erosionContinentalMinThicknessKm:
+    PLANET_DEFAULTS.crustThicknessKm.continentalMin,
+  // Deposition (spec 6.6): sediment leaving a river mouth is
+  // spread over sea cells within depositionRadiusKm of the
+  // mouth's receiver, weighted by exp(-d / depositionDecayKm).
+  depositionRadiusKm: 300,
+  depositionDecayKm: 150,
+  // Sediment elevation contribution, thickness cap and bypass
+  // reach (M4 final fix); see the SEDIMENT_* constants above.
+  // Above-sea sediment is consolidated into crust thickness
+  // every step (continental cap maxThicknessKm; oceanic crust
+  // fills to oceanicThicknessKm, excess moves to adjacent sea
+  // cells, and only with nowhere to go becomes consolidated
+  // thickness beyond the oceanic cap).
+  sedimentElevationMPerKm: SEDIMENT_ELEVATION_M_PER_KM,
+  sedimentMaxKm: SEDIMENT_MAX_KM,
+  sedimentBypassRadiusKm: SEDIMENT_BYPASS_RADIUS_KM,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).
@@ -266,6 +383,11 @@ export const PERFORMANCE_BUDGET = {
     divergeConverge: 15,
     isostasy: 10,
     boundary: 10,
+    // M4 prompt targets (spec 10.2 erosion budget; volcano is
+    // part of the 10 ms isostasy+volcano line in the spec, but
+    // the M4 prompt sets a separate 5 ms goal for volcano).
+    volcano: 5,
+    erosion: 60,
   },
   totalTargetMsBySubdivision: {
     6: 50,
@@ -411,6 +533,11 @@ export const INITIAL_GENERATION_DEFAULTS = {
     globeArrowLength: 0.12,
     globeArrowHeadLength: 0.04,
     globeArrowHeadWidth: 0.025,
+    // Hotspot overlay markers (M4): 2D circle radius in px
+    // (scaled by strength) and 3D sphere radius / lift.
+    hotspotMarkerRadiusPx: 6,
+    globeHotspotMarkerRadius: 0.02,
+    globeHotspotLift: 1.02,
   },
 } as const;
 
@@ -430,11 +557,14 @@ export const PARAMETER_RANGES = {
   plateMaxFraction: { min: 0.05, max: 0.5 },
   plateSpeed: { min: 1, max: 10 },
   continentIntegrity: { min: 0, max: 1 },
+  hotspotCount: { min: 0, max: 20 },
+  erosionCoefficientK: { min: 0, max: 2000 },
 } as const;
 
 export const DEFAULTS = {
   planet: PLANET_DEFAULTS,
   simulation: SIMULATION_DEFAULTS,
+  climate: CLIMATE_DEFAULTS,
   simulationProcess: SIMULATION_PROCESS_DEFAULTS,
   performanceBudget: PERFORMANCE_BUDGET,
   render: RENDER_DEFAULTS,

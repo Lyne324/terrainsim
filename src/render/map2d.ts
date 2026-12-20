@@ -4,10 +4,7 @@ import type { SphereGrid } from '../core/grid.ts';
 import type { GeneratedInitialState } from '../core/init/types.ts';
 
 export type MapProjection =
-  | 'equirectangular'
-  | 'robinson'
-  | 'mollweide'
-  | 'orthographic';
+  'equirectangular' | 'robinson' | 'mollweide' | 'orthographic';
 
 export type DisplayLayer =
   | 'elevation'
@@ -15,12 +12,15 @@ export type DisplayLayer =
   | 'crustType'
   | 'thickness'
   | 'age'
-  | 'boundaryType';
+  | 'boundaryType'
+  | 'volcanic'
+  | 'sediment';
 
 export interface MapOverlays {
   boundaries: boolean;
   velocity: boolean;
   graticule: boolean;
+  hotspots: boolean;
 }
 
 export interface Map2DOptions {
@@ -43,15 +43,14 @@ export interface Map2D {
 
 const MAP_DEFAULTS = INITIAL_GENERATION_DEFAULTS.map;
 const ROBINSON_X = new Float32Array([
-  1, 0.9986, 0.9954, 0.99, 0.9822, 0.973, 0.96, 0.9427, 0.9216, 0.8962,
-  0.8679, 0.835, 0.7986, 0.7597, 0.7186, 0.6732, 0.6213, 0.5722, 0.5322,
+  1, 0.9986, 0.9954, 0.99, 0.9822, 0.973, 0.96, 0.9427, 0.9216, 0.8962, 0.8679,
+  0.835, 0.7986, 0.7597, 0.7186, 0.6732, 0.6213, 0.5722, 0.5322,
 ]);
 const ROBINSON_Y = new Float32Array([
   0, 0.062, 0.124, 0.186, 0.248, 0.31, 0.372, 0.434, 0.4958, 0.5571, 0.6176,
   0.6769, 0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761, 1,
 ]);
-const PROJECTION_LATITUDE_STEPS =
-  90 / MAP_DEFAULTS.robinsonLatitudeStepDeg;
+const PROJECTION_LATITUDE_STEPS = 90 / MAP_DEFAULTS.robinsonLatitudeStepDeg;
 const PALETTE = [
   [42, 116, 176],
   [226, 126, 54],
@@ -78,7 +77,9 @@ function interpolateRobinson(
   const lowerIndex = Math.floor(index);
   const upperIndex = Math.min(PROJECTION_LATITUDE_STEPS, lowerIndex + 1);
   const amount = index - lowerIndex;
-  return table[lowerIndex]! + (table[upperIndex]! - table[lowerIndex]!) * amount;
+  return (
+    table[lowerIndex]! + (table[upperIndex]! - table[lowerIndex]!) * amount
+  );
 }
 
 function inverseLocalProjection(
@@ -107,8 +108,7 @@ function inverseLocalProjection(
     const latitudeDegrees =
       (lower + amount) * MAP_DEFAULTS.robinsonLatitudeStepDeg;
     const xCoefficient =
-      ROBINSON_X[lower]! +
-      (ROBINSON_X[upper]! - ROBINSON_X[lower]!) * amount;
+      ROBINSON_X[lower]! + (ROBINSON_X[upper]! - ROBINSON_X[lower]!) * amount;
     const latitude = (latitudeDegrees * sign * Math.PI) / 180;
     const longitude = (x * Math.PI) / xCoefficient;
     if (Math.abs(longitude) > Math.PI) return null;
@@ -118,17 +118,10 @@ function inverseLocalProjection(
     if (Math.abs(x) > 1 || Math.abs(y) > 1) return null;
     const theta = Math.asin(Math.max(-1, Math.min(1, y)));
     const cosine = Math.cos(theta);
-    const longitude =
-      Math.abs(cosine) < 1e-7 ? 0 : (x * Math.PI) / cosine;
+    const longitude = Math.abs(cosine) < 1e-7 ? 0 : (x * Math.PI) / cosine;
     if (Math.abs(longitude) > Math.PI) return null;
     const latitude = Math.asin(
-      Math.max(
-        -1,
-        Math.min(
-          1,
-          (2 * theta + Math.sin(2 * theta)) / Math.PI,
-        ),
-      ),
+      Math.max(-1, Math.min(1, (2 * theta + Math.sin(2 * theta)) / Math.PI)),
     );
     return [latitude, longitude];
   }
@@ -158,8 +151,7 @@ function localToWorld(
     localX * cosCenterLatitude * sinCenterLongitude +
     localY * cosCenterLongitude -
     localZ * sinCenterLatitude * sinCenterLongitude;
-  const z =
-    localX * sinCenterLatitude + localZ * cosCenterLatitude;
+  const z = localX * sinCenterLatitude + localZ * cosCenterLatitude;
   return [Math.asin(Math.max(-1, Math.min(1, z))), Math.atan2(y, x)];
 }
 
@@ -183,7 +175,10 @@ function worldToLocal(
   const localX = x * centerX + y * centerY + z * centerZ;
   const localY = x * eastX + y * eastY;
   const localZ = x * northX + y * northY + z * northZ;
-  return [Math.asin(Math.max(-1, Math.min(1, localZ))), Math.atan2(localY, localX)];
+  return [
+    Math.asin(Math.max(-1, Math.min(1, localZ))),
+    Math.atan2(localY, localX),
+  ];
 }
 
 export function inverseProjection(
@@ -232,23 +227,18 @@ export function forwardProjection(
         (2 * theta + Math.sin(2 * theta) - Math.PI * Math.sin(localLatitude)) /
         denominator;
     }
-    return [
-      (localLongitude * Math.cos(theta)) / Math.PI,
-      Math.sin(theta),
-    ];
+    return [(localLongitude * Math.cos(theta)) / Math.PI, Math.sin(theta)];
   }
   const cosLatitude = Math.cos(localLatitude);
   const visibility = cosLatitude * Math.cos(localLongitude);
   if (visibility < -1e-10) return null;
-  return [
-    cosLatitude * Math.sin(localLongitude),
-    Math.sin(localLatitude),
-  ];
+  return [cosLatitude * Math.sin(localLongitude), Math.sin(localLatitude)];
 }
 
 function normalizeLongitude(longitude: number): number {
-  return ((longitude + Math.PI) % (2 * Math.PI) + 2 * Math.PI) %
-    (2 * Math.PI);
+  return (
+    (((longitude + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)
+  );
 }
 
 // Boundary colours (spec 5.5): convergent red, divergent blue,
@@ -345,6 +335,23 @@ function writeColor(
     target[offset] = 38 + amount * 200;
     target[offset + 1] = 180 - amount * 115;
     target[offset + 2] = 220 - amount * 70;
+  } else if (layer === 'volcanic') {
+    // Volcanic body 0..5 km (hotspot cap): dark basalt to
+    // bright orange-red. Absent field (initial state) is 0.
+    const amount = Math.min(1, Math.max(0, (state.volcanic?.[cell] ?? 0) / 5));
+    target[offset] = 36 + amount * 219;
+    target[offset + 1] = 40 + amount * 80;
+    target[offset + 2] = 52 - amount * 20;
+  } else if (layer === 'sediment') {
+    // Sediment thickness, square-root scale saturating at
+    // 2 km: deep teal to pale yellow.
+    const amount = Math.min(
+      1,
+      Math.sqrt(Math.max(0, (state.sediment?.[cell] ?? 0) / 2)),
+    );
+    target[offset] = 24 + amount * 216;
+    target[offset + 1] = 70 + amount * 150;
+    target[offset + 2] = 90 - amount * 10;
   } else {
     const color = BOUNDARY_COLORS[state.boundaryType[cell]!]!;
     target[offset] = color[0];
@@ -377,10 +384,7 @@ function projectToPixel(
       height / 2 - projected[1] * (height / 2),
     ];
   }
-  return [
-    ((projected[0] + 1) / 2) * width,
-    ((1 - projected[1]) / 2) * height,
-  ];
+  return [((projected[0] + 1) / 2) * width, ((1 - projected[1]) / 2) * height];
 }
 
 function drawGraticules(
@@ -415,10 +419,7 @@ function drawGraticules(
         previousX = -1;
         continue;
       }
-      if (
-        previousX >= 0 &&
-        Math.abs(point[0] - previousX) < width / 3
-      ) {
+      if (previousX >= 0 && Math.abs(point[0] - previousX) < width / 3) {
         context.moveTo(previousX, previousY);
         context.lineTo(point[0], point[1]);
       }
@@ -429,7 +430,11 @@ function drawGraticules(
   for (let latitudeDeg = -75; latitudeDeg <= 75; latitudeDeg += step) {
     let previousX = -1;
     let previousY = -1;
-    for (let longitudeDeg = -180; longitudeDeg <= 180; longitudeDeg += sampleStep) {
+    for (
+      let longitudeDeg = -180;
+      longitudeDeg <= 180;
+      longitudeDeg += sampleStep
+    ) {
       const point = projectToPixel(
         projection,
         (latitudeDeg * Math.PI) / 180,
@@ -443,10 +448,7 @@ function drawGraticules(
         previousX = -1;
         continue;
       }
-      if (
-        previousX >= 0 &&
-        Math.abs(point[0] - previousX) < width / 3
-      ) {
+      if (previousX >= 0 && Math.abs(point[0] - previousX) < width / 3) {
         context.moveTo(previousX, previousY);
         context.lineTo(point[0], point[1]);
       }
@@ -523,9 +525,12 @@ function drawVelocityArrows(
     const tangentY = velocityY / velocityLength;
     const tangentZ = velocityZ / velocityLength;
     const arrowAngle = MAP_DEFAULTS.velocityArrowAngleRad;
-    const destinationX = Math.cos(arrowAngle) * x + Math.sin(arrowAngle) * tangentX;
-    const destinationY = Math.cos(arrowAngle) * y + Math.sin(arrowAngle) * tangentY;
-    const destinationZ = Math.cos(arrowAngle) * z + Math.sin(arrowAngle) * tangentZ;
+    const destinationX =
+      Math.cos(arrowAngle) * x + Math.sin(arrowAngle) * tangentX;
+    const destinationY =
+      Math.cos(arrowAngle) * y + Math.sin(arrowAngle) * tangentY;
+    const destinationZ =
+      Math.cos(arrowAngle) * z + Math.sin(arrowAngle) * tangentZ;
     const destination = projectToPixel(
       projection,
       Math.asin(Math.max(-1, Math.min(1, destinationZ))),
@@ -552,20 +557,16 @@ function drawVelocityArrows(
     context.lineTo(destination[0], destination[1]);
     context.moveTo(
       destination[0] -
-        arrowHead *
-          Math.cos(angle - MAP_DEFAULTS.velocityArrowHeadAngleRad),
+        arrowHead * Math.cos(angle - MAP_DEFAULTS.velocityArrowHeadAngleRad),
       destination[1] -
-        arrowHead *
-          Math.sin(angle - MAP_DEFAULTS.velocityArrowHeadAngleRad),
+        arrowHead * Math.sin(angle - MAP_DEFAULTS.velocityArrowHeadAngleRad),
     );
     context.lineTo(destination[0], destination[1]);
     context.lineTo(
       destination[0] -
-        arrowHead *
-          Math.cos(angle + MAP_DEFAULTS.velocityArrowHeadAngleRad),
+        arrowHead * Math.cos(angle + MAP_DEFAULTS.velocityArrowHeadAngleRad),
       destination[1] -
-        arrowHead *
-          Math.sin(angle + MAP_DEFAULTS.velocityArrowHeadAngleRad),
+        arrowHead * Math.sin(angle + MAP_DEFAULTS.velocityArrowHeadAngleRad),
     );
     context.stroke();
     context.beginPath();
@@ -576,6 +577,57 @@ function drawVelocityArrows(
       0,
       Math.PI * 2,
     );
+    context.fill();
+  }
+  context.restore();
+}
+
+function drawHotspots(
+  context: CanvasRenderingContext2D,
+  state: GeneratedInitialState,
+  projection: MapProjection,
+  centerLatitude: number,
+  centerLongitude: number,
+  width: number,
+  height: number,
+): void {
+  const hotspots = state.hotspots;
+  if (hotspots === undefined || hotspots.count === 0) {
+    return;
+  }
+  context.save();
+  for (let index = 0; index < hotspots.count; index += 1) {
+    const offset = index * 3;
+    const x = hotspots.position[offset]!;
+    const y = hotspots.position[offset + 1]!;
+    const z = hotspots.position[offset + 2]!;
+    const latitude = Math.asin(Math.max(-1, Math.min(1, z)));
+    const longitude = Math.atan2(y, x);
+    const point = projectToPixel(
+      projection,
+      latitude,
+      longitude,
+      centerLatitude,
+      centerLongitude,
+      width,
+      height,
+    );
+    if (point === null) {
+      continue;
+    }
+    const radius =
+      MAP_DEFAULTS.hotspotMarkerRadiusPx *
+      (0.6 + 0.4 * hotspots.strength[index]!);
+    context.beginPath();
+    context.arc(point[0], point[1], radius, 0, Math.PI * 2);
+    context.fillStyle = '#ff5a2a';
+    context.fill();
+    context.lineWidth = 1.5;
+    context.strokeStyle = '#fff3e0';
+    context.stroke();
+    context.beginPath();
+    context.arc(point[0], point[1], radius * 0.35, 0, Math.PI * 2);
+    context.fillStyle = '#ffe9a8';
     context.fill();
   }
   context.restore();
@@ -605,12 +657,10 @@ export function createMap2D(
   const nearestCells = new Uint32Array(lookupWidth * lookupHeight);
   let hint = 0;
   for (let row = 0; row < lookupHeight; row += 1) {
-    const latitude =
-      Math.PI / 2 - (row / (lookupHeight - 1)) * Math.PI;
+    const latitude = Math.PI / 2 - (row / (lookupHeight - 1)) * Math.PI;
     const cosLatitude = Math.cos(latitude);
     for (let column = 0; column < lookupWidth; column += 1) {
-      const longitude =
-        -Math.PI + (column / (lookupWidth - 1)) * 2 * Math.PI;
+      const longitude = -Math.PI + (column / (lookupWidth - 1)) * 2 * Math.PI;
       const index = row * lookupWidth + column;
       hint = findNearestCell(
         grid,
@@ -672,20 +722,15 @@ export function createMap2D(
           Math.max(
             0,
             Math.round(
-              ((Math.PI / 2 - position[0]) / Math.PI) *
-                (lookupHeight - 1),
+              ((Math.PI / 2 - position[0]) / Math.PI) * (lookupHeight - 1),
             ),
           ),
         );
         const cell = nearestCells[lookupY * lookupWidth + lookupX]!;
         const offset = (row * width + column) * 4;
         writeColor(layer, cell, currentState, pixels, offset);
-        if (
-          overlays.boundaries &&
-          currentState.boundaryType[cell] !== 0
-        ) {
-          const color =
-            BOUNDARY_COLORS[currentState.boundaryType[cell]!]!;
+        if (overlays.boundaries && currentState.boundaryType[cell] !== 0) {
+          const color = BOUNDARY_COLORS[currentState.boundaryType[cell]!]!;
           pixels[offset] = color[0];
           pixels[offset + 1] = color[1];
           pixels[offset + 2] = color[2];
@@ -696,6 +741,17 @@ export function createMap2D(
     if (overlays.graticule) {
       drawGraticules(
         context,
+        projection,
+        centerLatitude,
+        centerLongitude,
+        width,
+        height,
+      );
+    }
+    if (overlays.hotspots) {
+      drawHotspots(
+        context,
+        currentState,
         projection,
         centerLatitude,
         centerLongitude,
@@ -796,16 +852,14 @@ export function createMap2D(
       );
       if (position !== null) {
         const lookupX = Math.floor(
-          (normalizeLongitude(position[1]) / (2 * Math.PI)) *
-            (lookupWidth - 1),
+          (normalizeLongitude(position[1]) / (2 * Math.PI)) * (lookupWidth - 1),
         );
         const lookupY = Math.min(
           lookupHeight - 1,
           Math.max(
             0,
             Math.round(
-              ((Math.PI / 2 - position[0]) / Math.PI) *
-                (lookupHeight - 1),
+              ((Math.PI / 2 - position[0]) / Math.PI) * (lookupHeight - 1),
             ),
           ),
         );
@@ -826,8 +880,7 @@ export function createMap2D(
         throw new RangeError('Map state does not match the sphere grid');
       }
       currentState = nextState;
-      selectedCell =
-        selectedCell >= grid.cellCount ? -1 : selectedCell;
+      selectedCell = selectedCell >= grid.cellCount ? -1 : selectedCell;
       render();
     },
     setLayer(nextLayer): void {
@@ -859,7 +912,9 @@ export function createMap2D(
         latitudeDeg > 90 ||
         !Number.isFinite(longitudeDeg)
       ) {
-        throw new RangeError('Map center must use a valid latitude and longitude');
+        throw new RangeError(
+          'Map center must use a valid latitude and longitude',
+        );
       }
       centerLatitude = (latitudeDeg * Math.PI) / 180;
       centerLongitude = (longitudeDeg * Math.PI) / 180;

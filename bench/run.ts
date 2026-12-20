@@ -148,10 +148,13 @@ const targetBySection: Record<string, number | null> = {
   boundary: targets.boundary,
   diverge: null,
   converge: null,
+  volcano: targets.volcano,
   age: null,
   resample: null,
   diffuse: null,
   isostasy: targets.isostasy,
+  erosion: targets.erosion,
+  elevationAfterErosion: null,
 };
 const sections = state.profiler.report().map((entry) => {
   const targetMs =
