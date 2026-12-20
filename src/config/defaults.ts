@@ -81,6 +81,17 @@ export const SEDIMENT_ELEVATION_M_PER_KM = 300;
 export const SEDIMENT_MAX_KM = 6;
 export const SEDIMENT_BYPASS_RADIUS_KM = 1000;
 
+// Volcanic bodies on continental crust (M5 stage (0), spec
+// appendix C.5 handoff): capped at 2.5 km in total, whichever
+// process built them. The effective cap in applyVolcano is the
+// smaller of the process cap (hotspot 9 km, arc 3 km) and this
+// value, and an existing body above it (e.g. an island arc that
+// just continentalised) is truncated to it. Oceanic crust keeps
+// the process caps unchanged, so saturated hotspot islands
+// still reach ~8.7 km while continental volcanoes no longer
+// set the maximum elevation.
+export const VOLCANIC_MAX_KM_CONTINENTAL = 2.5;
+
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
 export const SIMULATION_PROCESS_DEFAULTS = {
@@ -331,6 +342,9 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   arcVolcanicRateKmPerMyr: 0.1,
   arcVolcanicReferenceVnCmYr: 5,
   arcVolcanicMaxKm: 3,
+  // Continental-crust ceiling on the total volcanic body
+  // (M5 stage (0)); see VOLCANIC_MAX_KM_CONTINENTAL above.
+  volcanicMaxKmContinental: VOLCANIC_MAX_KM_CONTINENTAL,
   // Volcanic decay time constant tau_v, Myr (spec 6.7):
   // volcanic *= exp(-dt / tau_v) each step.
   volcanicDecayTauMyr: 30,

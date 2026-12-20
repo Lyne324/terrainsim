@@ -139,6 +139,8 @@ export interface SimulationProcessConfig {
   arcVolcanicRateKmPerMyr: number;
   arcVolcanicReferenceVnCmYr: number;
   arcVolcanicMaxKm: number;
+  /** Total volcanic-body cap on continental crust, km (M5). */
+  volcanicMaxKmContinental: number;
   volcanicDecayTauMyr: number;
   erosionFloodEpsilonM: number;
   /** Stream-power coefficient K (spec 6.6); K_eff = K * P / P0. */
@@ -572,6 +574,8 @@ function resolveConfig(
     config.arcVolcanicReferenceVnCmYr <= 0 ||
     !Number.isFinite(config.arcVolcanicMaxKm) ||
     config.arcVolcanicMaxKm <= 0 ||
+    !Number.isFinite(config.volcanicMaxKmContinental) ||
+    config.volcanicMaxKmContinental <= 0 ||
     !Number.isFinite(config.volcanicDecayTauMyr) ||
     config.volcanicDecayTauMyr <= 0 ||
     !Number.isFinite(config.erosionFloodEpsilonM) ||

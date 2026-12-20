@@ -10,6 +10,12 @@
 // outflow, crust-matched volcanic/sediment IDW, and stronger
 // hotspot coefficients); the OFF hashes in sim.golden.test.ts
 // are unchanged.
+// Updated again in M5 stage (0): volcanic bodies on continental
+// crust are capped at 2.5 km in total
+// (VOLCANIC_MAX_KM_CONTINENTAL; oceanic caps unchanged), which
+// changes the ON behaviour intentionally. The OFF hashes are
+// still unchanged. This is the M4(ON) baseline that M5 stage
+// (1) must reproduce with alpha = 0 and events off.
 //
 // Each case runs n=5, 50 steps, with continentIntegrity 0 and
 // the default, for three seeds. The hash is FNV-1a 64-bit over
@@ -102,12 +108,12 @@ function configWithIntegrity(
 }
 
 const EXPECTED_HASHES: Record<string, string> = {
-  '1:0': '4fcbdf3359376e6e',
-  '2:0': 'a8ad2ce3fd093fc3',
-  '3:0': 'b4463daef76658a1',
-  '1:default': '636f8fa8fe9fb21c',
-  '2:default': 'c0f4f560897040f9',
-  '3:default': '67abe89514161e5f',
+  '1:0': 'fdf3fcb71229392e',
+  '2:0': '5b2129e415233374',
+  '3:0': '7cacea79582aecca',
+  '1:default': '0ff1810242b86457',
+  '2:default': 'e7a76e0006591aad',
+  '3:default': 'de47cba08c424041',
 };
 
 describe('sim golden hashes (M4 volcano + erosion on)', () => {

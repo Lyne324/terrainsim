@@ -13,6 +13,7 @@ import { createRng, deriveSeed } from '../rng.ts';
 import {
   CONVERGENCE_OCEANIC_CONTINENTAL,
   CONVERGENCE_OCEANIC_OCEANIC,
+  CRUST_CONTINENTAL,
   type SimState,
 } from './state.ts';
 
@@ -109,9 +110,17 @@ function buildArcVolcanicDelta(state: SimState): void {
  *
  * Order follows spec 6.7's listing: hotspot and arc additions
  * first (each capped: hotspot bodies at hotspotVolcanicMaxKm,
- * arc bodies at arcVolcanicMaxKm; a cap never lowers an existing
- * body built by the other process), then decay of the whole
- * volcanic body by exp(-dt / volcanicDecayTauMyr).
+ * arc bodies at arcVolcanicMaxKm; a process cap never lowers an
+ * existing body built by the other process), then decay of the
+ * whole volcanic body by exp(-dt / volcanicDecayTauMyr).
+ *
+ * M5 stage (0): on continental crust the total volcanic body is
+ * additionally capped at volcanicMaxKmContinental (2.5 km). The
+ * effective addition cap is the smaller of the process cap and
+ * the continental cap, and an existing continental body above
+ * the cap (e.g. an island arc that just continentalised in
+ * converge()) is truncated to it before decay. Oceanic crust
+ * keeps the process caps unchanged.
  */
 export function applyVolcano(state: SimState): void {
   const { grid, samples, fields, hotspots, work, config, diagnostics } = state;
@@ -134,6 +143,13 @@ export function applyVolcano(state: SimState): void {
   for (let index = 0; index < samples.aliveCount; index += 1) {
     const sample = samples.aliveList[index]!;
     let volcanic = samples.volcanic[sample]!;
+    const continental = samples.crustType[sample]! === CRUST_CONTINENTAL;
+    const hotspotCapKm = continental
+      ? Math.min(config.hotspotVolcanicMaxKm, config.volcanicMaxKmContinental)
+      : config.hotspotVolcanicMaxKm;
+    const arcCapKm = continental
+      ? Math.min(config.arcVolcanicMaxKm, config.volcanicMaxKmContinental)
+      : config.arcVolcanicMaxKm;
     if (hotspots.count > 0) {
       const offset = sample * 3;
       const x = samples.world[offset]!;
@@ -158,10 +174,7 @@ export function applyVolcano(state: SimState): void {
           Math.exp(-scaled * scaled);
       }
       if (addition > 0) {
-        const capped = Math.min(
-          config.hotspotVolcanicMaxKm,
-          volcanic + addition,
-        );
+        const capped = Math.min(hotspotCapKm, volcanic + addition);
         const applied = Math.max(0, capped - volcanic);
         volcanic += applied;
         diagnostics.hotspotVolcanicAddedKm += applied;
@@ -176,10 +189,13 @@ export function applyVolcano(state: SimState): void {
       continue;
     }
     if (arcAddition > 0) {
-      const capped = Math.min(config.arcVolcanicMaxKm, volcanic + arcAddition);
+      const capped = Math.min(arcCapKm, volcanic + arcAddition);
       const applied = Math.max(0, capped - volcanic);
       volcanic += applied;
       diagnostics.arcVolcanicAddedKm += applied;
+    }
+    if (continental && volcanic > config.volcanicMaxKmContinental) {
+      volcanic = config.volcanicMaxKmContinental;
     }
     volcanic *= decayFactor;
     samples.volcanic[sample] = volcanic;
@@ -192,6 +208,13 @@ export function applyVolcano(state: SimState): void {
   // Parallel field update for this step's elevation/display.
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     let volcanic = fields.volcanic[cell]!;
+    const continental = fields.crustType[cell]! === CRUST_CONTINENTAL;
+    const hotspotCapKm = continental
+      ? Math.min(config.hotspotVolcanicMaxKm, config.volcanicMaxKmContinental)
+      : config.hotspotVolcanicMaxKm;
+    const arcCapKm = continental
+      ? Math.min(config.arcVolcanicMaxKm, config.volcanicMaxKmContinental)
+      : config.arcVolcanicMaxKm;
     if (hotspots.count > 0) {
       const offset = cell * 3;
       const x = grid.positions[offset]!;
@@ -218,7 +241,7 @@ export function applyVolcano(state: SimState): void {
       if (addition > 0) {
         volcanic = Math.max(
           volcanic,
-          Math.min(config.hotspotVolcanicMaxKm, volcanic + addition),
+          Math.min(hotspotCapKm, volcanic + addition),
         );
       }
     }
@@ -228,10 +251,10 @@ export function applyVolcano(state: SimState): void {
       continue;
     }
     if (arcAddition > 0) {
-      volcanic = Math.max(
-        volcanic,
-        Math.min(config.arcVolcanicMaxKm, volcanic + arcAddition),
-      );
+      volcanic = Math.max(volcanic, Math.min(arcCapKm, volcanic + arcAddition));
+    }
+    if (continental && volcanic > config.volcanicMaxKmContinental) {
+      volcanic = config.volcanicMaxKmContinental;
     }
     fields.volcanic[cell] = volcanic * decayFactor;
   }
