@@ -322,11 +322,28 @@ export function recordBoundaryEdge(
 // therefore used for classification and for the
 // divergence/convergence processes. Requires the segment CSR built
 // in finalizeBoundarySegments.
-export function smoothedVnCmYr(state: SimState, segment: number): number {
+/**
+ * PCA-smoothed segment normal; returns false (and writes the
+ * raw normal) when smoothing is off or degenerate, matching
+ * the raw-v_n fallbacks classification has always used.
+ */
+export function smoothedSegmentNormal(
+  state: SimState,
+  segment: number,
+  out: Float32Array | Float64Array,
+  outOffset: number,
+): boolean {
   const { work, config } = state;
+  const segmentOffset0 = segment * 3;
+  const writeRaw = (): void => {
+    out[outOffset] = work.segmentNormal[segmentOffset0]!;
+    out[outOffset + 1] = work.segmentNormal[segmentOffset0 + 1]!;
+    out[outOffset + 2] = work.segmentNormal[segmentOffset0 + 2]!;
+  };
   const depthLimit = config.boundaryNormalSmoothingDepth;
   if (depthLimit === 0) {
-    return work.segmentRawVnCmYr[segment]!;
+    writeRaw();
+    return false;
   }
   const segmentOffset = segment * 3;
   const mx = work.segmentMidpoint[segmentOffset]!;
@@ -413,7 +430,8 @@ export function smoothedVnCmYr(state: SimState, segment: number): number {
     covBB += weight * b * b;
   }
   if (weightSum === 0) {
-    return work.segmentRawVnCmYr[segment]!;
+    writeRaw();
+    return false;
   }
   meanA /= weightSum;
   meanB /= weightSum;
@@ -421,7 +439,8 @@ export function smoothedVnCmYr(state: SimState, segment: number): number {
   covAB = covAB / weightSum - meanA * meanB;
   covBB = covBB / weightSum - meanB * meanB;
   if (covAA + covBB === 0) {
-    return work.segmentRawVnCmYr[segment]!;
+    writeRaw();
+    return false;
   }
   // Principal eigenvector of the 2x2 covariance, without trig.
   const traceHalf = (covAA + covBB) / 2;
@@ -439,7 +458,8 @@ export function smoothedVnCmYr(state: SimState, segment: number): number {
     directionA * directionA + directionB * directionB,
   );
   if (directionLength === 0) {
-    return work.segmentRawVnCmYr[segment]!;
+    writeRaw();
+    return false;
   }
   directionA /= directionLength;
   directionB /= directionLength;
@@ -459,10 +479,27 @@ export function smoothedVnCmYr(state: SimState, segment: number): number {
     ny = -ny;
     nz = -nz;
   }
+  out[outOffset] = nx;
+  out[outOffset + 1] = ny;
+  out[outOffset + 2] = nz;
+  return true;
+}
+
+const smoothedNormalScratch = new Float64Array(3);
+
+export function smoothedVnCmYr(state: SimState, segment: number): number {
+  const { work, config } = state;
+  if (config.boundaryNormalSmoothingDepth === 0) {
+    return work.segmentRawVnCmYr[segment]!;
+  }
+  smoothedSegmentNormal(state, segment, smoothedNormalScratch, 0);
+  const segmentOffset = segment * 3;
   return (
-    (work.segmentVelocityDiff[segmentOffset]! * nx +
-      work.segmentVelocityDiff[segmentOffset + 1]! * ny +
-      work.segmentVelocityDiff[segmentOffset + 2]! * nz) /
+    (work.segmentVelocityDiff[segmentOffset]! * smoothedNormalScratch[0]! +
+      work.segmentVelocityDiff[segmentOffset + 1]! *
+        smoothedNormalScratch[1]! +
+      work.segmentVelocityDiff[segmentOffset + 2]! *
+        smoothedNormalScratch[2]!) /
     config.kmPerMyrPerCmYr
   );
 }
@@ -613,7 +650,30 @@ export function finalizeSegmentRange(
   for (let segment = fromSegment; segment < work.segmentCount; segment += 1) {
     const plateI = work.segmentPlateI[segment]!;
     const plateJ = work.segmentPlateJ[segment]!;
-    const vnCmYr = smoothedVnCmYr(state, segment);
+    // Compute in Float64 (v_n must match the pre-stage-(2)
+    // values exactly for the alpha = 0 golden hashes), then
+    // store the Float32 copy the force calculation reads.
+    const smoothed = smoothedSegmentNormal(
+      state,
+      segment,
+      smoothedNormalScratch,
+      0,
+    );
+    const segmentOffset = segment * 3;
+    work.segmentSmoothedNormal[segmentOffset] = smoothedNormalScratch[0]!;
+    work.segmentSmoothedNormal[segmentOffset + 1] =
+      smoothedNormalScratch[1]!;
+    work.segmentSmoothedNormal[segmentOffset + 2] =
+      smoothedNormalScratch[2]!;
+    const vnCmYr = smoothed
+      ? (work.segmentVelocityDiff[segmentOffset]! *
+          smoothedNormalScratch[0]! +
+          work.segmentVelocityDiff[segmentOffset + 1]! *
+            smoothedNormalScratch[1]! +
+          work.segmentVelocityDiff[segmentOffset + 2]! *
+            smoothedNormalScratch[2]!) /
+        config.kmPerMyrPerCmYr
+      : work.segmentRawVnCmYr[segment]!;
     work.segmentVnCmYr[segment] = vnCmYr;
     const type =
       vnCmYr > epsilon

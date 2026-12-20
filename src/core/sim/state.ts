@@ -159,6 +159,37 @@ export interface SimulationProcessConfig {
   sedimentMaxKm: number;
   /** Bypass reach from a river mouth, km (spec 6.6). */
   sedimentBypassRadiusKm: number;
+  // M5 stage (1): plate-motion automatic change (spec 5.2-5.3).
+  // Defaults and calibration notes in src/config/defaults.ts.
+  /** Automatic-change strength alpha, 0..1 (0 = omega frozen). */
+  motionAlpha: number;
+  /** Relaxation time tau toward the target omega, Myr. */
+  motionRelaxationTauMyr: number;
+  /** Per-step cap on maximum-surface-speed change, cm/yr. */
+  motionMaxSurfaceSpeedChangeCmYr: number;
+  /** Physical cap on omega_target surface speed, cm/yr. */
+  velocityMaxCmYr: number;
+  /**
+   * Explicit initial subduction pairs [subducting, upper], or
+   * null to flag the oceanic side of every initial convergent
+   * boundary. When set, only these pairs are flagged.
+   */
+  initialSubductionPairs: readonly (readonly [number, number])[] | null;
+  slabPullCoefficient: number;
+  ridgePushCoefficient: number;
+  collisionResistanceCoefficient: number;
+  slabPullAgeReferenceMyr: number;
+  collisionReferenceThicknessKm: number;
+  resistanceMuOceanic: number;
+  resistanceMuContinentalBase: number;
+  resistanceMuContinentalThicknessCoefficient: number;
+  resistanceMuContinentalThicknessOffsetKm: number;
+  resistanceMuContinentalThicknessScaleKm: number;
+  /** Calibration factor kappa in omega_eq = kappa * M^-1 * tau. */
+  forceBalanceKappa: number;
+  forceSingularRelativeEpsilon: number;
+  /** Fixed plate-table capacity; ids are never reused (M5). */
+  plateCapacity: number;
 }
 
 /** Manual hotspot definition: mantle-frame position and strength. */
@@ -198,13 +229,22 @@ export interface SimInitInput {
 }
 
 export interface PlateTable {
+  /** Number of plate slots in use (ids 0..count-1 so far). */
   count: number;
+  /** Fixed capacity the arrays are allocated at (M5). */
+  capacity: number;
   id: Uint16Array;
   /** Cumulative rotation, local -> world, [x,y,z,w] per plate. */
   quaternion: Float64Array;
-  /** Current angular velocity, world frame, rad/Myr. Fixed in M3. */
+  /**
+   * Current angular velocity, world frame, rad/Myr. Updated by
+   * the force balance each step unless motionAlpha is 0 or the
+   * plate is velocityLocked (M5 stage (1), spec 5.2).
+   */
   omega: Float64Array;
   omega0: Float64Array;
+  /** 1 = velocity locked: omega stays at omega0 (spec 4.7). */
+  velocityLocked: Uint8Array;
   /** Row-major rotation matrix per plate (work buffer). */
   rotationMatrix: Float64Array;
 }
@@ -306,6 +346,13 @@ export interface SimWorkBuffers {
   segmentAdjacencyCount: Uint8Array;
   segmentMidpoint: Float32Array;
   segmentNormal: Float32Array;
+  /**
+   * PCA-smoothed segment normal (same orientation as
+   * segmentNormal), written by finalizeSegmentRange; the
+   * force calculation uses this (stage (2): raw normals
+   * changed reference torques by 23-44%).
+   */
+  segmentSmoothedNormal: Float32Array;
   segmentSubductingPlate: Int32Array;
   segmentUpperPlate: Int32Array;
   /** Same-plate-pair divergent component size (segments), 0 if none. */
@@ -401,6 +448,20 @@ export interface SimWorkBuffers {
   // convergence distance field so sample/field loops are lookups.
   arcVolcanicDeltaKm: Float32Array;
   arcVolcanicUpperPlate: Int32Array;
+  // Force balance (M5 stage (1), spec 5.3), per plate slot
+  // (capacity-sized): driving torque tau_drive (3), resistance
+  // matrix M row-major (9), equilibrium omega_eq (3), and the
+  // summed force vectors F * segmentLength by kind (9: slab
+  // pull, ridge push, collision resistance; for the stage (5)
+  // force arrows and sign tests).
+  plateTorqueDrive: Float64Array;
+  plateResistance: Float64Array;
+  plateOmegaEq: Float64Array;
+  plateForceByType: Float64Array;
+  /** Driving torque by kind, same layout as plateForceByType. */
+  plateTorqueByType: Float64Array;
+  /** Capped omega_target of the latest motion update (3/plate). */
+  plateOmegaTarget: Float64Array;
 }
 
 export interface SimState {
@@ -417,6 +478,17 @@ export interface SimState {
   climate: ClimateProvider;
   /** Hotspots in use; filled by initializeHotspots (volcano.ts). */
   hotspots: HotspotTable;
+  /**
+   * Subduction flags per ordered plate pair (M5 stage (1)):
+   * subductionFlags[a * capacity + b] = 1 means plate a's
+   * oceanic side subducts under plate b, so slab pull acts on
+   * a at their convergent boundary. Initialised from the
+   * initial boundary classification (oceanic side of every
+   * convergent boundary, regardless of age); stage (3) events
+   * add flags (subduction initiation) and clear slab pull
+   * (slab breakoff).
+   */
+  subductionFlags: Uint8Array;
   work: SimWorkBuffers;
   diagnostics: SimDiagnostics;
 }
@@ -603,6 +675,65 @@ function resolveConfig(
   ) {
     throw new RangeError('Invalid volcano/hotspot config value');
   }
+  if (
+    !Number.isFinite(config.motionAlpha) ||
+    config.motionAlpha < 0 ||
+    config.motionAlpha > 1 ||
+    !Number.isFinite(config.motionRelaxationTauMyr) ||
+    config.motionRelaxationTauMyr <= 0 ||
+    !Number.isFinite(config.motionMaxSurfaceSpeedChangeCmYr) ||
+    config.motionMaxSurfaceSpeedChangeCmYr <= 0 ||
+    !Number.isFinite(config.velocityMaxCmYr) ||
+    config.velocityMaxCmYr <= 0 ||
+    !Number.isFinite(config.slabPullCoefficient) ||
+    config.slabPullCoefficient < 0 ||
+    !Number.isFinite(config.ridgePushCoefficient) ||
+    config.ridgePushCoefficient < 0 ||
+    !Number.isFinite(config.collisionResistanceCoefficient) ||
+    config.collisionResistanceCoefficient < 0 ||
+    !Number.isFinite(config.slabPullAgeReferenceMyr) ||
+    config.slabPullAgeReferenceMyr <= 0 ||
+    !Number.isFinite(config.collisionReferenceThicknessKm) ||
+    config.collisionReferenceThicknessKm <= 0 ||
+    !Number.isFinite(config.resistanceMuOceanic) ||
+    config.resistanceMuOceanic < 0 ||
+    !Number.isFinite(config.resistanceMuContinentalBase) ||
+    config.resistanceMuContinentalBase < 0 ||
+    !Number.isFinite(config.resistanceMuContinentalThicknessCoefficient) ||
+    !Number.isFinite(config.resistanceMuContinentalThicknessOffsetKm) ||
+    !Number.isFinite(config.resistanceMuContinentalThicknessScaleKm) ||
+    config.resistanceMuContinentalThicknessScaleKm === 0 ||
+    !Number.isFinite(config.forceBalanceKappa) ||
+    config.forceBalanceKappa < 0 ||
+    !Number.isFinite(config.forceSingularRelativeEpsilon) ||
+    config.forceSingularRelativeEpsilon < 0 ||
+    !Number.isInteger(config.plateCapacity) ||
+    config.plateCapacity < 1 ||
+    config.plateCapacity > 0xffff
+  ) {
+    throw new RangeError('Invalid plate-motion config value');
+  }
+  if (config.initialSubductionPairs !== null) {
+    if (!Array.isArray(config.initialSubductionPairs)) {
+      throw new RangeError('initialSubductionPairs must be an array or null');
+    }
+    for (const pair of config.initialSubductionPairs) {
+      if (
+        !Array.isArray(pair) ||
+        pair.length !== 2 ||
+        !Number.isInteger(pair[0]) ||
+        !Number.isInteger(pair[1]) ||
+        pair[0] < 0 ||
+        pair[1] < 0 ||
+        pair[0] === pair[1]
+      ) {
+        throw new RangeError(
+          'initialSubductionPairs entries must be [subducting, upper] ' +
+            'distinct non-negative plate ids',
+        );
+      }
+    }
+  }
   if (config.hotspots !== null) {
     if (
       !Array.isArray(config.hotspots) ||
@@ -690,14 +821,24 @@ export function createSimState(
   const capacity = Math.floor(cellCount * resolved.sampleCapacityFactor);
   const edgeCount = grid.neighborIndices.length / 2;
 
+  const plateCapacity = resolved.plateCapacity;
+  if (plateCapacity < plateCount) {
+    throw new RangeError(
+      'plateCapacity must be at least the initial plate count',
+    );
+  }
   const plates: PlateTable = {
     count: plateCount,
-    id: new Uint16Array(plateCount),
-    quaternion: new Float64Array(plateCount * 4),
-    omega: new Float64Array(init.omega0),
-    omega0: new Float64Array(init.omega0),
-    rotationMatrix: new Float64Array(plateCount * 9),
+    capacity: plateCapacity,
+    id: new Uint16Array(plateCapacity),
+    quaternion: new Float64Array(plateCapacity * 4),
+    omega: new Float64Array(plateCapacity * 3),
+    omega0: new Float64Array(plateCapacity * 3),
+    velocityLocked: new Uint8Array(plateCapacity),
+    rotationMatrix: new Float64Array(plateCapacity * 9),
   };
+  plates.omega.set(init.omega0);
+  plates.omega0.set(init.omega0);
   for (let plate = 0; plate < plateCount; plate += 1) {
     plates.id[plate] = plate;
     plates.quaternion[plate * 4 + 3] = 1;
@@ -793,12 +934,12 @@ export function createSimState(
       cellConvergentPlateB2: new Int32Array(cellCount),
       candidateIndices: new Int32Array(capacity),
       candidateDistSq: new Float32Array(capacity),
-      candidatePlates: new Int32Array(plateCount),
-      candidateBestSample: new Int32Array(plateCount),
-      candidateBestDistSq: new Float64Array(plateCount),
-      candidateWeightSum: new Float64Array(plateCount),
-      plateCandidateStamp: new Int32Array(plateCount),
-      plateCandidateSlot: new Int32Array(plateCount),
+      candidatePlates: new Int32Array(plateCapacity),
+      candidateBestSample: new Int32Array(plateCapacity),
+      candidateBestDistSq: new Float64Array(plateCapacity),
+      candidateWeightSum: new Float64Array(plateCapacity),
+      plateCandidateStamp: new Int32Array(plateCapacity),
+      plateCandidateSlot: new Int32Array(plateCapacity),
       assignGeneration: 0,
       gapClass: new Uint8Array(cellCount),
       gapPlateA: new Int32Array(cellCount),
@@ -806,11 +947,11 @@ export function createSimState(
       gapVnCmYr: new Float32Array(cellCount),
       gapRiftComponentSegments: new Int32Array(cellCount),
       gapNearestCell: new Int32Array(cellCount),
-      facingPlates: new Int32Array(plateCount),
-      facingCellCount: new Int32Array(plateCount),
-      facingContinentalCellCount: new Int32Array(plateCount),
-      facingNearestCell: new Int32Array(plateCount),
-      facingNearestDistSq: new Float64Array(plateCount),
+      facingPlates: new Int32Array(plateCapacity),
+      facingCellCount: new Int32Array(plateCapacity),
+      facingContinentalCellCount: new Int32Array(plateCapacity),
+      facingNearestCell: new Int32Array(plateCapacity),
+      facingNearestDistSq: new Float64Array(plateCapacity),
       segmentCellI: new Int32Array(edgeCount),
       segmentCellJ: new Int32Array(edgeCount),
       segmentPlateI: new Int32Array(edgeCount),
@@ -834,6 +975,7 @@ export function createSimState(
       segmentAdjacencyCount: new Uint8Array(edgeCount),
       segmentMidpoint: new Float32Array(edgeCount * 3),
       segmentNormal: new Float32Array(edgeCount * 3),
+      segmentSmoothedNormal: new Float32Array(edgeCount * 3),
       segmentSubductingPlate: new Int32Array(edgeCount),
       segmentUpperPlate: new Int32Array(edgeCount),
       segmentComponentSize: new Int32Array(edgeCount),
@@ -851,8 +993,8 @@ export function createSimState(
       componentId: new Int32Array(cellCount),
       componentSizes: new Int32Array(cellCount),
       componentPlates: new Int32Array(cellCount),
-      plateLargestComponent: new Int32Array(plateCount),
-      plateMainComponent: new Int32Array(plateCount),
+      plateLargestComponent: new Int32Array(plateCapacity),
+      plateMainComponent: new Int32Array(plateCapacity),
       flipCells: new Int32Array(cellCount),
       flipTargetPlate: new Int32Array(cellCount),
       flipSourceCell: new Int32Array(cellCount),
@@ -899,8 +1041,15 @@ export function createSimState(
       depositionOverflowVolumeKm3: new Float64Array(cellCount),
       arcVolcanicDeltaKm: new Float32Array(cellCount),
       arcVolcanicUpperPlate: new Int32Array(cellCount),
+      plateTorqueDrive: new Float64Array(plateCapacity * 3),
+      plateResistance: new Float64Array(plateCapacity * 9),
+      plateOmegaEq: new Float64Array(plateCapacity * 3),
+      plateForceByType: new Float64Array(plateCapacity * 9),
+      plateTorqueByType: new Float64Array(plateCapacity * 9),
+      plateOmegaTarget: new Float64Array(plateCapacity * 3),
     },
-    diagnostics: createDiagnostics(plateCount),
+    subductionFlags: new Uint8Array(plateCapacity * plateCapacity),
+    diagnostics: createDiagnostics(plateCapacity),
   };
   for (let cell = 0; cell < cellCount; cell += 1) {
     if (state.fields.crustType[cell] === CRUST_CONTINENTAL) {

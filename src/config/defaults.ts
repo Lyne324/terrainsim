@@ -92,6 +92,10 @@ export const SEDIMENT_BYPASS_RADIUS_KM = 1000;
 // set the maximum elevation.
 export const VOLCANIC_MAX_KM_CONTINENTAL = 2.5;
 
+// Physical plate-speed cap, cm/yr (M5 stage (2)): applied to
+// omega_target in the motion update; see velocityMaxCmYr below.
+export const VELOCITY_MAX_CM_YR = 15;
+
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
 export const SIMULATION_PROCESS_DEFAULTS = {
@@ -386,6 +390,67 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   sedimentElevationMPerKm: SEDIMENT_ELEVATION_M_PER_KM,
   sedimentMaxKm: SEDIMENT_MAX_KM,
   sedimentBypassRadiusKm: SEDIMENT_BYPASS_RADIUS_KM,
+  // Plate-motion automatic change (M5 stage (1), spec 5.2-5.3).
+  // alpha = 0 disables the automatic change entirely (omega
+  // frozen); alpha = 1 targets the force-balance equilibrium
+  // omega_eq. tau is the relaxation time. One step may change a
+  // plate's maximum surface speed by at most 0.5 cm/yr.
+  motionAlpha: 1.0,
+  motionRelaxationTauMyr: 8,
+  motionMaxSurfaceSpeedChangeCmYr: 0.5,
+  // Physical speed cap (M5 stage (2)): omega_target is scaled
+  // down so its maximum surface speed never exceeds this. A
+  // small plate with little basal drag can otherwise be pulled
+  // far past any terrestrial plate speed (stage (1) diagnosis:
+  // a 0.10%-area plate reached 20.64 cm/yr).
+  velocityMaxCmYr: VELOCITY_MAX_CM_YR,
+  // Explicit initial subduction pairs [subducting, upper]; null
+  // = flag the oceanic side of every initial convergent
+  // boundary (stage (1) behaviour). The reference preset sets
+  // its five pairs (stage (2)).
+  initialSubductionPairs: null,
+  // Driving-force coefficients per unit boundary length (5.3b):
+  // slab pull C_sp * min(age, 100) / 100 toward the boundary on
+  // the subducting plate, ridge push C_rp away from divergent
+  // boundaries on both plates, collision resistance
+  // C_cr * max(v_n, 0) * (thickness / 35) against convergence
+  // on both plates of a continental-continental boundary.
+  slabPullCoefficient: 1.0,
+  ridgePushCoefficient: 0.2,
+  collisionResistanceCoefficient: 0.5,
+  slabPullAgeReferenceMyr: 100,
+  collisionReferenceThicknessKm: 35,
+  // Basal-drag resistance mu (5.3d): oceanic 1.0, continental
+  // 1 + 1 * (thickness - 7) / 28 (2.0 at 35 km). The slope
+  // was 2.0 in stage (1); stage (2) calibration swept 1..6 on
+  // the reference configuration and the score (continent-
+  // carrying equilibrium speeds vs 1-3 cm/yr) improved
+  // monotonically toward 1, so 1.0 is adopted (bench/calibrate.ts).
+  resistanceMuOceanic: 1.0,
+  resistanceMuContinentalBase: 1.0,
+  resistanceMuContinentalThicknessCoefficient: 1.0,
+  resistanceMuContinentalThicknessOffsetKm: 7,
+  resistanceMuContinentalThicknessScaleKm: 28,
+  // Calibration factor kappa in omega_eq = kappa * M^-1 *
+  // tau_drive (5.3e); absorbs the unit mismatch between the
+  // dimensionless forces, km lengths and the R^3 resistance.
+  // Calibrated in stage (2) (bench/calibrate.ts, reference
+  // configuration, n=6, seed 1, mu slope 1): kappa = 18.48
+  // makes the fastest plate's (Nazca) t=0 equilibrium maximum
+  // surface speed 10 cm/yr. Continent-carrying plates then
+  // equilibrate at 0.35-3.69 cm/yr at t=0 (Eurasia 1.41 in the
+  // 1-3 range; North America/Africa/Antarctica below 1, South
+  // America above 3), so 5.6a is only partly met; see the
+  // stage (2) report.
+  forceBalanceKappa: 18.48,
+  // A resistance matrix whose |det| is at most this fraction of
+  // (largest entry)^3 is treated as singular: omega_eq = 0.
+  forceSingularRelativeEpsilon: 1e-12,
+  // Fixed plate-table capacity (M5): plate ids increase and are
+  // never reused, so splits/merges consume slots; a split that
+  // would exceed the capacity is skipped and recorded in
+  // diagnostics (stage (3) events).
+  plateCapacity: 128,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).
@@ -402,6 +467,8 @@ export const PERFORMANCE_BUDGET = {
     // the M4 prompt sets a separate 5 ms goal for volcano).
     volcano: 5,
     erosion: 60,
+    // M5 prompt target: force/torque computation at n=7.
+    forces: 5,
   },
   totalTargetMsBySubdivision: {
     6: 50,

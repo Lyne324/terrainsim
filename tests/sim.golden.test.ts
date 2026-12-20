@@ -120,7 +120,13 @@ describe('sim golden hashes (pre-refactor behaviour)', () => {
         const state = createSimState(
           initial,
           grid,
-          { volcanoEnabled: false, erosionEnabled: false },
+          {
+            volcanoEnabled: false,
+            erosionEnabled: false,
+            // M5 stage (1): alpha = 0 freezes omega, reproducing
+            // the fixed-omega M3/M4 baseline hashes exactly.
+            motionAlpha: 0,
+          },
           seed,
         );
         for (let step = 0; step < 50; step += 1) {

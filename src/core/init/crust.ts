@@ -2,6 +2,7 @@ import { INITIAL_GENERATION_DEFAULTS } from '../../config/defaults.ts';
 import { createNoise } from '../noise.ts';
 import type { Rng } from '../rng.ts';
 import type { SphereGrid } from '../grid.ts';
+import { latLonToUnitVector } from './geo.ts';
 import type { CrustGenerationParams } from './types.ts';
 
 const CRUST = INITIAL_GENERATION_DEFAULTS;
@@ -87,6 +88,27 @@ function placeCenters(
   return { positions, weights };
 }
 
+function manualCenters(
+  manual: readonly { latDeg: number; lonDeg: number; size: number }[],
+): { positions: Float64Array; weights: Float32Array } {
+  if (manual.length < 1) {
+    throw new RangeError('manualCenters must not be empty');
+  }
+  const positions = new Float64Array(manual.length * 3);
+  const weights = new Float32Array(manual.length);
+  manual.forEach((center, index) => {
+    if (!Number.isFinite(center.size) || center.size <= 0) {
+      throw new RangeError('Manual continent size must be positive');
+    }
+    positions.set(
+      latLonToUnitVector(center.latDeg, center.lonDeg),
+      index * 3,
+    );
+    weights[index] = center.size;
+  });
+  return { positions, weights };
+}
+
 export function findThresholdByArea(
   scores: Float32Array,
   areas: Float32Array,
@@ -142,8 +164,11 @@ export function generateCrust(
   rng: Rng,
 ): { crustType: Uint8Array; thickness: Float32Array; age: Float32Array } {
   assertParams(params);
-  const count = params.continentCount;
-  const centers = placeCenters(count, params.sizeVariation, rng);
+  const count = params.manualCenters?.length ?? params.continentCount;
+  const centers =
+    params.manualCenters === undefined
+      ? placeCenters(count, params.sizeVariation, rng)
+      : manualCenters(params.manualCenters);
   const noise = createNoise(rng.nextU32());
   const scores = new Float32Array(grid.cellCount);
   const crustType = new Uint8Array(grid.cellCount);

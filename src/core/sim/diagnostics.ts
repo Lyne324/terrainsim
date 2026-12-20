@@ -212,6 +212,14 @@ export interface SimDiagnostics {
   // the search radius, or the thickness cap).
   sedimentAccretedKm: number;
   sedimentAccretionLostKm: number;
+  // Plate-motion counters (M5 stage (1), spec 5.2-5.3), per
+  // step: plates whose omega change was scaled down by the
+  // per-step maximum-surface-speed-change limit, and plates
+  // whose resistance matrix was near-singular (omega_eq = 0).
+  motionVelocityChangeLimitedCount: number;
+  motionSingularResistanceCount: number;
+  /** Plates whose omega_target was scaled by the speed cap. */
+  motionVelocityTargetCappedCount: number;
 }
 export function createDiagnostics(plateCount: number): SimDiagnostics {
   return {
@@ -290,6 +298,9 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     depositionBypassCells: 0,
     sedimentAccretedKm: 0,
     sedimentAccretionLostKm: 0,
+    motionVelocityChangeLimitedCount: 0,
+    motionSingularResistanceCount: 0,
+    motionVelocityTargetCappedCount: 0,
   };
 }
 
@@ -369,4 +380,7 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.depositionBypassCells = 0;
   diagnostics.sedimentAccretedKm = 0;
   diagnostics.sedimentAccretionLostKm = 0;
+  diagnostics.motionVelocityChangeLimitedCount = 0;
+  diagnostics.motionSingularResistanceCount = 0;
+  diagnostics.motionVelocityTargetCappedCount = 0;
 }

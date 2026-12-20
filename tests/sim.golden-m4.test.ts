@@ -126,7 +126,10 @@ describe('sim golden hashes (M4 volcano + erosion on)', () => {
             ? configWithIntegrity(0)
             : DEFAULT_INITIAL_GENERATION_CONFIG;
         const initial = generateInitialState(grid, config, seed);
-        const state = createSimState(initial, grid, {}, seed);
+        // M5 stage (1): alpha = 0 freezes omega, so these hashes
+        // pin the M4-on fixed-omega baseline; the alpha = 1
+        // behaviour gets its own hash in stage (5).
+        const state = createSimState(initial, grid, { motionAlpha: 0 }, seed);
         for (let step = 0; step < 50; step += 1) {
           stepSimulation(state);
         }

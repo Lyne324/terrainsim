@@ -435,6 +435,8 @@ describe('volcano process (6.7)', () => {
         dtMyr: 0.5,
         erosionEnabled: false,
         resampleIntervalSteps: 0,
+        // Prescribed plate speed: freeze omega (M5 alpha).
+        motionAlpha: 0,
         hotspots: [{ position: hotspotPosition, strength: 1.5 }],
       },
       1,
@@ -607,6 +609,7 @@ describe('volcano process (6.7)', () => {
           dtMyr: 0.1,
           erosionEnabled: false,
           resampleIntervalSteps: 0,
+          motionAlpha: 0,
           hotspots: [
             {
               position: [

@@ -64,6 +64,8 @@ import { fillGaps, thinRiftMargins } from './gaps.ts';
 import { resample } from './resample.ts';
 import { rotatePlates, updateRotationMatrices } from './rotate.ts';
 import { applyErosion } from './erosion.ts';
+import { initializeSubductionFlags } from './forces.ts';
+import { updatePlateMotion } from './motion.ts';
 import { applyVolcano, initializeHotspots } from './volcano.ts';
 import {
   type SimInitInput,
@@ -106,6 +108,16 @@ export type {
 export type { SimDiagnostics } from './diagnostics.ts';
 export { crustDiffusionAlpha, diffuseContinentalCrust } from './fields.ts';
 export { applyVolcano, initializeHotspots } from './volcano.ts';
+export {
+  FORCE_COLLISION_RESISTANCE,
+  FORCE_RIDGE_PUSH,
+  FORCE_SLAB_PULL,
+  computeForces,
+  initializeSubductionFlags,
+  solveSymmetric3x3,
+} from './forces.ts';
+export { updatePlateMotion } from './motion.ts';
+export { smoothedSegmentNormal } from './boundary.ts';
 export { applyErosion, buildErosionFlowTree } from './erosion.ts';
 export {
   UniformClimate,
@@ -124,6 +136,7 @@ export function createSimState(
   initializeHotspots(state, seed);
   updateRotationMatrices(state);
   classifyBoundary(state);
+  initializeSubductionFlags(state);
   // The initial classification is display state, not a simulated
   // step, so it must not count toward cumulative opening.
   buildConvergenceDistance(state);
@@ -133,8 +146,9 @@ export function createSimState(
 
 /**
  * Advances the simulation by one step (config.dtMyr), mutating state
- * in place. Omega is fixed (no automatic change in M3). Sections are
- * profiled as rotate / assign / filter / boundary / diverge /
+ * in place. The force balance updates omega first (M5 stage (1),
+ * spec 5.2-5.3; alpha = 0 freezes omega). Sections are
+ * profiled as forces / rotate / assign / filter / boundary / diverge /
  * converge / volcano / age / resample / diffuse / isostasy /
  * erosion / elevationAfterErosion (the last two only when
  * erosion is enabled).
@@ -144,6 +158,10 @@ export function stepSimulation(state: SimState): void {
   resetDiagnostics(diagnostics);
   state.step += 1;
   state.timeMyr += config.dtMyr;
+
+  profiler.begin('forces');
+  updatePlateMotion(state);
+  profiler.end('forces');
 
   profiler.begin('rotate');
   rotatePlates(state);

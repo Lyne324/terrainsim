@@ -1,4 +1,7 @@
-import { INITIAL_GENERATION_DEFAULTS, PLANET_DEFAULTS } from '../../config/defaults.ts';
+import {
+  INITIAL_GENERATION_DEFAULTS,
+  PLANET_DEFAULTS,
+} from '../../config/defaults.ts';
 import { computeBaseElevation } from '../isostasy.ts';
 import { createRng, deriveSeed } from '../rng.ts';
 import type { SphereGrid } from '../grid.ts';
@@ -29,6 +32,19 @@ export {
   generatePlates,
   type ContinentIntegrityStats,
 } from './plates.ts';
+export {
+  REFERENCE_CONTINENTS,
+  REFERENCE_INITIAL_SUBDUCTION_PAIRS,
+  REFERENCE_PLATES,
+  REFERENCE_SEED,
+  generateReferenceInitialState,
+  omegaFromCentroidVelocity,
+  plateCentroids,
+  referenceInitialGenerationConfig,
+  referenceProcessConfig,
+  type ReferencePlate,
+} from './reference.ts';
+export type { ManualContinentCenter, ManualPlateSeed } from './types.ts';
 
 export const DEFAULT_INITIAL_GENERATION_CONFIG: InitialGenerationConfig = {
   planet: {
@@ -101,7 +117,9 @@ export function generateInitialState(
       edge < grid.neighborOffsets[cell + 1]!;
       edge += 1
     ) {
-      if (plates.plateId[grid.neighborIndices[edge]!] !== plates.plateId[cell]) {
+      if (
+        plates.plateId[grid.neighborIndices[edge]!] !== plates.plateId[cell]
+      ) {
         boundaryType[cell] = 1;
         break;
       }
