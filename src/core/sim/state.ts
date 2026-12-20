@@ -151,6 +151,12 @@ export interface SimulationProcessConfig {
   depositionDecayKm: number;
   /** Search radius for the sediment-accretion recipient, km. */
   sedimentAccretionSearchRadiusKm: number;
+  /** Sediment elevation contribution, m per km (spec 6.8). */
+  sedimentElevationMPerKm: number;
+  /** Sediment thickness cap, km (spec 6.6). */
+  sedimentMaxKm: number;
+  /** Bypass reach from a river mouth, km (spec 6.6). */
+  sedimentBypassRadiusKm: number;
 }
 
 /** Manual hotspot definition: mantle-frame position and strength. */
@@ -369,6 +375,25 @@ export interface SimWorkBuffers {
   depositionWeight: Float64Array;
   depositionVisitedStamp: Int32Array;
   depositionGeneration: number;
+  // Write-back accounting scratch (diagnostic only): per-cell
+  // sums of owning-sample erosion/deposition deltas and owner
+  // counts, for the mean-per-cell write-back volumes.
+  writebackErodedDeltaSumKm: Float64Array;
+  writebackDepositedDeltaSumKm: Float64Array;
+  writebackOwnerCount: Int32Array;
+  // Sediment consolidation scratch (M4 final fix): per-cell
+  // sediment removed by consolidation, crust thickness added,
+  // and sediment transferred in from an adjacent oceanic land
+  // cell, all km this step. Filled by applyErosion and consumed
+  // by its sample write-back.
+  consolidationRemovedKm: Float64Array;
+  consolidationThicknessKm: Float64Array;
+  consolidationTransferKm: Float64Array;
+  // River-mouth sources whose deposition overflowed the local
+  // accommodation this step (bypass seeds), km^3 in the volume
+  // array indexed by cell.
+  depositionOverflowSources: Int32Array;
+  depositionOverflowVolumeKm3: Float64Array;
   // Arc-volcano delta per cell, km this step, and its upper plate
   // (M4, spec 6.7). Precomputed once per volcano step from the
   // convergence distance field so sample/field loops are lookups.
@@ -564,6 +589,12 @@ function resolveConfig(
     !Number.isFinite(config.sedimentAccretionFraction) ||
     config.sedimentAccretionFraction < 0 ||
     config.sedimentAccretionFraction > 1 ||
+    !Number.isFinite(config.sedimentElevationMPerKm) ||
+    config.sedimentElevationMPerKm <= 0 ||
+    !Number.isFinite(config.sedimentMaxKm) ||
+    config.sedimentMaxKm <= 0 ||
+    !Number.isFinite(config.sedimentBypassRadiusKm) ||
+    config.sedimentBypassRadiusKm <= 0 ||
     !Number.isFinite(config.seaLevelM)
   ) {
     throw new RangeError('Invalid volcano/hotspot config value');
@@ -821,7 +852,7 @@ export function createSimState(
       flipCells: new Int32Array(cellCount),
       flipTargetPlate: new Int32Array(cellCount),
       flipSourceCell: new Int32Array(cellCount),
-      resampleSums: new Float64Array(9),
+      resampleSums: new Float64Array(13),
       resampleNearestSample: -1,
       resampleNearestDistSq: Infinity,
       resampleNearestContinentalSample: -1,
@@ -854,6 +885,14 @@ export function createSimState(
       depositionWeight: new Float64Array(cellCount),
       depositionVisitedStamp: new Int32Array(cellCount),
       depositionGeneration: 0,
+      writebackErodedDeltaSumKm: new Float64Array(cellCount),
+      writebackDepositedDeltaSumKm: new Float64Array(cellCount),
+      writebackOwnerCount: new Int32Array(cellCount),
+      consolidationRemovedKm: new Float64Array(cellCount),
+      consolidationThicknessKm: new Float64Array(cellCount),
+      consolidationTransferKm: new Float64Array(cellCount),
+      depositionOverflowSources: new Int32Array(cellCount),
+      depositionOverflowVolumeKm3: new Float64Array(cellCount),
       arcVolcanicDeltaKm: new Float32Array(cellCount),
       arcVolcanicUpperPlate: new Int32Array(cellCount),
     },

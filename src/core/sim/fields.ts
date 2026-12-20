@@ -122,8 +122,10 @@ export function diffuseContinentalCrust(state: SimState): void {
 
 // (j) Elevation from e_base (6.5) with trench deepening and one
 // smoothing pass over crust-transition cells, composed as
-// e_base + 1000 * volcanic + 500 * sediment (spec 6.8). Volcanic
-// arrives with M4 volcanoes; sediment with M4 erosion deposition.
+// e_base + 1000 * volcanic + sedimentElevationMPerKm * sediment
+// (spec 6.8; 300 m/km since the M4 final fix, from
+// SEDIMENT_ELEVATION_M_PER_KM in defaults, the same constant the
+// deposition accommodation capacity derives from).
 export function computeElevation(state: SimState): void {
   const { grid, fields, work, config } = state;
   computeBaseElevation(
@@ -136,7 +138,7 @@ export function computeElevation(state: SimState): void {
     let elevation =
       work.elevationBase[cell]! +
       config.metersPerKilometer * fields.volcanic[cell]! +
-      (config.metersPerKilometer / 2) * fields.sediment[cell]!;
+      config.sedimentElevationMPerKm * fields.sediment[cell]!;
     const segment =
       work.convergenceStamp[cell] === work.convergenceGeneration
         ? work.nearestConvergentSegment[cell]!

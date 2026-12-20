@@ -5,6 +5,11 @@
 // the new behaviour separately. If a hash changes, the M4
 // behaviour changed: find and fix the cause, or update these
 // values only with an intentional, reported behaviour change.
+// Updated in the M4 final fix (sediment elevation 300 m/km,
+// 6 km cap, consolidation, 1000 km bypass limit with far-ocean
+// outflow, crust-matched volcanic/sediment IDW, and stronger
+// hotspot coefficients); the OFF hashes in sim.golden.test.ts
+// are unchanged.
 //
 // Each case runs n=5, 50 steps, with continentIntegrity 0 and
 // the default, for three seeds. The hash is FNV-1a 64-bit over
@@ -97,12 +102,12 @@ function configWithIntegrity(
 }
 
 const EXPECTED_HASHES: Record<string, string> = {
-  '1:0': '15d4735459e2dbb9',
-  '2:0': '6527d0b76f359b6e',
-  '3:0': '92ffa95991ba25fc',
-  '1:default': '60ae00135ca44a2d',
-  '2:default': '956d9d9fb8ec05fa',
-  '3:default': '5e6ac862e43dfb8d',
+  '1:0': '4fcbdf3359376e6e',
+  '2:0': 'a8ad2ce3fd093fc3',
+  '3:0': 'b4463daef76658a1',
+  '1:default': '636f8fa8fe9fb21c',
+  '2:default': 'c0f4f560897040f9',
+  '3:default': '67abe89514161e5f',
 };
 
 describe('sim golden hashes (M4 volcano + erosion on)', () => {

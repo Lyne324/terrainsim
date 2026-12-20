@@ -64,6 +64,23 @@ export const RIFT_MIN_BOUNDARY_LENGTH_KM = 3000;
 // 0.20); revisit only together with a rebalancing change.
 export const INTEGRITY_MAX_LANDMASS_FRACTION = 0.1;
 
+// Sediment handling (M4 final fix, spec 6.6/6.8). The elevation
+// contribution of sediment is 300 m per km of thickness (was
+// 500): diagnostics showed sediment supplying 80-88% of the
+// highest cells' elevation and lifting 153-246 oceanic-crust
+// cells above sea level on its own. Both the 6.8 elevation
+// composition and the deposition accommodation capacity derive
+// from this one constant. Sediment thickness is capped at 6 km
+// (accommodation is min(capacity to sea level, cap - current)).
+// Deposition overflow (bypass) may only reach sea cells within
+// 1000 km of a river mouth; the remainder is discarded as
+// far-ocean outflow (diagnostics.depositionOutflowVolumeKm3)
+// instead of draping the whole ocean (29-40% of deposition used
+// to reach ~80% of all cells every step).
+export const SEDIMENT_ELEVATION_M_PER_KM = 300;
+export const SEDIMENT_MAX_KM = 6;
+export const SEDIMENT_BYPASS_RADIUS_KM = 1000;
+
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
 export const SIMULATION_PROCESS_DEFAULTS = {
@@ -293,19 +310,30 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // Gaussian-weighted with the sigma below (spec 6.7):
   // volcanic += rate * strength * exp(-(d / sigma)^2) * dt,
   // capped at hotspotVolcanicMaxKm.
-  hotspotRadiusKm: 100,
-  hotspotGaussianSigmaKm: 50,
-  hotspotVolcanicRateKmPerMyr: 0.4,
-  hotspotVolcanicMaxKm: 5,
+  // M4 final fix: the old coefficients (rate 0.4, cap 5, sigma
+  // 50, reach 100, tau 15) gave passage peaks of only 0.33 km at
+  // 10 cm/yr and no volcanic islands in real worlds. Rate 4.0,
+  // cap 9, sigma 75 with a 1.5*sigma = 112.5 km cutoff and
+  // tau 30 give a 10 cm/yr strength-1 passage peak in the
+  // 4-6 km band (bench/m4-diagnostics.ts).
+  hotspotRadiusKm: 112.5,
+  hotspotGaussianSigmaKm: 75,
+  hotspotVolcanicRateKmPerMyr: 4.0,
+  hotspotVolcanicMaxKm: 9,
   // Arc volcanoes (spec 6.7) in the arcInnerKm..arcOuterKm band on
   // the upper plate: volcanic += rate * (v_n / referenceVn) * dt,
   // capped at arcVolcanicMaxKm.
+  // Arc rate unchanged in the M4 final fix. With tau_v = 30 Myr
+  // the arc-only fixed point at v_n = 5 cm/yr is
+  // 0.1 * a / (1 - a) ~= 2.95 km (a = exp(-1/30)), still inside
+  // the 3 km cap; faster convergence is held by the cap itself,
+  // and a cap never lowers a hotspot body built above it.
   arcVolcanicRateKmPerMyr: 0.1,
   arcVolcanicReferenceVnCmYr: 5,
   arcVolcanicMaxKm: 3,
   // Volcanic decay time constant tau_v, Myr (spec 6.7):
   // volcanic *= exp(-dt / tau_v) each step.
-  volcanicDecayTauMyr: 15,
+  volcanicDecayTauMyr: 30,
   // Priority-Flood epsilon, m (spec 6.6): filled elevation rises
   // by at least this much per cell inland, so flats and closed
   // depressions still drain to the sea along the flow tree.
@@ -334,6 +362,16 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // mouth's receiver, weighted by exp(-d / depositionDecayKm).
   depositionRadiusKm: 300,
   depositionDecayKm: 150,
+  // Sediment elevation contribution, thickness cap and bypass
+  // reach (M4 final fix); see the SEDIMENT_* constants above.
+  // Above-sea sediment is consolidated into crust thickness
+  // every step (continental cap maxThicknessKm; oceanic crust
+  // fills to oceanicThicknessKm, excess moves to adjacent sea
+  // cells, and only with nowhere to go becomes consolidated
+  // thickness beyond the oceanic cap).
+  sedimentElevationMPerKm: SEDIMENT_ELEVATION_M_PER_KM,
+  sedimentMaxKm: SEDIMENT_MAX_KM,
+  sedimentBypassRadiusKm: SEDIMENT_BYPASS_RADIUS_KM,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).

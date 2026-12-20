@@ -80,7 +80,7 @@ function maxField(state: SimState, values: Float32Array): number {
 }
 
 describe('implicit erosion and deposition (6.6)', () => {
-  it('conserves volume: deposited matches eroded within 1% per step', () => {
+  it('conserves volume: eroded = deposited + consolidated + outflow', () => {
     const grid = createSphereGrid(5);
     const initial = generateInitialState(
       grid,
@@ -89,22 +89,37 @@ describe('implicit erosion and deposition (6.6)', () => {
     );
     const state = createSimState(initial, grid, {}, 1);
     let totalEroded = 0;
-    let totalDeposited = 0;
+    let totalAccounted = 0;
     for (let step = 0; step < 10; step += 1) {
       stepSimulation(state);
-      const { erosionErodedVolumeKm3, erosionDepositedVolumeKm3 } =
-        state.diagnostics;
-      expect(erosionErodedVolumeKm3).toBeGreaterThan(0);
+      const d = state.diagnostics;
+      expect(d.erosionErodedVolumeKm3).toBeGreaterThan(0);
+      // Balance (M4 final fix): net deposited + consolidated +
+      // far-ocean outflow, and gross deposited + outflow, both
+      // reproduce the eroded volume.
+      const accounted =
+        d.erosionDepositedVolumeKm3 +
+        d.sedimentConsolidatedVolumeKm3 +
+        d.depositionOutflowVolumeKm3;
       expect(
-        Math.abs(erosionDepositedVolumeKm3 - erosionErodedVolumeKm3) /
-          erosionErodedVolumeKm3,
+        Math.abs(accounted - d.erosionErodedVolumeKm3) /
+          d.erosionErodedVolumeKm3,
       ).toBeLessThan(0.01);
-      totalEroded += erosionErodedVolumeKm3;
-      totalDeposited += erosionDepositedVolumeKm3;
+      expect(
+        Math.abs(
+          d.erosionDepositedGrossVolumeKm3 +
+            d.depositionOutflowVolumeKm3 -
+            d.erosionErodedVolumeKm3,
+        ) / d.erosionErodedVolumeKm3,
+      ).toBeLessThan(0.01);
+      totalEroded += d.erosionErodedVolumeKm3;
+      totalAccounted += accounted;
     }
-    expect(Math.abs(totalDeposited - totalEroded) / totalEroded).toBeLessThan(
+    expect(Math.abs(totalAccounted - totalEroded) / totalEroded).toBeLessThan(
       0.01,
     );
+    // Sediment thickness cap (6 km) holds on the field.
+    expect(maxField(state, state.fields.sediment)).toBeLessThanOrEqual(6.001);
     // Sediment actually accumulated on sea cells and samples.
     expect(maxField(state, state.fields.sediment)).toBeGreaterThan(0);
     expect(state.diagnostics.maxSedimentKm).toBeGreaterThan(0);
@@ -185,11 +200,14 @@ describe('implicit erosion and deposition (6.6)', () => {
         expect(state.samples.thickness[sample]!).toBeGreaterThanOrEqual(20);
       }
     }
-    const { erosionErodedVolumeKm3, erosionDepositedVolumeKm3 } =
-      state.diagnostics;
+    const d = state.diagnostics;
     expect(
-      Math.abs(erosionDepositedVolumeKm3 - erosionErodedVolumeKm3) /
-        erosionErodedVolumeKm3,
+      Math.abs(
+        d.erosionDepositedVolumeKm3 +
+          d.sedimentConsolidatedVolumeKm3 +
+          d.depositionOutflowVolumeKm3 -
+          d.erosionErodedVolumeKm3,
+      ) / d.erosionErodedVolumeKm3,
     ).toBeLessThan(0.01);
   });
 
@@ -268,6 +286,146 @@ describe('implicit erosion and deposition (6.6)', () => {
     // only reduce it).
     expect(accreted).toBeLessThanOrEqual(deletedOceanic * 0.6 + 1e-9);
   }, 120_000);
+
+  it('consolidates above-sea continental sediment into thickness', () => {
+    const grid = createSphereGrid(4);
+    const init = makeScenarioInit(grid, {
+      plateOf: () => 0,
+      crustOf: (_plate, x) => (x > 0.5 ? CRUST_CONTINENTAL : CRUST_OCEANIC),
+      thicknessOf: (_plate, x) => (x > 0.5 ? 45 : 7),
+      ageOf: () => 50,
+      omega: [[0, 0, 0]],
+    });
+    const state = createSimState(
+      init,
+      grid,
+      { volcanoEnabled: false, erosionCoefficientK: 0 },
+      1,
+    );
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      if (state.fields.crustType[cell] === CRUST_CONTINENTAL) {
+        state.fields.sediment[cell] = 2;
+        state.fields.elevation[cell] = 2000;
+      } else {
+        state.fields.elevation[cell] = -4000;
+      }
+    }
+    for (let index = 0; index < state.samples.aliveCount; index += 1) {
+      const sample = state.samples.aliveList[index]!;
+      if (state.samples.crustType[sample] === CRUST_CONTINENTAL) {
+        state.samples.sediment[sample] = 2;
+      }
+    }
+    applyErosion(state);
+    expect(state.diagnostics.sedimentConsolidatedVolumeKm3).toBeGreaterThan(0);
+    expect(state.diagnostics.sedimentConsolidatedCells).toBeGreaterThan(0);
+    // Interior continental cells (final elevation above sea
+    // level even after transition smoothing) consolidate fully;
+    // coastal cells the smoothing holds below sea level keep
+    // their sediment, by the above-sea rule.
+    let interiorCells = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const x = grid.positions[cell * 3]!;
+      if (state.fields.crustType[cell] === CRUST_CONTINENTAL && x > 0.9) {
+        interiorCells += 1;
+        expect(state.fields.sediment[cell]!).toBeCloseTo(0, 6);
+        expect(state.fields.thickness[cell]!).toBeCloseTo(47, 4);
+      }
+    }
+    expect(interiorCells).toBeGreaterThan(0);
+  });
+
+  it('passes oceanic-land sediment excess to adjacent sea cells', () => {
+    const grid = createSphereGrid(4);
+    const init = makeScenarioInit(grid, {
+      plateOf: () => 0,
+      crustOf: () => CRUST_OCEANIC,
+      thicknessOf: () => 7,
+      ageOf: () => 50,
+      omega: [[0, 0, 0]],
+    });
+    const state = createSimState(
+      init,
+      grid,
+      { volcanoEnabled: false, erosionCoefficientK: 0 },
+      1,
+    );
+    // Volcanic island cap carrying 2 km of sediment; oceanic
+    // thickness is already at the 7 km cap, so consolidation
+    // must hand the sediment to adjacent sea cells instead of
+    // thickening the crust.
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const x = grid.positions[cell * 3]!;
+      if (x > 0.7) {
+        state.fields.volcanic[cell] = 6;
+        state.samples.volcanic[cell] = 6;
+        state.fields.sediment[cell] = 2;
+        state.samples.sediment[cell] = 2;
+        state.fields.elevation[cell] = 1000;
+      } else {
+        state.fields.elevation[cell] = -4000;
+      }
+    }
+    applyErosion(state);
+    expect(
+      state.diagnostics.sedimentConsolidationTransferredVolumeKm3,
+    ).toBeGreaterThan(0);
+    // Island sediment is gone everywhere; coastal island cells
+    // handed it to adjacent sea (thickness stays 7), interior
+    // island cells with no adjacent sea cell took the fallback
+    // consolidated thickness (7 + 2 = 9).
+    let coastalIslandCells = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const x = grid.positions[cell * 3]!;
+      if (x > 0.7) {
+        expect(state.fields.sediment[cell]!).toBeCloseTo(0, 6);
+        expect([7, 9]).toContain(Math.round(state.fields.thickness[cell]!));
+        if (Math.abs(state.fields.thickness[cell]! - 7) < 1e-6) {
+          coastalIslandCells += 1;
+        }
+      } else {
+        expect(state.fields.thickness[cell]!).toBeCloseTo(7, 6);
+      }
+    }
+    expect(coastalIslandCells).toBeGreaterThan(0);
+  });
+
+  it('discards overflow as far-ocean outflow when accommodation is full', () => {
+    const grid = createSphereGrid(4);
+    const init = makeScenarioInit(grid, {
+      plateOf: () => 0,
+      crustOf: (_plate, x) => (x > 0.8 ? CRUST_CONTINENTAL : CRUST_OCEANIC),
+      thicknessOf: (_plate, x) => (x > 0.8 ? 45 : 7),
+      ageOf: () => 50,
+      omega: [[0, 0, 0]],
+    });
+    const state = createSimState(
+      init,
+      grid,
+      { volcanoEnabled: false, erosionCoefficientK: 100_000 },
+      1,
+    );
+    // Sea floor already at the 6 km sediment cap everywhere, so
+    // neither river-mouth deposition nor bypass has anywhere to
+    // put the eroded volume: it all leaves as outflow.
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      if (state.fields.crustType[cell] === CRUST_CONTINENTAL) {
+        state.fields.elevation[cell] = 2000;
+      } else {
+        state.fields.sediment[cell] = 6;
+        state.samples.sediment[cell] = 6;
+        state.fields.elevation[cell] = -2000;
+      }
+    }
+    applyErosion(state);
+    const d = state.diagnostics;
+    expect(d.erosionErodedVolumeKm3).toBeGreaterThan(0);
+    expect(d.erosionDepositedGrossVolumeKm3).toBeCloseTo(0, 6);
+    expect(d.depositionOutflowVolumeKm3).toBeCloseTo(
+      d.erosionErodedVolumeKm3,
+      3,
+    );
+  });
 
   it('lowers a 60 km orogen to at most half height in 200 Myr (6.9f)', () => {
     // Acceptance: a 60 km-thick range, no plate motion

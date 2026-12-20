@@ -242,13 +242,20 @@ Three.js(y軸が上)への変換は描画層だけが行う。クォータニオ
 9. 侵食と拡散の役割分担(M4):斜面拡散は実装しない(仕様6.6、係数既定0)。
    既存の大陸地殻拡散(`diffuseContinentalCrust`)は衝突移転の厚さノイズを
    抑える同一プレート内の体積保存的な横方向平滑化であり、流域とは無関係。
-   侵食は流向木に沿う陸から海への質量移動で、削剥体積と堆積体積は
-   診断(`erosionErodedVolumeKm3`/`erosionDepositedVolumeKm3`)で1%以内に
-   一致する。堆積は海面までの収容容量で上限を付け、超過分は残りの
-   海域へ容量比でバイパスする(上限なしでは堆積山の再侵食フィードバックで
-   堆積物が際限なく積もる実測があったため。詳細は erosion.ts のコメント)。
-   削剥は堆積物層を先に削り、次に大陸は厚さ(下限20 km)、海洋陸セルは
-   火山体(下限0)を削る。
+   侵食は流向木に沿う陸から海への質量移動で、収支は
+   削剥 = 堆積(純 = 総堆積 − 固結) + 固結 + 遠洋流出
+   (診断カウンタで1%以内。M4最終修正)。堆積の収容容量は海面までの容量と
+   堆積物厚さ上限6 kmの小さい方で、標高寄与300 m/km
+   (`SEDIMENT_ELEVATION_M_PER_KM`)を6.8の合成と共有する。容量超過分は
+   河口から1000 km以内の海セルへ容量比でバイパスし、残りは遠洋流出として
+   捨てる(旧来の全海洋への配分は毎ステップ全セルの約8割に届いていた)。
+   海面より上のセルの堆積物は毎ステップ固結する:大陸は厚さへ(上限70 km)、
+   海洋は厚さ7 kmまで、超過分は隣接海セルへ、渡す先がなければ固結厚さへ。
+   assign・隙間補間・再配分補間の volcanic/sediment IDW は地殻種別を
+   一致させる(海洋サンプルの海底堆積物が大陸セルへ混入するのが厚い大陸
+   堆積物の主因だった実測による)。削剥は堆積物層を先に削り、次に大陸は
+   厚さ(下限20 km)、海洋陸セルは火山体(下限0)を削る。詳細は
+   erosion.ts のコメント。
 10. 既知の未達・保留(M3基準外):固定omegaでの大陸面積・体積の長期減少は
     M5の衝突ロック・omega変化で評価する。大きな孤立断片・薄い切れ端も
     M5の離散イベント対象。棚の最小厚さなど spec との小さな逸脱は
@@ -302,9 +309,17 @@ Three.js(y軸が上)への変換は描画層だけが行う。クォータニオ
   `maxVolcanicKm`(減衰後のサンプル火山体の最大値)。
 - 侵食(M4):`erosionLandCells`(海出口へ配線された陸セル数)、
   `erosionMaxDrainageAreaKm2`(最大集水面積、km^2)、
-  `erosionErodedVolumeKm3`/`erosionDepositedVolumeKm3`(削剥・堆積の
-  フィールド体積、km^3。1%以内で一致)、`erosionMaxDepthM`、
-  `erosionMouthCells`、`maxSedimentKm`。侵食OFF時は全て0。
+  `erosionErodedVolumeKm3`/`erosionDepositedVolumeKm3`(削剥・純堆積の
+  フィールド体積、km^3)、`erosionDepositedGrossVolumeKm3`(総堆積)、
+  `sedimentConsolidatedVolumeKm3`/`sedimentConsolidatedCells`(固結)、
+  `sedimentConsolidationTransferredVolumeKm3`(隣接海セルへの移送)、
+  `depositionOutflowVolumeKm3`(遠洋流出)、
+  `depositionBypassVolumeKm3`/`depositionBypassCells`(バイパス)、
+  書き戻し量 `erosionSampleMeanErodedVolumeKm3` /
+  `erosionSampleMeanDepositedVolumeKm3`(セルごとに所有サンプル変化量の
+  平均×セル面積。重複所有を二重に数えない定義)と所有者なし分
+  `erosionWritebackNoOwner*`、`erosionMaxDepthM`、`erosionMouthCells`、
+  `maxSedimentKm`。侵食OFF時は全て0。
 - 堆積物付加(M4):`sedimentAccretedKm`/`sedimentAccretionLostKm`
   (沈み込む海洋サンプルの堆積物の30%のうち、上盤大陸サンプルへ
   実際に加わった分と、受け手なし・上限で失われた分。km合計)。

@@ -188,12 +188,30 @@ function stats(values: number[]): Record<string, number> {
   };
 }
 
+function sedimentElevationMPerKm(state: SimState): number {
+  const value = (
+    state.config as unknown as Record<string, unknown>
+  ).sedimentElevationMPerKm;
+  return typeof value === 'number' ? value : 500;
+}
+
 function analyseFinalState(state: SimState): Record<string, unknown> {
   const { grid, fields, work, config } = state;
+  const sedimentMPerKm = sedimentElevationMPerKm(state);
   const bins = [0, 0, 0, 0, 0, 0];
   const binEdges = [1, 3, 6, 10, 15];
   let oceanicAboveSeaDueSediment = 0;
   let oceanicAboveSea = 0;
+  let continentalSedimentOver2Km = 0;
+  let continentalSedimentOver5Km = 0;
+  const oceanicAboveSeaCause = {
+    sedimentOnly: 0,
+    volcanicOnly: 0,
+    bothNeeded: 0,
+    other: 0,
+  };
+  let volcanicIslandsOceanic = 0;
+  let volcanicIslandsOceanicVolcanicOnly = 0;
   let maxSedimentKm = 0;
   let maxSedimentCell = -1;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
@@ -205,10 +223,29 @@ function analyseFinalState(state: SimState): Record<string, unknown> {
       maxSedimentKm = sediment;
       maxSedimentCell = cell;
     }
+    if (
+      fields.crustType[cell] === CRUST_CONTINENTAL &&
+      sediment > 2
+    ) {
+      continentalSedimentOver2Km += 1;
+      if (sediment > 5) continentalSedimentOver5Km += 1;
+    }
     if (fields.crustType[cell] === CRUST_OCEANIC && fields.elevation[cell]! > 0) {
       oceanicAboveSea += 1;
-      if (fields.elevation[cell]! - 500 * sediment <= 0) {
+      const sedimentM = sedimentMPerKm * sediment;
+      const volcanicM = 1000 * fields.volcanic[cell]!;
+      const dueSediment = fields.elevation[cell]! - sedimentM <= 0;
+      const dueVolcanic = fields.elevation[cell]! - volcanicM <= 0;
+      if (dueSediment) {
         oceanicAboveSeaDueSediment += 1;
+      }
+      if (dueSediment && dueVolcanic) oceanicAboveSeaCause.bothNeeded += 1;
+      else if (dueSediment) oceanicAboveSeaCause.sedimentOnly += 1;
+      else if (dueVolcanic) oceanicAboveSeaCause.volcanicOnly += 1;
+      else oceanicAboveSeaCause.other += 1;
+      if (dueVolcanic) {
+        volcanicIslandsOceanic += 1;
+        if (!dueSediment) volcanicIslandsOceanicVolcanicOnly += 1;
       }
     }
   }
@@ -361,6 +398,11 @@ function analyseFinalState(state: SimState): Record<string, unknown> {
     thickSediment15Km: thick,
     oceanicCrustAboveSeaLevel: oceanicAboveSea,
     oceanicCrustAboveSeaLevelDueSediment: oceanicAboveSeaDueSediment,
+    oceanicCrustAboveSeaLevelCause: oceanicAboveSeaCause,
+    volcanicIslandsOceanic,
+    volcanicIslandsOceanicVolcanicOnly,
+    continentalSedimentOver2Km,
+    continentalSedimentOver5Km,
     farOceanicSeaCells1000Km: {
       count: farCount,
       meanSedimentKm: farCount > 0 ? farSum / farCount : 0,
@@ -372,14 +414,272 @@ function analyseFinalState(state: SimState): Record<string, unknown> {
   };
 }
 
+
+// --- Sediment provenance tracking (M4 final-fix diagnosis 1b) ---
+// Per-sample-slot history, observed after each step. Identity is
+// (slot, originTime, plate, local position); a slot reuse with a
+// different identity starts a new record. Categories for a
+// sample contributing sediment to a thick continental cell:
+//  (i) continentalized: accumulated sediment while oceanic and
+//      later became continental (island-arc threshold etc.)
+//  (ii) interpolation: created after step 0 already carrying
+//      most of its final sediment (gap/resample IDW creation)
+//  (iii) oceanic contributor: still oceanic at the end, but its
+//      sediment enters a continental field cell through the
+//      assign IDW (same-plate oceanic samples are not excluded)
+//  (iv) other: direct deposition/accretion while continental,
+//      initial samples, and everything else.
+interface Provenance {
+  active: Uint8Array;
+  origin: Float32Array;
+  plate: Int32Array;
+  local: Float32Array;
+  createdStep: Int32Array;
+  createdCrust: Uint8Array;
+  createdSediment: Float32Array;
+  continentalizedStep: Int32Array;
+  sedimentAtContinentalization: Float32Array;
+  incrementOceanic: Float64Array;
+  incrementContinental: Float64Array;
+  lastCrust: Uint8Array;
+  lastSediment: Float32Array;
+}
+
+function newProvenance(capacity: number): Provenance {
+  return {
+    active: new Uint8Array(capacity),
+    origin: new Float32Array(capacity),
+    plate: new Int32Array(capacity),
+    local: new Float32Array(capacity * 3),
+    createdStep: new Int32Array(capacity),
+    createdCrust: new Uint8Array(capacity),
+    createdSediment: new Float32Array(capacity),
+    continentalizedStep: new Int32Array(capacity).fill(-1),
+    sedimentAtContinentalization: new Float32Array(capacity),
+    incrementOceanic: new Float64Array(capacity),
+    incrementContinental: new Float64Array(capacity),
+    lastCrust: new Uint8Array(capacity),
+    lastSediment: new Float32Array(capacity),
+  };
+}
+
+function snapshotProvenance(
+  prov: Provenance,
+  state: SimState,
+  step: number,
+): void {
+  const { samples } = state;
+  for (let index = 0; index < samples.aliveCount; index += 1) {
+    const sample = samples.aliveList[index]!;
+    const crust = samples.crustType[sample]!;
+    const sediment = samples.sediment[sample]!;
+    const sameIdentity =
+      prov.active[sample] === 1 &&
+      prov.origin[sample] === samples.originTimeMyr[sample]! &&
+      prov.plate[sample] === samples.plate[sample]! &&
+      Math.abs(prov.local[sample * 3]! - samples.local[sample * 3]!) < 1e-7 &&
+      Math.abs(
+        prov.local[sample * 3 + 1]! - samples.local[sample * 3 + 1]!,
+      ) < 1e-7 &&
+      Math.abs(
+        prov.local[sample * 3 + 2]! - samples.local[sample * 3 + 2]!,
+      ) < 1e-7;
+    if (!sameIdentity) {
+      prov.active[sample] = 1;
+      prov.origin[sample] = samples.originTimeMyr[sample]!;
+      prov.plate[sample] = samples.plate[sample]!;
+      prov.local[sample * 3] = samples.local[sample * 3]!;
+      prov.local[sample * 3 + 1] = samples.local[sample * 3 + 1]!;
+      prov.local[sample * 3 + 2] = samples.local[sample * 3 + 2]!;
+      prov.createdStep[sample] = step;
+      prov.createdCrust[sample] = crust;
+      prov.createdSediment[sample] = sediment;
+      prov.continentalizedStep[sample] = -1;
+      prov.sedimentAtContinentalization[sample] = 0;
+      prov.incrementOceanic[sample] = 0;
+      prov.incrementContinental[sample] = 0;
+    } else {
+      if (
+        prov.lastCrust[sample] === CRUST_OCEANIC &&
+        crust === CRUST_CONTINENTAL &&
+        prov.continentalizedStep[sample]! < 0
+      ) {
+        prov.continentalizedStep[sample] = step;
+        prov.sedimentAtContinentalization[sample] = sediment;
+      }
+      const delta = sediment - prov.lastSediment[sample]!;
+      if (delta > 0) {
+        if (crust === CRUST_OCEANIC) {
+          prov.incrementOceanic[sample] =
+            prov.incrementOceanic[sample]! + delta;
+        } else {
+          prov.incrementContinental[sample] =
+            prov.incrementContinental[sample]! + delta;
+        }
+      }
+    }
+    prov.lastCrust[sample] = crust;
+    prov.lastSediment[sample] = sediment;
+  }
+}
+
+function provenanceCategory(
+  prov: Provenance,
+  state: SimState,
+  sample: number,
+): string {
+  const { samples } = state;
+  const finalSediment = samples.sediment[sample]!;
+  if (samples.crustType[sample] === CRUST_OCEANIC) {
+    return 'iii_oceanicContributor';
+  }
+  if (
+    prov.continentalizedStep[sample]! > 0 &&
+    (prov.sedimentAtContinentalization[sample]! >=
+      Math.max(1, 0.5 * finalSediment) ||
+      (prov.incrementOceanic[sample]! > 0 &&
+        prov.incrementOceanic[sample]! >=
+          prov.incrementContinental[sample]!))
+  ) {
+    return 'i_continentalized';
+  }
+  if (
+    prov.createdStep[sample]! > 0 &&
+    prov.createdSediment[sample]! >= Math.max(1, 0.5 * finalSediment)
+  ) {
+    return 'ii_interpolationCreation';
+  }
+  return 'iv_other';
+}
+
+function classifyThickContinentalSediment(
+  prov: Provenance,
+  state: SimState,
+): Record<string, unknown> {
+  const { grid, fields, samples, config } = state;
+  const categories = [
+    'i_continentalized',
+    'ii_interpolationCreation',
+    'iii_oceanicContributor',
+    'iv_other',
+  ];
+  const contributionByCategory: Record<string, number> = {};
+  const contributorSamplesByCategory: Record<string, number> = {};
+  const dominantCellsByCategory: Record<string, number> = {};
+  for (const category of categories) {
+    contributionByCategory[category] = 0;
+    contributorSamplesByCategory[category] = 0;
+    dominantCellsByCategory[category] = 0;
+  }
+  const searchRadius =
+    config.searchRadiusFactor * grid.meanSpacing;
+  const searchRadiusSq = searchRadius * searchRadius;
+  const idwEpsilon =
+    config.idwEpsilonSpacingSquaredFactor *
+    grid.meanSpacing *
+    grid.meanSpacing;
+  let thickCells = 0;
+  let cellsWithoutContributor = 0;
+  const examples: Record<string, unknown>[] = [];
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (
+      fields.crustType[cell] !== CRUST_CONTINENTAL ||
+      fields.sediment[cell]! <= 5
+    ) {
+      continue;
+    }
+    thickCells += 1;
+    const cellContribution: Record<string, number> = {};
+    for (const category of categories) cellContribution[category] = 0;
+    let contributors = 0;
+    for (let index = 0; index < samples.aliveCount; index += 1) {
+      const sample = samples.aliveList[index]!;
+      if (samples.plate[sample] !== fields.plateId[cell]!) continue;
+      if (samples.sediment[sample]! <= 0) continue;
+      const dx =
+        samples.world[sample * 3]! - grid.positions[cell * 3]!;
+      const dy =
+        samples.world[sample * 3 + 1]! - grid.positions[cell * 3 + 1]!;
+      const dz =
+        samples.world[sample * 3 + 2]! - grid.positions[cell * 3 + 2]!;
+      const distSq = dx * dx + dy * dy + dz * dz;
+      if (distSq > searchRadiusSq) continue;
+      const weight = 1 / (distSq + idwEpsilon);
+      const contribution = weight * samples.sediment[sample]!;
+      const category = provenanceCategory(prov, state, sample);
+      cellContribution[category] =
+        cellContribution[category]! + contribution;
+      contributionByCategory[category] =
+        contributionByCategory[category]! + contribution;
+      contributorSamplesByCategory[category] =
+        contributorSamplesByCategory[category]! + 1;
+      contributors += 1;
+    }
+    if (contributors === 0) {
+      cellsWithoutContributor += 1;
+      continue;
+    }
+    let dominant = categories[0]!;
+    for (const category of categories) {
+      if (cellContribution[category]! > cellContribution[dominant]!) {
+        dominant = category;
+      }
+    }
+    dominantCellsByCategory[dominant] =
+      dominantCellsByCategory[dominant]! + 1;
+    if (examples.length < 10) {
+      examples.push({
+        cell,
+        fieldSedimentKm: fields.sediment[cell]!,
+        elevationM: fields.elevation[cell]!,
+        dominantCategory: dominant,
+        contributionByCategory: cellContribution,
+      });
+    }
+  }
+  const totalContribution = categories.reduce(
+    (sum, category) => sum + contributionByCategory[category]!,
+    0,
+  );
+  const contributionShare: Record<string, number> = {};
+  for (const category of categories) {
+    contributionShare[category] =
+      totalContribution > 0
+        ? contributionByCategory[category]! / totalContribution
+        : 0;
+  }
+  return {
+    thickContinentalCellsOver5Km: thickCells,
+    cellsWithoutContributor,
+    dominantCellsByCategory,
+    contributorSamplesByCategory,
+    contributionShare,
+    examples,
+  };
+}
+
 function runWorld(n: number, seed: number): Record<string, unknown> {
   const state = makeWorld(n, seed);
   const { grid, fields, work } = state;
   const topCandidates: TopCell[] = [];
   const erosionWriteback = newWriteback();
   const depositionWriteback = newWriteback();
+  const erosionWritebackMean = newWriteback();
+  const depositionWritebackMean = newWriteback();
   const bypassVolumes: number[] = [];
   const bypassCellCounts: number[] = [];
+  const balance = {
+    erodedKm3: 0,
+    depositedKm3: 0,
+    depositedGrossKm3: 0,
+    consolidatedKm3: 0,
+    consolidationTransferredKm3: 0,
+    outflowKm3: 0,
+    bypassKm3: 0,
+  };
+  const provenance =
+    n === 6 ? newProvenance(state.samples.capacity) : null;
+  if (provenance !== null) snapshotProvenance(provenance, state, 0);
   for (let step = 1; step <= STEPS; step += 1) {
     stepSimulation(state);
     const d = state.diagnostics;
@@ -399,6 +699,31 @@ function runWorld(n: number, seed: number): Record<string, unknown> {
     );
     bypassVolumes.push(d.depositionBypassVolumeKm3);
     bypassCellCounts.push(d.depositionBypassCells);
+    addWriteback(
+      erosionWritebackMean,
+      step,
+      d.erosionErodedVolumeKm3,
+      d.erosionSampleMeanErodedVolumeKm3,
+      d.erosionWritebackNoOwnerErodedVolumeKm3,
+    );
+    addWriteback(
+      depositionWritebackMean,
+      step,
+      d.erosionDepositedVolumeKm3,
+      d.erosionSampleMeanDepositedVolumeKm3,
+      d.erosionWritebackNoOwnerDepositedVolumeKm3,
+    );
+    const extra = d as unknown as Record<string, number>;
+    balance.erodedKm3 += d.erosionErodedVolumeKm3;
+    balance.depositedKm3 += d.erosionDepositedVolumeKm3;
+    balance.depositedGrossKm3 +=
+      extra.erosionDepositedGrossVolumeKm3 ?? d.erosionDepositedVolumeKm3;
+    balance.consolidatedKm3 += extra.sedimentConsolidatedVolumeKm3 ?? 0;
+    balance.consolidationTransferredKm3 +=
+      extra.sedimentConsolidationTransferredVolumeKm3 ?? 0;
+    balance.outflowKm3 += extra.sedimentOutflowVolumeKm3 ?? 0;
+    balance.bypassKm3 += d.depositionBypassVolumeKm3;
+    if (provenance !== null) snapshotProvenance(provenance, state, step);
     // Keep each step's 10 highest cells; the overall top 10
     // cell-step observations are selected at the end.
     const stepTop: number[] = [];
@@ -415,7 +740,7 @@ function runWorld(n: number, seed: number): Record<string, unknown> {
     for (const cell of stepTop) {
       const eBaseM = work.elevationBase[cell]!;
       const volcanicM = 1000 * fields.volcanic[cell]!;
-      const sedimentM = 500 * fields.sediment[cell]!;
+      const sedimentM = sedimentElevationMPerKm(state) * fields.sediment[cell]!;
       topCandidates.push({
         step,
         cell,
@@ -444,7 +769,17 @@ function runWorld(n: number, seed: number): Record<string, unknown> {
     steps: STEPS,
     top10ElevationCellSteps: topCandidates.slice(0, 10),
     finalState: analyseFinalState(state),
-    writeback: { erosion: erosionWriteback, deposition: depositionWriteback },
+    writeback: {
+      erosion: erosionWriteback,
+      deposition: depositionWriteback,
+      erosionMeanPerCell: erosionWritebackMean,
+      depositionMeanPerCell: depositionWritebackMean,
+    },
+    balance,
+    sedimentProvenanceThickContinental:
+      provenance !== null
+        ? classifyThickContinentalSediment(provenance, state)
+        : null,
     bypassPerStep: {
       volumeKm3: stats(bypassVolumes),
       receiverCells: stats(bypassCellCounts),
@@ -580,12 +915,18 @@ function stationaryHotspot(): Record<string, unknown> {
       });
     }
   }
-  const a = Math.exp(-1 / 15);
+  const a = Math.exp(-1 / state.config.volcanicDecayTauMyr);
+  const rate = state.config.hotspotVolcanicRateKmPerMyr;
   return {
     dtMyr: 1,
     strength: 1,
-    analyticUncappedFixedPointKm: (0.4 * a) / (1 - a),
-    cappedSteadyStateKm: 5 * a,
+    rateKmPerMyr: rate,
+    capKm: state.config.hotspotVolcanicMaxKm,
+    decayTauMyr: state.config.volcanicDecayTauMyr,
+    sigmaKm: state.config.hotspotGaussianSigmaKm,
+    radiusKm: state.config.hotspotRadiusKm,
+    analyticUncappedFixedPointKm: (rate * a) / (1 - a),
+    cappedSteadyStateKm: state.config.hotspotVolcanicMaxKm * a,
     trajectory,
   };
 }
@@ -608,7 +949,7 @@ function passageHotspot(speedCmYr: number): Record<string, unknown> {
   const z = probe.samples.world[2]!;
   const lat = Math.asin(Math.max(-1, Math.min(1, z)));
   const lon = Math.atan2(y, x);
-  const aheadRad = 300 / (RADIUS_KM * Math.cos(lat));
+  const aheadRad = 600 / (RADIUS_KM * Math.cos(lat));
   const hotspotLon = lon + aheadRad;
   const hotspotPosition: [number, number, number] = [
     Math.cos(lat) * Math.cos(hotspotLon),
@@ -626,7 +967,7 @@ function passageHotspot(speedCmYr: number): Record<string, unknown> {
     },
     1,
   );
-  const totalMyr = 700 / speedKmMyr;
+  const totalMyr = 1400 / speedKmMyr;
   const steps = Math.ceil(totalMyr / 0.1);
   let peakKm = 0;
   let peakStep = 0;
@@ -644,7 +985,11 @@ function passageHotspot(speedCmYr: number): Record<string, unknown> {
       peakDistanceKm = RADIUS_KM * Math.sqrt(Math.max(0, 2 - 2 * dot));
     }
   }
-  const analyticKm = (0.4 * Math.sqrt(Math.PI) * 50) / speedKmMyr;
+  const analyticKm =
+    (state.config.hotspotVolcanicRateKmPerMyr *
+      Math.sqrt(Math.PI) *
+      state.config.hotspotGaussianSigmaKm) /
+    speedKmMyr;
   return {
     speedCmYr,
     speedKmMyr,

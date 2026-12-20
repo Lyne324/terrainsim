@@ -215,7 +215,7 @@ describe('hotspots (6.7)', () => {
 });
 
 describe('volcano process (6.7)', () => {
-  it('adds Gaussian hotspot body within 100 km, then decays', () => {
+  it('adds Gaussian hotspot body within 112.5 km, then decays', () => {
     const grid = createSphereGrid(3);
     const centre: [number, number, number] = [
       grid.positions[0]!,
@@ -229,16 +229,19 @@ describe('volcano process (6.7)', () => {
       1,
     );
     applyVolcano(state);
-    // Sample 0 sits at the hotspot: 0.4 * 1 * exp(0) * 1 Myr,
-    // then decay exp(-1/15). Neighbouring samples are ~900 km
-    // away at n=3, outside the 100 km reach.
-    // 3-decimal precision: the sample world position is Float32,
-    // so its distance to the normalised hotspot is not exactly 0.
-    const expected = 0.4 * Math.exp(-1 / 15);
-    expect(state.samples.volcanic[0]!).toBeCloseTo(expected, 3);
-    expect(state.fields.volcanic[0]!).toBeCloseTo(expected, 3);
-    expect(state.diagnostics.hotspotVolcanicAddedKm).toBeCloseTo(0.4, 3);
-    expect(state.diagnostics.maxVolcanicKm).toBeCloseTo(expected, 3);
+    // Sample 0 sits at the hotspot: 4.0 * 1 * exp(0) * 1 Myr,
+    // then decay exp(-1/30) (M4 final-fix coefficients).
+    // Neighbouring samples are ~900 km away at n=3, outside the
+    // 112.5 km (1.5 sigma) reach.
+    // 2-decimal precision: the sample world position is Float32,
+    // so its distance to the normalised hotspot is not exactly 0
+    // (at rate 4.0 the Gaussian falloff over that offset is
+    // ~0.002 km).
+    const expected = 4.0 * Math.exp(-1 / 30);
+    expect(state.samples.volcanic[0]!).toBeCloseTo(expected, 2);
+    expect(state.fields.volcanic[0]!).toBeCloseTo(expected, 2);
+    expect(state.diagnostics.hotspotVolcanicAddedKm).toBeCloseTo(4.0, 2);
+    expect(state.diagnostics.maxVolcanicKm).toBeCloseTo(expected, 2);
     let others = 0;
     for (let index = 1; index < state.samples.aliveCount; index += 1) {
       others = Math.max(
@@ -249,7 +252,7 @@ describe('volcano process (6.7)', () => {
     expect(others).toBe(0);
   });
 
-  it('caps hotspot bodies at 5 km and decays existing bodies', () => {
+  it('caps hotspot bodies at 9 km and decays existing bodies', () => {
     const grid = createSphereGrid(3);
     const centre: [number, number, number] = [
       grid.positions[0]!,
@@ -262,12 +265,12 @@ describe('volcano process (6.7)', () => {
       { dtMyr: 1, hotspots: [{ position: centre, strength: 1.5 }] },
       1,
     );
-    state.samples.volcanic[0] = 4.9;
-    state.fields.volcanic[0] = 4.9;
+    state.samples.volcanic[0] = 8.9;
+    state.fields.volcanic[0] = 8.9;
     applyVolcano(state);
-    // Addition 0.4 * 1.5 = 0.6 would reach 5.5; capped at 5,
+    // Addition 4.0 * 1.5 = 6.0 would reach 14.9; capped at 9,
     // then decayed. Only 0.1 km was actually applied.
-    expect(state.samples.volcanic[0]!).toBeCloseTo(5 * Math.exp(-1 / 15), 6);
+    expect(state.samples.volcanic[0]!).toBeCloseTo(9 * Math.exp(-1 / 30), 6);
     expect(state.diagnostics.hotspotVolcanicAddedKm).toBeCloseTo(0.1, 6);
 
     const decayOnly = createSimState(
@@ -279,7 +282,7 @@ describe('volcano process (6.7)', () => {
     decayOnly.samples.volcanic[0] = 2;
     applyVolcano(decayOnly);
     expect(decayOnly.samples.volcanic[0]!).toBeCloseTo(
-      2 * Math.exp(-1 / 15),
+      2 * Math.exp(-1 / 30),
       6,
     );
   });
@@ -394,7 +397,7 @@ describe('volcano process (6.7)', () => {
     // additions are absent on a single plate, erosion and
     // resample are off) and accumulates an addition-weighted
     // mean formation time per sample.
-    const decayFactor = Math.exp(-0.5 / 15);
+    const decayFactor = Math.exp(-0.5 / 30);
     const capacity = state.samples.volcanic.length;
     const previousVolcanic = new Float64Array(capacity);
     const additionWeight = new Float64Array(capacity);
@@ -479,9 +482,9 @@ describe('volcano process (6.7)', () => {
 
   it('stationary hotspot saturates at the cap, below the uncapped fixed point', () => {
     // Recurrence at the centre (dt = 1 Myr, strength 1):
-    // v <- min(5, v + 0.4) * a with a = exp(-1/15). The
-    // uncapped fixed point 0.4a/(1-a) ~= 5.80 km exceeds the
-    // 5 km cap, so the body saturates at 5a after each step.
+    // v <- min(9, v + 4.0) * a with a = exp(-1/30). The
+    // uncapped fixed point 4a/(1-a) ~= 118 km far exceeds the
+    // 9 km cap, so the body saturates at 9a after each step.
     const grid = createSphereGrid(3);
     const centre: [number, number, number] = [
       grid.positions[0]!,
@@ -502,20 +505,22 @@ describe('volcano process (6.7)', () => {
     for (let step = 0; step < 50; step += 1) {
       stepSimulation(state);
     }
-    const a = Math.exp(-1 / 15);
-    expect((0.4 * a) / (1 - a)).toBeGreaterThan(5);
-    expect(state.samples.volcanic[0]!).toBeCloseTo(5 * a, 3);
+    const a = Math.exp(-1 / 30);
+    expect((4.0 * a) / (1 - a)).toBeGreaterThan(9);
+    expect(state.samples.volcanic[0]!).toBeCloseTo(9 * a, 3);
   }, 60_000);
 
   it.each([1, 10])(
-    'hotspot passage peak at %i cm/yr is below the no-decay integral',
+    'hotspot passage peak at %i cm/yr matches the final-fix band',
     (speedCmYr) => {
       // A tracked sample passes through the hotspot centre
       // (hotspot placed on its trajectory). The no-decay
-      // analytic integral is 0.4 * sqrt(pi) * 50 km / v with
-      // v in km/Myr (1 cm/yr = 10 km/Myr); decay during the
-      // passage and the 100 km reach cutoff make the measured
-      // peak smaller, more so at low speed.
+      // analytic integral is 4.0 * sqrt(pi) * 75 km / v with
+      // v in km/Myr (1 cm/yr = 10 km/Myr). At 10 cm/yr the
+      // measured peak must land in the 4-6 km acceptance band
+      // (decay and the 112.5 km cutoff keep it below the
+      // integral); at 1 cm/yr the passage is slow enough that
+      // the body saturates near the 9 km cap instead.
       const grid = createSphereGrid(3);
       const speedKmMyr = speedCmYr * 10;
       const omegaMagnitude = speedKmMyr / RADIUS_KM;
@@ -568,9 +573,15 @@ describe('volcano process (6.7)', () => {
         stepSimulation(state);
         peakKm = Math.max(peakKm, state.samples.volcanic[0]!);
       }
-      const analyticKm = (0.4 * Math.sqrt(Math.PI) * 50) / speedKmMyr;
-      expect(peakKm).toBeGreaterThan(0.5 * analyticKm);
+      const analyticKm = (4.0 * Math.sqrt(Math.PI) * 75) / speedKmMyr;
       expect(peakKm).toBeLessThan(analyticKm);
+      if (speedCmYr === 10) {
+        expect(peakKm).toBeGreaterThanOrEqual(4);
+        expect(peakKm).toBeLessThanOrEqual(6);
+      } else {
+        expect(peakKm).toBeGreaterThan(8);
+        expect(peakKm).toBeLessThanOrEqual(9);
+      }
       void omegaMagnitude;
     },
     120_000,
