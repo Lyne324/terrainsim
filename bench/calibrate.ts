@@ -1,25 +1,31 @@
-// M5 stage (2) calibration (spec 5.6a): on the reference
-// configuration, evaluate omega_eq at t = 0 with kappa = 1 and
-// scale kappa so the fastest plate's equilibrium maximum
-// surface speed is 10 cm/yr (omega_eq is proportional to
-// kappa). Then check the continent-carrying plates
-// (continental area fraction >= 35%) against 1-3 cm/yr,
-// sweeping the continental resistance mu slope over 1..6 if
-// needed, and run the chosen combination for 100 steps.
-// Also compares raw vs smoothed segment normals for the
-// torque at t = 0, and (with --diagnostics) tabulates torque
-// by kind, resistance magnitude and flagged convergent
-// segment counts every 100 steps for the reference layout and
-// a random seed-1 world, to identify why speeds decay.
-// Usage:
-//   npx tsx bench/calibrate.ts [--n 6] [--seed 1] [--diagnostics]
+// M5 stage (2)/(2b) calibration (spec 5.6a) on the reference
+// configuration (n=6, seed 1 by default).
+//
+// Stage (2b) flow:
+// 1. Before/after continent-snap diagnostics at t = 0:
+//    (a) each continent's area split across plates,
+//    (b) continental-continental convergent segment counts
+//        per plate pair,
+//    (c) collision-resistance torque contribution per pair.
+// 2. Coefficient search over C_rp x C_cr x mu slope. For each
+//    combination kappa is chosen to minimise the target-speed
+//    metric at t = 0 (omega_eq is proportional to kappa):
+//    mean over plates of (log(speed / geometric centre of the
+//    target range))^2, with the term 0 inside the range.
+//    The top 3 combinations are then run at alpha = 1 for 50
+//    steps and re-scored on the actual speeds; the best is
+//    adopted (reflect it in defaults manually).
+// 3. Speed table of the adopted combination at
+//    t = 0, 20, 50, 100, 200, 300 steps.
+//
+// Usage: npx tsx bench/calibrate.ts [--n 6] [--seed 1]
 
 import { createSphereGrid } from '../src/core/grid.ts';
 import {
-  DEFAULT_INITIAL_GENERATION_CONFIG,
+  REFERENCE_CONTINENT_NAMES,
   REFERENCE_PLATES,
-  generateInitialState,
   generateReferenceInitialState,
+  referenceContinentIndex,
   referenceProcessConfig,
 } from '../src/core/init/index.ts';
 import {
@@ -29,26 +35,34 @@ import {
   createSimState,
   stepSimulation,
   type SimState,
+  type SimulationProcessConfig,
 } from '../src/core/sim.ts';
 
-const TARGET_FASTEST_CM_YR = 10;
-const CONTINENT_SPEED_RANGE: readonly [number, number] = [1, 3];
-const CONTINENT_FRACTION_THRESHOLD = 0.35;
+/** Target speed ranges, cm/yr (rough terrestrial values). */
+const TARGET_RANGES: readonly (readonly [number, number])[] = [
+  [6, 9], // Pacific
+  [1, 2.5], // North America
+  [1.5, 3], // South America
+  [0.5, 2], // Eurasia
+  [1, 3], // Africa
+  [5, 7], // India-Australia
+  [0.5, 1.5], // Antarctica
+  [5, 8], // Nazca
+];
+
+const SEARCH_RIDGE_PUSH = [0.2, 0.4, 0.6, 0.8, 1.0];
+const SEARCH_COLLISION = [0.1, 0.25, 0.5];
+const SEARCH_MU_SLOPE = [1, 2, 3];
 
 interface Options {
   n: number;
   seed: number;
-  diagnostics: boolean;
 }
 
 function readOptions(args: string[]): Options {
-  const options: Options = { n: 6, seed: 1, diagnostics: false };
+  const options: Options = { n: 6, seed: 1 };
   for (let index = 0; index < args.length; index += 1) {
     const key = args[index]!;
-    if (key === '--diagnostics') {
-      options.diagnostics = true;
-      continue;
-    }
     const value = args[index + 1];
     if (value === undefined) throw new Error(`Missing value for ${key}`);
     if (key === '--n') options.n = Number(value);
@@ -62,348 +76,421 @@ function readOptions(args: string[]): Options {
   return options;
 }
 
-function omegaSpeedCmYr(
-  values: Float64Array,
-  plate: number,
-  radiusKm: number,
-): number {
-  const offset = plate * 3;
-  return (
-    (Math.hypot(values[offset]!, values[offset + 1]!, values[offset + 2]!) *
-      radiusKm) /
-    10
-  );
-}
-
-function plateSpeeds(state: SimState): number[] {
-  return Array.from({ length: state.plates.count }, (_, plate) =>
-    omegaSpeedCmYr(state.plates.omega, plate, state.config.radiusKm),
-  );
-}
-
-function equilibriumSpeeds(state: SimState): number[] {
-  return Array.from({ length: state.plates.count }, (_, plate) =>
-    omegaSpeedCmYr(state.work.plateOmegaEq, plate, state.config.radiusKm),
-  );
-}
-
-function continentalFractions(state: SimState): number[] {
-  const areas = new Float64Array(state.plates.count);
-  const continental = new Float64Array(state.plates.count);
-  for (let cell = 0; cell < state.grid.cellCount; cell += 1) {
-    const plate = state.fields.plateId[cell]!;
-    if (plate >= state.plates.count) continue;
-    areas[plate] = areas[plate]! + state.grid.areas[cell]!;
-    if (state.fields.crustType[cell] === 1) {
-      continental[plate] = continental[plate]! + state.grid.areas[cell]!;
-    }
-  }
-  return Array.from({ length: state.plates.count }, (_, plate) =>
-    areas[plate]! > 0 ? continental[plate]! / areas[plate]! : 0,
-  );
-}
-
 function formatRow(cells: (string | number)[]): string {
   return `| ${cells.join(' | ')} |`;
 }
 
-interface Calibration {
-  slope: number;
-  kappa: number;
-  equilibriumAtKappa: number[];
-  score: number;
-}
-
-function calibrate(state: SimState, continentCarrying: boolean[]): Calibration {
-  const rows: Calibration[] = [];
-  for (let slope = 1; slope <= 6.001; slope += 0.25) {
-    state.config.resistanceMuContinentalThicknessCoefficient = slope;
-    state.config.forceBalanceKappa = 1;
-    computeForces(state);
-    const eqAtOne = equilibriumSpeeds(state);
-    const kappa = TARGET_FASTEST_CM_YR / Math.max(...eqAtOne);
-    const eq = eqAtOne.map((speed) => speed * kappa);
-    // Penalty: log-distance outside 1-3 cm/yr for
-    // continent-carrying plates, plus a small pull toward
-    // 2 cm/yr so ties prefer centred speeds.
-    let score = 0;
-    eq.forEach((speed, plate) => {
-      if (!continentCarrying[plate]) return;
-      const [low, high] = CONTINENT_SPEED_RANGE;
-      if (speed < low) score += Math.log(low / speed);
-      else if (speed > high) score += Math.log(speed / high);
-      score += 0.1 * Math.abs(Math.log(speed / 2));
-    });
-    rows.push({ slope, kappa, equilibriumAtKappa: eq, score });
-  }
-  console.log('## mu slope sweep (t = 0, kappa scaled to fastest = 10)');
-  console.log(
-    formatRow(['slope', 'kappa', 'continent-carrying eq speeds', 'score']),
-  );
-  console.log(formatRow(['---:', '---:', '---', '---:']));
-  for (const row of rows) {
-    const speeds = row.equilibriumAtKappa
-      .filter((_, plate) => continentCarrying[plate])
-      .map((speed) => speed.toFixed(2))
-      .join(', ');
-    console.log(
-      formatRow([
-        row.slope.toFixed(2),
-        row.kappa.toFixed(2),
-        speeds,
-        row.score.toFixed(3),
-      ]),
-    );
-  }
-  return rows.reduce((best, row) => (row.score < best.score ? row : best));
-}
-
-function compareNormals(state: SimState): void {
-  // Forces use the smoothed normals; temporarily substitute the
-  // raw normals to measure the difference.
-  const savedSmoothed = Float32Array.from(state.work.segmentSmoothedNormal);
-  state.work.segmentSmoothedNormal.set(state.work.segmentNormal);
-  computeForces(state);
-  const rawTorque = Float64Array.from(state.work.plateTorqueDrive);
-  const rawEq = equilibriumSpeeds(state);
-  state.work.segmentSmoothedNormal.set(savedSmoothed);
-  computeForces(state);
-  const smoothedEq = equilibriumSpeeds(state);
-  console.log('## Raw vs smoothed segment normal (t = 0 torque)');
-  console.log(
-    formatRow([
-      'plate',
-      '|tau raw|',
-      '|tau smoothed|',
-      'rel. diff',
-      'eq raw',
-      'eq smoothed',
-    ]),
-  );
-  console.log(formatRow(['---', '---:', '---:', '---:', '---:', '---:']));
-  let maxRelative = 0;
-  for (let plate = 0; plate < state.plates.count; plate += 1) {
+function omegaSpeeds(values: Float64Array, state: SimState): number[] {
+  return Array.from({ length: state.plates.count }, (_, plate) => {
     const offset = plate * 3;
-    const raw = Math.hypot(
-      rawTorque[offset]!,
-      rawTorque[offset + 1]!,
-      rawTorque[offset + 2]!,
+    return (
+      (Math.hypot(values[offset]!, values[offset + 1]!, values[offset + 2]!) *
+        state.config.radiusKm) /
+      state.config.kmPerMyrPerCmYr
     );
-    const smoothed = Math.hypot(
-      state.work.plateTorqueDrive[offset]!,
-      state.work.plateTorqueDrive[offset + 1]!,
-      state.work.plateTorqueDrive[offset + 2]!,
-    );
-    const difference = Math.hypot(
-      state.work.plateTorqueDrive[offset]! - rawTorque[offset]!,
-      state.work.plateTorqueDrive[offset + 1]! - rawTorque[offset + 1]!,
-      state.work.plateTorqueDrive[offset + 2]! - rawTorque[offset + 2]!,
-    );
-    const relative = raw > 0 ? difference / raw : 0;
-    maxRelative = Math.max(maxRelative, relative);
-    console.log(
-      formatRow([
-        REFERENCE_PLATES[plate]?.name ?? `P${plate}`,
-        raw.toExponential(3),
-        smoothed.toExponential(3),
-        `${(relative * 100).toFixed(1)}%`,
-        rawEq[plate]!.toFixed(3),
-        smoothedEq[plate]!.toFixed(3),
-      ]),
-    );
-  }
-  console.log(
-    `max relative torque difference: ${(maxRelative * 100).toFixed(1)}%`,
-  );
-  computeForces(state);
+  });
 }
 
-function flaggedPairCounts(state: SimState): Map<string, number> {
-  const counts = new Map<string, number>();
-  const capacity = state.plates.capacity;
+function plateSpeeds(state: SimState): number[] {
+  return omegaSpeeds(state.plates.omega, state);
+}
+
+function equilibriumSpeeds(state: SimState): number[] {
+  return omegaSpeeds(state.work.plateOmegaEq, state);
+}
+
+/** Target metric: mean squared log error, 0 inside the range. */
+function targetMetric(speeds: readonly number[]): number {
+  let sum = 0;
+  speeds.forEach((speed, plate) => {
+    const [low, high] = TARGET_RANGES[plate]!;
+    if (speed >= low && speed <= high) return;
+    const centre = Math.sqrt(low * high);
+    const error = Math.log(Math.max(speed, 1e-9) / centre);
+    sum += error * error;
+  });
+  return sum / speeds.length;
+}
+
+function targetHits(speeds: readonly number[]): number {
+  return speeds.filter((speed, plate) => {
+    const [low, high] = TARGET_RANGES[plate]!;
+    return speed >= low && speed <= high;
+  }).length;
+}
+
+/** Kappa minimising the metric for equilibrium speeds at kappa=1. */
+function optimalKappa(speedsAtKappaOne: readonly number[]): {
+  kappa: number;
+  metric: number;
+} {
+  // Metric is convex in log(kappa); ternary search.
+  let low = Math.log(0.01);
+  let high = Math.log(1000);
+  const metricAt = (logKappa: number): number =>
+    targetMetric(speedsAtKappaOne.map((speed) => speed * Math.exp(logKappa)));
+  for (let iteration = 0; iteration < 100; iteration += 1) {
+    const third = (high - low) / 3;
+    if (metricAt(low + third) < metricAt(high - third)) {
+      high -= third;
+    } else {
+      low += third;
+    }
+  }
+  const kappa = Math.exp((low + high) / 2);
+  return { kappa, metric: metricAt(Math.log(kappa)) };
+}
+
+function referenceState(
+  grid: ReturnType<typeof createSphereGrid>,
+  seed: number,
+  continentSnap: boolean,
+  process: Partial<SimulationProcessConfig>,
+): SimState {
+  const initial = generateReferenceInitialState(grid, seed, continentSnap);
+  return createSimState(
+    initial,
+    grid,
+    { ...referenceProcessConfig(), ...process },
+    seed,
+  );
+}
+
+function snapDiagnostics(
+  grid: ReturnType<typeof createSphereGrid>,
+  seed: number,
+  continentSnap: boolean,
+): void {
+  // Stage (2) coefficients, fixed for the before/after
+  // comparison regardless of the adopted defaults.
+  const state = referenceState(grid, seed, continentSnap, {
+    forceBalanceKappa: 18.48,
+    ridgePushCoefficient: 0.2,
+    collisionResistanceCoefficient: 0.5,
+    resistanceMuContinentalThicknessCoefficient: 1,
+  });
+  computeForces(state);
+  const label = continentSnap ? 'after snap' : 'before snap';
+  console.log(`## Continent snap diagnostics (${label}, t = 0)`);
+
+  // (a) Continent area split across plates.
+  const membership = referenceContinentIndex(grid, state.fields.crustType);
+  const split = REFERENCE_CONTINENT_NAMES.map(
+    () => new Float64Array(state.plates.count),
+  );
+  const continentArea = new Float64Array(REFERENCE_CONTINENT_NAMES.length);
+  const plateArea = new Float64Array(state.plates.count);
+  const plateContinental = new Float64Array(state.plates.count);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const plate = state.fields.plateId[cell]!;
+    plateArea[plate] = plateArea[plate]! + grid.areas[cell]!;
+    const continent = membership[cell]!;
+    if (continent >= 0) {
+      split[continent]![plate] = split[continent]![plate]! + grid.areas[cell]!;
+      continentArea[continent] = continentArea[continent]! + grid.areas[cell]!;
+      plateContinental[plate] = plateContinental[plate]! + grid.areas[cell]!;
+    }
+  }
+  console.log('### (a) continent area by plate (% of the continent)');
+  console.log(
+    formatRow(['continent', ...REFERENCE_PLATES.map((plate) => plate.name)]),
+  );
+  console.log(formatRow(['---', ...REFERENCE_PLATES.map(() => '---:')]));
+  REFERENCE_CONTINENT_NAMES.forEach((name, continent) => {
+    console.log(
+      formatRow([
+        name,
+        ...REFERENCE_PLATES.map((_, plate) => {
+          const fraction =
+            split[continent]![plate]! / continentArea[continent]!;
+          return fraction < 0.001 ? '-' : `${(fraction * 100).toFixed(1)}%`;
+        }),
+      ]),
+    );
+  });
+  console.log(
+    `continental area fraction by plate: ${REFERENCE_PLATES.map(
+      (plate, index) =>
+        `${plate.name} ${((plateContinental[index]! / plateArea[index]!) * 100).toFixed(1)}%`,
+    ).join(', ')}`,
+  );
+
+  // (b)+(c) Continental-continental convergent segments and
+  // their collision torque, per unordered plate pair.
+  interface PairStats {
+    segments: number;
+    torque: Map<number, [number, number, number]>;
+  }
+  const pairs = new Map<string, PairStats>();
+  const segmentLengthKm = grid.meanSpacing * state.config.radiusKm;
   for (let segment = 0; segment < state.work.segmentCount; segment += 1) {
     if (state.work.segmentType[segment] !== BOUNDARY_CONVERGENT) continue;
     if (
-      state.work.segmentKind[segment] === CONVERGENCE_CONTINENTAL_CONTINENTAL
+      state.work.segmentKind[segment] !== CONVERGENCE_CONTINENTAL_CONTINENTAL
     ) {
       continue;
     }
-    const subducting = state.work.segmentSubductingPlate[segment]!;
-    const upper = state.work.segmentUpperPlate[segment]!;
-    if (subducting < 0 || upper < 0) continue;
-    if (state.subductionFlags[subducting * capacity + upper] !== 1) continue;
-    const key = `${subducting}->${upper}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return counts;
-}
-
-function diagnosticSnapshot(
-  state: SimState,
-  names: readonly string[],
-  step: number,
-): void {
-  computeForces(state);
-  const speeds = plateSpeeds(state);
-  const eq = equilibriumSpeeds(state);
-  const pairs = flaggedPairCounts(state);
-  const flaggedBySubducting = new Array<number>(state.plates.count).fill(0);
-  for (const [key, count] of pairs) {
-    flaggedBySubducting[Number(key.split('->')[0])]! += count;
-  }
-  console.log(`### step ${step}`);
-  console.log(
-    formatRow([
-      'plate',
-      'speed',
-      'eq speed',
-      '|tau slab| 1e7',
-      '|tau ridge| 1e7',
-      '|tau collision| 1e7',
-      '|M|_F/R^3',
-      'flagged conv. segs (subducting)',
-    ]),
-  );
-  console.log(
-    formatRow(['---', '---:', '---:', '---:', '---:', '---:', '---:', '---:']),
-  );
-  const radiusCubed = state.config.radiusKm ** 3;
-  for (let plate = 0; plate < state.plates.count; plate += 1) {
-    const torqueMagnitudes = [0, 1, 2].map((kind) => {
-      const offset = plate * 9 + kind * 3;
-      return (
-        Math.hypot(
-          state.work.plateTorqueByType[offset]!,
-          state.work.plateTorqueByType[offset + 1]!,
-          state.work.plateTorqueByType[offset + 2]!,
-        ) / 1e7
-      );
-    });
-    let resistanceSquared = 0;
-    const m = plate * 9;
-    // Upper triangle stored; Frobenius norm counts off-diagonals twice.
-    for (const [index, weight] of [
-      [0, 1],
-      [1, 2],
-      [2, 2],
-      [4, 1],
-      [5, 2],
-      [8, 1],
-    ] as const) {
-      resistanceSquared += weight * state.work.plateResistance[m + index]! ** 2;
+    const plateI = state.work.segmentPlateI[segment]!;
+    const plateJ = state.work.segmentPlateJ[segment]!;
+    const key = `${Math.min(plateI, plateJ)}-${Math.max(plateI, plateJ)}`;
+    let stats = pairs.get(key);
+    if (stats === undefined) {
+      stats = { segments: 0, torque: new Map() };
+      pairs.set(key, stats);
     }
+    stats.segments += 1;
+    const offset = segment * 3;
+    const mx = state.work.segmentMidpoint[offset]!;
+    const my = state.work.segmentMidpoint[offset + 1]!;
+    const mz = state.work.segmentMidpoint[offset + 2]!;
+    const nx = state.work.segmentSmoothedNormal[offset]!;
+    const ny = state.work.segmentSmoothedNormal[offset + 1]!;
+    const nz = state.work.segmentSmoothedNormal[offset + 2]!;
+    const vn = Math.max(0, state.work.segmentVnCmYr[segment]!);
+    const base = state.config.collisionResistanceCoefficient * vn;
+    const sides: [number, number, number][] = [
+      [
+        plateI,
+        -(
+          (base * state.fields.thickness[state.work.segmentCellI[segment]!]!) /
+          state.config.collisionReferenceThicknessKm
+        ),
+        -1,
+      ],
+      [
+        plateJ,
+        (base * state.fields.thickness[state.work.segmentCellJ[segment]!]!) /
+          state.config.collisionReferenceThicknessKm,
+        1,
+      ],
+    ];
+    for (const [plate, magnitude] of sides) {
+      const fx = magnitude * nx * segmentLengthKm;
+      const fy = magnitude * ny * segmentLengthKm;
+      const fz = magnitude * nz * segmentLengthKm;
+      const radius = state.config.radiusKm;
+      const torque: [number, number, number] = [
+        radius * (my * fz - mz * fy),
+        radius * (mz * fx - mx * fz),
+        radius * (mx * fy - my * fx),
+      ];
+      const accumulated = stats.torque.get(plate) ?? [0, 0, 0];
+      accumulated[0] += torque[0];
+      accumulated[1] += torque[1];
+      accumulated[2] += torque[2];
+      stats.torque.set(plate, accumulated);
+    }
+  }
+  console.log(
+    '### (b)(c) continental-continental convergent segments and collision torque by pair',
+  );
+  console.log(
+    formatRow(['pair', 'segments', '|tau collision| on each plate (1e7)']),
+  );
+  console.log(formatRow(['---', '---:', '---']));
+  const sortedPairs = [...pairs.entries()].sort(
+    (a, b) => b[1].segments - a[1].segments,
+  );
+  for (const [key, stats] of sortedPairs) {
+    const [a, b] = key.split('-').map(Number);
+    const torqueText = [a!, b!]
+      .map((plate) => {
+        const torque = stats.torque.get(plate) ?? [0, 0, 0];
+        return `${REFERENCE_PLATES[plate]!.name} ${(
+          Math.hypot(torque[0], torque[1], torque[2]) / 1e7
+        ).toFixed(2)}`;
+      })
+      .join(', ');
     console.log(
       formatRow([
-        names[plate] ?? `P${plate}`,
-        speeds[plate]!.toFixed(2),
-        eq[plate]!.toFixed(2),
-        torqueMagnitudes[0]!.toFixed(2),
-        torqueMagnitudes[1]!.toFixed(2),
-        torqueMagnitudes[2]!.toFixed(2),
-        (Math.sqrt(resistanceSquared) / radiusCubed).toFixed(3),
-        flaggedBySubducting[plate]!,
+        `${REFERENCE_PLATES[a!]!.name} - ${REFERENCE_PLATES[b!]!.name}`,
+        stats.segments,
+        torqueText,
       ]),
     );
   }
-  const pairText = [...pairs.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([key, count]) => `${key}: ${count}`)
-    .join(', ');
-  console.log(`flagged convergent segments by pair: ${pairText || '(none)'}`);
-  console.log(
-    `total flagged convergent segments: ${[...pairs.values()].reduce((sum, count) => sum + count, 0)}`,
-  );
-}
-
-function main(): void {
-  const options = readOptions(process.argv.slice(2));
-  const grid = createSphereGrid(options.n);
-  const initial = generateReferenceInitialState(grid, options.seed);
-  const state = createSimState(
-    initial,
-    grid,
-    { ...referenceProcessConfig(), forceBalanceKappa: 1 },
-    options.seed,
-  );
-  const fractions = continentalFractions(state);
-  const continentCarrying = fractions.map(
-    (fraction) => fraction >= CONTINENT_FRACTION_THRESHOLD,
-  );
-  console.log(`# Reference calibration (n=${options.n}, seed=${options.seed})`);
-  console.log(
-    `continental area fractions: ${REFERENCE_PLATES.map(
-      (plate, index) =>
-        `${plate.name} ${(fractions[index]! * 100).toFixed(1)}%`,
-    ).join(', ')}`,
-  );
-  const chosen = calibrate(state, continentCarrying);
-  console.log(
-    `chosen: kappa=${chosen.kappa.toFixed(4)}, mu slope=${chosen.slope.toFixed(2)}, score=${chosen.score.toFixed(3)}`,
+  const totalSegments = sortedPairs.reduce(
+    (sum, [, stats]) => sum + stats.segments,
+    0,
   );
   console.log(
-    `t=0 equilibrium speeds at chosen kappa: ${chosen.equilibriumAtKappa
+    `total continental-continental convergent segments: ${totalSegments}`,
+  );
+  const eq = equilibriumSpeeds(state);
+  console.log(
+    `t=0 equilibrium speeds (stage (2) coefficients): ${eq
       .map(
         (speed, plate) =>
           `${REFERENCE_PLATES[plate]!.name} ${speed.toFixed(2)}`,
       )
       .join(', ')}`,
   );
+  console.log('');
+}
 
-  state.config.forceBalanceKappa = chosen.kappa;
-  state.config.resistanceMuContinentalThicknessCoefficient = chosen.slope;
-  compareNormals(state);
+interface Candidate {
+  ridgePush: number;
+  collision: number;
+  muSlope: number;
+  kappa: number;
+  metricT0: number;
+  equilibriumT0: number[];
+  metricStep50?: number;
+  speedsStep50?: number[];
+}
 
-  const names = REFERENCE_PLATES.map((plate) => plate.name);
-  const speedTable = new Map<number, number[]>();
-  speedTable.set(0, plateSpeeds(state));
-  if (options.diagnostics) {
-    console.log('## Diagnostics: reference layout');
-    diagnosticSnapshot(state, names, 0);
+function main(): void {
+  const options = readOptions(process.argv.slice(2));
+  const grid = createSphereGrid(options.n);
+  console.log(
+    `# Reference calibration stage (2b) (n=${options.n}, seed=${options.seed})`,
+  );
+  snapDiagnostics(grid, options.seed, false);
+  snapDiagnostics(grid, options.seed, true);
+
+  // Coefficient search at t = 0.
+  const searchState = referenceState(grid, options.seed, true, {
+    forceBalanceKappa: 1,
+  });
+  const candidates: Candidate[] = [];
+  for (const ridgePush of SEARCH_RIDGE_PUSH) {
+    for (const collision of SEARCH_COLLISION) {
+      for (const muSlope of SEARCH_MU_SLOPE) {
+        searchState.config.ridgePushCoefficient = ridgePush;
+        searchState.config.collisionResistanceCoefficient = collision;
+        searchState.config.resistanceMuContinentalThicknessCoefficient =
+          muSlope;
+        searchState.config.forceBalanceKappa = 1;
+        computeForces(searchState);
+        const eqAtOne = equilibriumSpeeds(searchState);
+        const { kappa, metric } = optimalKappa(eqAtOne);
+        candidates.push({
+          ridgePush,
+          collision,
+          muSlope,
+          kappa,
+          metricT0: metric,
+          equilibriumT0: eqAtOne.map((speed) => speed * kappa),
+        });
+      }
+    }
   }
-  const totalSteps = options.diagnostics ? 300 : 100;
-  for (let step = 1; step <= totalSteps; step += 1) {
+  candidates.sort((a, b) => a.metricT0 - b.metricT0);
+  console.log('## Coefficient search (t = 0 equilibrium, top 10 of 45)');
+  console.log(
+    formatRow([
+      'C_rp',
+      'C_cr',
+      'mu slope',
+      'kappa',
+      'metric t0',
+      'hits t0',
+      'eq speeds t0',
+    ]),
+  );
+  console.log(
+    formatRow(['---:', '---:', '---:', '---:', '---:', '---:', '---']),
+  );
+  for (const candidate of candidates.slice(0, 10)) {
+    console.log(
+      formatRow([
+        candidate.ridgePush,
+        candidate.collision,
+        candidate.muSlope,
+        candidate.kappa.toFixed(2),
+        candidate.metricT0.toFixed(4),
+        `${targetHits(candidate.equilibriumT0)}/8`,
+        candidate.equilibriumT0.map((speed) => speed.toFixed(2)).join(', '),
+      ]),
+    );
+  }
+
+  // Top 3 run for 50 steps at alpha = 1.
+  const finalists = candidates.slice(0, 3);
+  for (const candidate of finalists) {
+    const state = referenceState(grid, options.seed, true, {
+      forceBalanceKappa: candidate.kappa,
+      ridgePushCoefficient: candidate.ridgePush,
+      collisionResistanceCoefficient: candidate.collision,
+      resistanceMuContinentalThicknessCoefficient: candidate.muSlope,
+    });
+    for (let step = 0; step < 50; step += 1) stepSimulation(state);
+    candidate.speedsStep50 = plateSpeeds(state);
+    candidate.metricStep50 = targetMetric(candidate.speedsStep50);
+  }
+  console.log('## Top 3 after 50 steps (alpha = 1)');
+  console.log(
+    formatRow([
+      'C_rp',
+      'C_cr',
+      'mu slope',
+      'kappa',
+      'metric step50',
+      'hits step50',
+      'speeds step50',
+    ]),
+  );
+  console.log(
+    formatRow(['---:', '---:', '---:', '---:', '---:', '---:', '---']),
+  );
+  for (const candidate of finalists) {
+    console.log(
+      formatRow([
+        candidate.ridgePush,
+        candidate.collision,
+        candidate.muSlope,
+        candidate.kappa.toFixed(2),
+        candidate.metricStep50!.toFixed(4),
+        `${targetHits(candidate.speedsStep50!)}/8`,
+        candidate.speedsStep50!.map((speed) => speed.toFixed(2)).join(', '),
+      ]),
+    );
+  }
+  const adopted = finalists.reduce((best, candidate) =>
+    candidate.metricStep50! < best.metricStep50! ? candidate : best,
+  );
+  console.log(
+    `adopted: C_rp=${adopted.ridgePush}, C_cr=${adopted.collision}, ` +
+      `mu slope=${adopted.muSlope}, kappa=${adopted.kappa.toFixed(6)}`,
+  );
+
+  // Adopted combination speed table to 300 steps.
+  const state = referenceState(grid, options.seed, true, {
+    forceBalanceKappa: adopted.kappa,
+    ridgePushCoefficient: adopted.ridgePush,
+    collisionResistanceCoefficient: adopted.collision,
+    resistanceMuContinentalThicknessCoefficient: adopted.muSlope,
+  });
+  const checkpoints = [0, 20, 50, 100, 200, 300];
+  const rows = new Map<number, number[]>();
+  rows.set(0, plateSpeeds(state));
+  for (let step = 1; step <= 300; step += 1) {
     stepSimulation(state);
-    if (step === 20 || step === 50 || step === 100) {
-      speedTable.set(step, plateSpeeds(state));
-    }
-    if (options.diagnostics && step % 100 === 0) {
-      diagnosticSnapshot(state, names, step);
-    }
+    if (checkpoints.includes(step)) rows.set(step, plateSpeeds(state));
   }
-  console.log('## Reference speeds (alpha = 1, chosen kappa/slope)');
-  console.log(formatRow(['step', ...names]));
-  console.log(formatRow(['---:', ...names.map(() => '---:')]));
-  for (const [step, speeds] of speedTable) {
-    console.log(formatRow([step, ...speeds.map((speed) => speed.toFixed(2))]));
+  console.log('## Adopted combination speeds (alpha = 1)');
+  console.log(
+    formatRow(['step', ...REFERENCE_PLATES.map((plate) => plate.name), 'hits']),
+  );
+  console.log(
+    formatRow(['---:', ...REFERENCE_PLATES.map(() => '---:'), '---:']),
+  );
+  for (const step of checkpoints) {
+    const speeds = rows.get(step)!;
+    console.log(
+      formatRow([
+        step,
+        ...speeds.map((speed) => speed.toFixed(2)),
+        `${targetHits(speeds)}/8`,
+      ]),
+    );
   }
-
-  if (options.diagnostics) {
-    console.log('## Diagnostics: random layout (seed 1)');
-    const randomInitial = generateInitialState(
-      grid,
-      DEFAULT_INITIAL_GENERATION_CONFIG,
-      1,
-    );
-    const randomState = createSimState(
-      randomInitial,
-      grid,
-      {
-        motionAlpha: 1,
-        forceBalanceKappa: chosen.kappa,
-        resistanceMuContinentalThicknessCoefficient: chosen.slope,
-      },
-      1,
-    );
-    const randomNames = Array.from(
-      { length: randomState.plates.count },
-      (_, plate) => `P${plate}`,
-    );
-    diagnosticSnapshot(randomState, randomNames, 0);
-    for (let step = 1; step <= 300; step += 1) {
-      stepSimulation(randomState);
-      if (step % 100 === 0) diagnosticSnapshot(randomState, randomNames, step);
-    }
-  }
+  console.log(
+    `target ranges: ${REFERENCE_PLATES.map(
+      (plate, index) =>
+        `${plate.name} ${TARGET_RANGES[index]![0]}-${TARGET_RANGES[index]![1]}`,
+    ).join(', ')}`,
+  );
 }
 
 main();

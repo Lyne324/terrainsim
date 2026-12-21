@@ -37,8 +37,11 @@ describe('reference preset (5.6a)', () => {
     }
     const centroids = plateCentroids(grid, initial.plateId, 8);
     REFERENCE_PLATES.forEach((plate, index) => {
-      // Plate areas follow the manual weights (sum 8.0).
-      expect(Math.abs(areas[index]! - plate.weight / 8)).toBeLessThan(0.03);
+      // Plate areas roughly follow the manual weights (sum
+      // 8.0); the continent snap's connectivity corridors and
+      // oceanic rebalance shift them by up to ~3.6 points at
+      // n=5 (stage (2b)).
+      expect(Math.abs(areas[index]! - plate.weight / 8)).toBeLessThan(0.045);
       // |omega0| * R equals the specified centroid speed, and
       // the surface velocity at the centroid is the specified
       // tangent velocity.
@@ -91,6 +94,24 @@ describe('reference preset (5.6a)', () => {
     }
     expect(continentalArea).toBeGreaterThan(0.2);
     expect(continentalArea).toBeLessThan(0.4);
+  });
+
+  it('continent snap keeps Pacific and Nazca oceanic (stage (2b))', () => {
+    const grid = createSphereGrid(6);
+    const initial = generateReferenceInitialState(grid);
+    const areas = new Float64Array(8);
+    const continental = new Float64Array(8);
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const plate = initial.plateId[cell]!;
+      areas[plate] = areas[plate]! + grid.areas[cell]!;
+      if (initial.crustType[cell] === 1) {
+        continental[plate] = continental[plate]! + grid.areas[cell]!;
+      }
+    }
+    // Pacific (0) and Nazca (7) carry at most 2% continental
+    // crust after the snap (5.6% / 18.9% before it).
+    expect(continental[0]! / areas[0]!).toBeLessThanOrEqual(0.02);
+    expect(continental[7]! / areas[7]!).toBeLessThanOrEqual(0.02);
   });
 
   it('flags exactly the five reference subduction pairs', () => {

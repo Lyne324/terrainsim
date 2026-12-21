@@ -30,9 +30,11 @@ export {
 export {
   applyContinentIntegrity,
   generatePlates,
+  rebalancePlateAreasOceanic,
   type ContinentIntegrityStats,
 } from './plates.ts';
 export {
+  REFERENCE_CONTINENT_NAMES,
   REFERENCE_CONTINENTS,
   REFERENCE_INITIAL_SUBDUCTION_PAIRS,
   REFERENCE_PLATES,
@@ -41,7 +43,10 @@ export {
   omegaFromCentroidVelocity,
   plateCentroids,
   referenceInitialGenerationConfig,
+  referenceContinentIndex,
   referenceProcessConfig,
+  snapReferenceContinents,
+  type ContinentSnapStats,
   type ReferencePlate,
 } from './reference.ts';
 export type { ManualContinentCenter, ManualPlateSeed } from './types.ts';

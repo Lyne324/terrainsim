@@ -4,11 +4,20 @@
 // equilibrium surface speed is about 10 cm/yr and
 // continent-carrying plates move at about 1-3 cm/yr.
 // continentIntegrity is 0: the manual continent/plate layout
-// is used as given. Coast noise, thickness, age and boundary
-// warp still come from the seeded RNG streams, so the preset
-// is reproducible for a given seed.
+// is used as given, except for the continent snap (stage
+// (2b)): each continent's continental cells are assigned
+// wholesale to the plate containing its centre, so the
+// weighted-Voronoi plate boundaries do not split continents
+// and create false continental-continental convergence at
+// t = 0 (Nazca carried 18.9% continental crust before the
+// snap, Pacific 5.6%). Coast noise, thickness, age and
+// boundary warp still come from the seeded RNG streams, so
+// the preset is reproducible for a given seed.
 
-import type { SphereGrid } from '../grid.ts';
+import { INITIAL_GENERATION_DEFAULTS } from '../../config/defaults.ts';
+import { findNearestCell, type SphereGrid } from '../grid.ts';
+import { latLonToUnitVector } from './geo.ts';
+import { rebalancePlateAreasOceanic } from './plates.ts';
 import type { SimulationProcessConfig } from '../sim/state.ts';
 import {
   DEFAULT_INITIAL_GENERATION_CONFIG,
@@ -96,6 +105,16 @@ export const REFERENCE_PLATES: readonly ReferencePlate[] = [
     velocityEastCmYr: 7.0,
     velocityNorthCmYr: 0,
   },
+];
+
+/** Continent names, aligned with REFERENCE_CONTINENTS. */
+export const REFERENCE_CONTINENT_NAMES: readonly string[] = [
+  'North America',
+  'South America',
+  'Eurasia',
+  'Africa',
+  'Australia',
+  'Antarctica',
 ];
 
 /** Continent centres (lat, lon, size). */
@@ -235,16 +254,314 @@ export function plateCentroids(
 }
 
 /**
+ * Continent membership of every cell: the manual centre with
+ * the highest proximity score (the same Gaussian the crust
+ * generator uses), or -1 for oceanic cells. This partitions
+ * the continental cells among the six continents.
+ */
+export function referenceContinentIndex(
+  grid: SphereGrid,
+  crustType: Uint8Array,
+): Int16Array {
+  const centers = REFERENCE_CONTINENTS.map((center) => ({
+    position: latLonToUnitVector(center.latDeg, center.lonDeg),
+    size: center.size,
+  }));
+  const scale = INITIAL_GENERATION_DEFAULTS.continent.proximityScaleRad;
+  const result = new Int16Array(grid.cellCount).fill(-1);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    if (crustType[cell] !== 1) continue;
+    const offset = cell * 3;
+    const x = grid.positions[offset]!;
+    const y = grid.positions[offset + 1]!;
+    const z = grid.positions[offset + 2]!;
+    let best = -1;
+    let bestScore = -Infinity;
+    centers.forEach((center, index) => {
+      const dot = Math.max(
+        -1,
+        Math.min(
+          1,
+          x * center.position[0] +
+            y * center.position[1] +
+            z * center.position[2],
+        ),
+      );
+      const distance = Math.acos(dot);
+      const score =
+        center.size * Math.exp(-((distance / scale) * (distance / scale)));
+      if (score > bestScore) {
+        bestScore = score;
+        best = index;
+      }
+    });
+    result[cell] = best;
+  }
+  return result;
+}
+
+/**
+ * Connectivity correction that never moves a continental
+ * cell (stage (2b)): oceanic fragments of a plate are
+ * reassigned to their majority neighbour plate, and a
+ * disconnected component containing continental cells (a
+ * snapped continent separated from its plate's main region)
+ * is reconnected by carving a corridor of oceanic cells
+ * across the intervening plates. The stock
+ * makeEveryPlateConnected would instead reassign the whole
+ * fragment, putting continental crust back onto Pacific /
+ * Nazca. Iterates because corridors can split other plates.
+ */
+function connectPlatesPreservingContinents(
+  grid: SphereGrid,
+  plateId: Uint16Array,
+  plateCount: number,
+  crustType: Uint8Array,
+): void {
+  const componentId = new Int32Array(grid.cellCount);
+  const queue = new Uint32Array(grid.cellCount);
+  const parent = new Int32Array(grid.cellCount);
+  for (let iteration = 0; iteration < 16; iteration += 1) {
+    // Label same-plate components.
+    componentId.fill(-1);
+    const components: {
+      plate: number;
+      cells: number[];
+      continental: number;
+    }[] = [];
+    for (let start = 0; start < grid.cellCount; start += 1) {
+      if (componentId[start] !== -1) continue;
+      const plate = plateId[start]!;
+      const id = components.length;
+      const cells: number[] = [];
+      let continental = 0;
+      let head = 0;
+      let tail = 0;
+      queue[tail] = start;
+      tail += 1;
+      componentId[start] = id;
+      while (head < tail) {
+        const cell = queue[head]!;
+        head += 1;
+        cells.push(cell);
+        if (crustType[cell] === 1) continental += 1;
+        for (
+          let edge = grid.neighborOffsets[cell]!;
+          edge < grid.neighborOffsets[cell + 1]!;
+          edge += 1
+        ) {
+          const neighbor = grid.neighborIndices[edge]!;
+          if (componentId[neighbor] === -1 && plateId[neighbor] === plate) {
+            componentId[neighbor] = id;
+            queue[tail] = neighbor;
+            tail += 1;
+          }
+        }
+      }
+      components.push({ plate, cells, continental });
+    }
+    const largestByPlate = new Array<number>(plateCount).fill(-1);
+    components.forEach((component, id) => {
+      const largest = largestByPlate[component.plate]!;
+      if (
+        largest === -1 ||
+        component.cells.length > components[largest]!.cells.length
+      ) {
+        largestByPlate[component.plate] = id;
+      }
+    });
+    let changed = false;
+    for (let id = 0; id < components.length; id += 1) {
+      const component = components[id]!;
+      if (largestByPlate[component.plate] === id) continue;
+      if (component.continental === 0) {
+        // Oceanic fragment: majority neighbour plate takes it.
+        const counts = new Map<number, number>();
+        for (const cell of component.cells) {
+          for (
+            let edge = grid.neighborOffsets[cell]!;
+            edge < grid.neighborOffsets[cell + 1]!;
+            edge += 1
+          ) {
+            const neighborPlate = plateId[grid.neighborIndices[edge]!]!;
+            if (neighborPlate !== component.plate) {
+              counts.set(neighborPlate, (counts.get(neighborPlate) ?? 0) + 1);
+            }
+          }
+        }
+        let bestPlate = -1;
+        let bestCount = -1;
+        for (const [plate, count] of counts) {
+          if (count > bestCount) {
+            bestCount = count;
+            bestPlate = plate;
+          }
+        }
+        if (bestPlate >= 0) {
+          for (const cell of component.cells) plateId[cell] = bestPlate;
+          changed = true;
+        }
+        continue;
+      }
+      // Continental fragment: BFS through oceanic cells (and
+      // this plate's cells) to the plate's largest component,
+      // then assign the oceanic path cells to this plate.
+      const mainId = largestByPlate[component.plate]!;
+      parent.fill(-2);
+      let head = 0;
+      let tail = 0;
+      for (const cell of component.cells) {
+        parent[cell] = -1;
+        queue[tail] = cell;
+        tail += 1;
+      }
+      let reached = -1;
+      while (head < tail && reached === -1) {
+        const cell = queue[head]!;
+        head += 1;
+        for (
+          let edge = grid.neighborOffsets[cell]!;
+          edge < grid.neighborOffsets[cell + 1]!;
+          edge += 1
+        ) {
+          const neighbor = grid.neighborIndices[edge]!;
+          if (parent[neighbor] !== -2) continue;
+          if (componentId[neighbor] === mainId) {
+            parent[neighbor] = cell;
+            reached = neighbor;
+            break;
+          }
+          const traversable =
+            crustType[neighbor] === 0 || plateId[neighbor] === component.plate;
+          if (!traversable) continue;
+          parent[neighbor] = cell;
+          queue[tail] = neighbor;
+          tail += 1;
+        }
+      }
+      if (reached === -1) continue;
+      let cell = reached;
+      while (cell !== -1) {
+        if (crustType[cell] === 0 && plateId[cell] !== component.plate) {
+          plateId[cell] = component.plate;
+          changed = true;
+        }
+        cell = parent[cell]!;
+      }
+    }
+    if (!changed) break;
+  }
+}
+
+export interface ContinentSnapStats {
+  /** Plate containing each continent centre, before the snap. */
+  centerPlates: number[];
+  /** Continental cells whose plate changed in the snap itself. */
+  snappedCells: number;
+  /** Cells moved by the connectivity correction. */
+  connectivityMovedCells: number;
+  /** Oceanic cells moved by the area rebalance. */
+  rebalancedCells: number;
+}
+
+/**
+ * Continent snap (stage (2b)): assign every continent's
+ * continental cells to the plate containing the continent
+ * centre, then re-apply the connectivity correction and the
+ * oceanic-only area rebalance (spec 4.4; continental cells
+ * are not moved by the rebalance). Mutates initial.plateId
+ * and initial.boundaryType.
+ */
+export function snapReferenceContinents(
+  grid: SphereGrid,
+  initial: GeneratedInitialState,
+): ContinentSnapStats {
+  const centerPlates = REFERENCE_CONTINENTS.map((center) => {
+    const [x, y, z] = latLonToUnitVector(center.latDeg, center.lonDeg);
+    return initial.plateId[findNearestCell(grid, x, y, z)]!;
+  });
+  const membership = referenceContinentIndex(grid, initial.crustType);
+  let snappedCells = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const continent = membership[cell]!;
+    if (continent < 0) continue;
+    const target = centerPlates[continent]!;
+    if (initial.plateId[cell] !== target) {
+      initial.plateId[cell] = target;
+      snappedCells += 1;
+    }
+  }
+  const countChanges = (before: Uint16Array): number => {
+    let changed = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      if (initial.plateId[cell] !== before[cell]) changed += 1;
+    }
+    return changed;
+  };
+  let before = Uint16Array.from(initial.plateId);
+  connectPlatesPreservingContinents(
+    grid,
+    initial.plateId,
+    initial.plateCount,
+    initial.crustType,
+  );
+  const connectivityMovedCells = countChanges(before);
+  const rebalancedCells = rebalancePlateAreasOceanic(
+    grid,
+    initial.plateId,
+    initial.plateCount,
+    initial.crustType,
+    initial.targetFractions,
+  );
+  before = Uint16Array.from(initial.plateId);
+  connectPlatesPreservingContinents(
+    grid,
+    initial.plateId,
+    initial.plateCount,
+    initial.crustType,
+  );
+  const finalConnectivityMoved = countChanges(before);
+  // Boundary flags follow the final plate assignment.
+  initial.boundaryType.fill(0);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    for (
+      let edge = grid.neighborOffsets[cell]!;
+      edge < grid.neighborOffsets[cell + 1]!;
+      edge += 1
+    ) {
+      if (
+        initial.plateId[grid.neighborIndices[edge]!] !== initial.plateId[cell]
+      ) {
+        initial.boundaryType[cell] = 1;
+        break;
+      }
+    }
+  }
+  return {
+    centerPlates,
+    snappedCells,
+    connectivityMovedCells: connectivityMovedCells + finalConnectivityMoved,
+    rebalancedCells,
+  };
+}
+
+/**
  * Generates the reference initial state: manual plates and
- * continents, continentIntegrity 0, and omega0 from each
- * plate's centroid surface velocity.
+ * continents, continentIntegrity 0, continent snap (stage
+ * (2b); pass continentSnap = false for the pre-snap layout
+ * used by the stage (2b) before/after diagnostics), and
+ * omega0 from each plate's centroid surface velocity.
  */
 export function generateReferenceInitialState(
   grid: SphereGrid,
   seed: number = REFERENCE_SEED,
+  continentSnap: boolean = true,
 ): GeneratedInitialState {
   const config = referenceInitialGenerationConfig();
   const initial = generateInitialState(grid, config, seed);
+  if (continentSnap) {
+    snapReferenceContinents(grid, initial);
+  }
   const centroids = plateCentroids(grid, initial.plateId, initial.plateCount);
   const omega0 = new Float64Array(initial.plateCount * 3);
   REFERENCE_PLATES.forEach((plate, index) => {

@@ -415,9 +415,14 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // boundaries on both plates, collision resistance
   // C_cr * max(v_n, 0) * (thickness / 35) against convergence
   // on both plates of a continental-continental boundary.
+  // C_rp/C_cr were 0.2/0.5 in stages (1)-(2); the stage (2b)
+  // search (C_rp x C_cr x mu slope, kappa optimised per
+  // combination against terrestrial target speed ranges,
+  // top 3 re-scored after 50 steps) adopted 0.8/0.1 with
+  // mu slope 1 and kappa 5.737688 (bench/calibrate.ts).
   slabPullCoefficient: 1.0,
-  ridgePushCoefficient: 0.2,
-  collisionResistanceCoefficient: 0.5,
+  ridgePushCoefficient: 0.8,
+  collisionResistanceCoefficient: 0.1,
   slabPullAgeReferenceMyr: 100,
   collisionReferenceThicknessKm: 35,
   // Basal-drag resistance mu (5.3d): oceanic 1.0, continental
@@ -434,15 +439,16 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // Calibration factor kappa in omega_eq = kappa * M^-1 *
   // tau_drive (5.3e); absorbs the unit mismatch between the
   // dimensionless forces, km lengths and the R^3 resistance.
-  // Calibrated in stage (2) (bench/calibrate.ts, reference
-  // configuration, n=6, seed 1, mu slope 1): kappa = 18.48
-  // makes the fastest plate's (Nazca) t=0 equilibrium maximum
-  // surface speed 10 cm/yr. Continent-carrying plates then
-  // equilibrate at 0.35-3.69 cm/yr at t=0 (Eurasia 1.41 in the
-  // 1-3 range; North America/Africa/Antarctica below 1, South
-  // America above 3), so 5.6a is only partly met; see the
-  // stage (2) report.
-  forceBalanceKappa: 18.48,
+  // Stage (2) calibrated kappa = 18.48 (fastest plate Nazca
+  // at 10 cm/yr), but that reference layout split continents
+  // across plates and created false continental-continental
+  // convergence. After the stage (2b) continent snap, the
+  // coefficient search adopted kappa = 5.737688 with C_rp = 0.8,
+  // C_cr = 0.1, mu slope 1: at step 100 the maximum speed is
+  // 9.71 cm/yr and 2 of 8 plates are inside their terrestrial
+  // target ranges (stage (2): 1 plate); see the stage (2b)
+  // report.
+  forceBalanceKappa: 5.737688,
   // A resistance matrix whose |det| is at most this fraction of
   // (largest entry)^3 is treated as singular: omega_eq = 0.
   forceSingularRelativeEpsilon: 1e-12,

@@ -612,7 +612,7 @@ const CRUST_CONTINENTAL_CELL = 1;
 // aggressive correction disconnected plates and the connectivity
 // merge then wrecked the areas). Phases prefer taking from the
 // most oversized plates first.
-function rebalancePlateAreasOceanic(
+export function rebalancePlateAreasOceanic(
   grid: SphereGrid,
   plateId: Uint16Array,
   plateCount: number,
