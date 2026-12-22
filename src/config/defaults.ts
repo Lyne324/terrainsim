@@ -497,6 +497,27 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   subductionInitiationProbabilityPerMyr: 0.02,
   // Fixed-capacity event log (time, type, position, plates).
   eventLogCapacity: 1024,
+  // Continental rifting (M5 stage (4), spec 5.4): a plate
+  // whose continental area fraction exceeds the minimum and
+  // whose maximum surface speed stays below the maximum for
+  // the stagnation duration splits with this probability
+  // per Myr. The split line is a noise-distorted great
+  // circle through near the continent centre, at least the
+  // minimum length; the two new plates separate at the
+  // separation speed each, perpendicular to the line.
+  eventContinentalRiftEnabled: true,
+  riftContinentalAreaFractionMin: 0.4,
+  riftMaxSpeedCmYr: 1,
+  riftStagnationDurationMyr: 100,
+  riftProbabilityPerMyr: 0.01,
+  riftSeparationSpeedCmYr: 2,
+  riftMinSplitLengthKm: 2000,
+  // Split-line noise amplitude, in signed-distance units
+  // (dot product with the split plane normal).
+  riftSplitNoiseAmplitude: 0.05,
+  // Each side of a split must keep at least this fraction
+  // of the globe area, else another line is tried.
+  riftMinSideAreaFraction: 0.01,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).

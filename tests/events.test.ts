@@ -12,8 +12,10 @@ import {
   EVENT_COLLISION_LOCK,
   EVENT_SLAB_BREAKOFF,
   EVENT_SMALL_PLATE_MERGE,
+  EVENT_CONTINENTAL_RIFT,
   EVENT_SUBDUCTION_INITIATION,
   applyDiscreteEvents,
+  splitPlateContinentalRift,
   computeForces,
   createSimState,
   type SimInitInput,
@@ -74,6 +76,7 @@ const EVENTS_OFF = {
   eventSlabBreakoffEnabled: false,
   eventSmallPlateMergeEnabled: false,
   eventSubductionInitiationEnabled: false,
+  eventContinentalRiftEnabled: false,
 };
 
 function applyEventsTimes(state: SimState, times: number): void {
@@ -205,30 +208,47 @@ describe('small-plate merging (5.4)', () => {
     expect(state.eventLog.plateA[0]).toBe(4);
   });
 
-  it('guard: no merge at MIN_PLATE_COUNT, recorded in diagnostics', () => {
-    // Four plates, one of them tiny: active count equals
-    // the default MIN_PLATE_COUNT (4), so the merge is
-    // skipped and recorded.
-    const guarded = scenarioState(
+  it('guard fix: tiny-plate cleanup is exempt at MIN_PLATE_COUNT', () => {
+    // Four effective plates plus a tiny fifth: the tiny
+    // plate still merges away (stage (4) guard fix).
+    const state = scenarioState(quadrantWithTinyPlate(true), {
+      ...EVENTS_OFF,
+      eventSmallPlateMergeEnabled: true,
+    });
+    applyEventsTimes(state, 1);
+    expect(state.plates.active[4]).toBe(0);
+    expect(state.plates.activeCount).toBe(4);
+    expect(state.diagnostics.eventSmallPlateGuardSkippedCount).toBe(0);
+  });
+
+  it('guard fix: collision locking is guarded by effective count', () => {
+    // Two colliding continental hemispheres plus two dummy
+    // oceanic plates and a tiny plate: effective count is 4
+    // (= MIN_PLATE_COUNT), so locking is skipped even though
+    // five plates are active.
+    const state = scenarioState(
       {
-        plateCount: 4,
+        plateCount: 5,
         plateOf: (grid, cell) => {
           const x = grid.positions[cell * 3]!;
           const y = grid.positions[cell * 3 + 1]!;
           const z = grid.positions[cell * 3 + 2]!;
-          if (z > 0.999) return 3;
+          if (z > 0.999) return 4;
           if (x >= 0) return y >= 0 ? 0 : 1;
-          return 2;
+          return y >= 0 ? 2 : 3;
         },
-        crustOf: () => CRUST_OCEANIC,
-        omega: [omegaZ(0), omegaZ(0), omegaZ(0), omegaZ(0)],
+        crustOf: (_grid, _cell, plate) =>
+          plate <= 1 ? CRUST_CONTINENTAL : CRUST_OCEANIC,
+        omega: [omegaZ(-0.2), omegaZ(0.4), omegaZ(0), omegaZ(0), omegaZ(0)],
       },
-      { ...EVENTS_OFF, eventSmallPlateMergeEnabled: true },
+      { ...EVENTS_OFF, eventCollisionLockEnabled: true },
     );
-    applyEventsTimes(guarded, 1);
-    expect(guarded.plates.activeCount).toBe(4);
-    expect(guarded.plates.active[3]).toBe(1);
-    expect(guarded.diagnostics.eventMergeGuardSkippedCount).toBeGreaterThan(0);
+    applyEventsTimes(state, 20);
+    expect(state.plates.active[0]).toBe(1);
+    expect(state.plates.active[1]).toBe(1);
+    expect(state.diagnostics.eventCollisionGuardSkippedCount).toBeGreaterThan(
+      0,
+    );
   });
 });
 
@@ -270,6 +290,76 @@ describe('subduction initiation (5.4)', () => {
     });
     applyEventsTimes(state, 5);
     expect([...state.subductionFlags].every((flag) => flag === 0)).toBe(true);
+  });
+});
+
+describe('continental rifting (5.4)', () => {
+  const riftSpec: ScenarioSpec = {
+    plateCount: 2,
+    plateOf: hemispherePlate,
+    crustOf: (_grid, _cell, plate) =>
+      plate === 0 ? CRUST_CONTINENTAL : CRUST_OCEANIC,
+    omega: [omegaZ(0), omegaZ(0)],
+  };
+
+  it('splits with separation velocity perpendicular to the line', () => {
+    const state = scenarioState(riftSpec, { ...EVENTS_OFF });
+    const result = splitPlateContinentalRift(state, 0);
+    expect(result).not.toBeNull();
+    const { plateA, plateB, midpoint, lineDirection, lengthKm } = result!;
+    expect(lengthKm).toBeGreaterThanOrEqual(2000);
+    expect(state.plates.active[0]).toBe(0);
+    expect(state.plates.active[plateA]).toBe(1);
+    expect(state.plates.active[plateB]).toBe(1);
+    // Surface velocity at the midpoint: v = omega x (R c).
+    const velocity = (plate: number): [number, number, number] => {
+      const omega = [
+        state.plates.omega[plate * 3]!,
+        state.plates.omega[plate * 3 + 1]!,
+        state.plates.omega[plate * 3 + 2]!,
+      ];
+      return [
+        (omega[1]! * midpoint[2] - omega[2]! * midpoint[1]) * RADIUS_KM,
+        (omega[2]! * midpoint[0] - omega[0]! * midpoint[2]) * RADIUS_KM,
+        (omega[0]! * midpoint[1] - omega[1]! * midpoint[0]) * RADIUS_KM,
+      ];
+    };
+    const va = velocity(plateA);
+    const vb = velocity(plateB);
+    const relative = [
+      (va[0] - vb[0]) / 10,
+      (va[1] - vb[1]) / 10,
+      (va[2] - vb[2]) / 10,
+    ];
+    const magnitude = Math.hypot(relative[0]!, relative[1]!, relative[2]!);
+    expect(magnitude).toBeGreaterThan(3.9);
+    expect(magnitude).toBeLessThan(4.1);
+    const cosAngle =
+      Math.abs(
+        relative[0]! * lineDirection[0] +
+          relative[1]! * lineDirection[1] +
+          relative[2]! * lineDirection[2],
+      ) / magnitude;
+    // Within 10 degrees of perpendicular.
+    expect(cosAngle).toBeLessThan(Math.sin((10 * Math.PI) / 180));
+    expect(state.eventLog.type[0]).toBe(EVENT_CONTINENTAL_RIFT);
+    // Split boundary is rift-qualified regardless of length.
+    const capacity = state.plates.capacity;
+    expect(state.riftQualifiedPairs[plateA * capacity + plateB]).toBe(1);
+  });
+
+  it('fires after the stagnation duration at high probability', () => {
+    const state = scenarioState(riftSpec, {
+      ...EVENTS_OFF,
+      eventContinentalRiftEnabled: true,
+      riftStagnationDurationMyr: 2,
+      riftProbabilityPerMyr: 100,
+    });
+    applyEventsTimes(state, 1);
+    expect(state.plates.active[0]).toBe(1);
+    applyEventsTimes(state, 1);
+    expect(state.plates.active[0]).toBe(0);
+    expect(state.diagnostics.eventRiftCount).toBe(1);
   });
 });
 

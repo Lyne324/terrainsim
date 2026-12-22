@@ -479,8 +479,19 @@ export function thinRiftMargins(state: SimState): void {
   openingByCell.fill(0);
   let anyRift = false;
   for (let segment = 0; segment < work.segmentCount; segment += 1) {
+    if (work.segmentType[segment] !== BOUNDARY_DIVERGENT) {
+      continue;
+    }
+    // Length gate, bypassed for boundaries created by a
+    // continental-rift split (M5 stage (4)).
+    const segmentPlateI = work.segmentPlateI[segment]!;
+    const segmentPlateJ = work.segmentPlateJ[segment]!;
+    const riftQualified =
+      state.riftQualifiedPairs[
+        segmentPlateI * state.plates.capacity + segmentPlateJ
+      ] === 1;
     if (
-      work.segmentType[segment] !== BOUNDARY_DIVERGENT ||
+      !riftQualified &&
       work.segmentComponentSize[segment]! * spacingKm <
         config.riftMinDivergentBoundaryLengthKm
     ) {
@@ -661,7 +672,12 @@ export function fillGaps(state: SimState): void {
         -work.gapVnCmYr[g]! * config.kmPerMyrPerCmYr * config.dtMyr;
       qualifyingRift =
         work.gapRiftComponentSegments[g]! * spacingKm >=
-        config.riftMinDivergentBoundaryLengthKm;
+          config.riftMinDivergentBoundaryLengthKm ||
+        (work.gapPlateA[g]! >= 0 &&
+          work.gapPlateB[g]! >= 0 &&
+          state.riftQualifiedPairs[
+            work.gapPlateA[g]! * state.plates.capacity + work.gapPlateB[g]!
+          ] === 1);
       if (openingKm <= 0) {
         openingKm = spacingKm * config.riftOpeningFallbackSpacingFactor;
         riftUsedFallbackOpening = true;

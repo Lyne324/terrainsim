@@ -140,6 +140,7 @@ describe('sim golden hashes (M4 volcano + erosion on)', () => {
             eventSlabBreakoffEnabled: false,
             eventSmallPlateMergeEnabled: false,
             eventSubductionInitiationEnabled: false,
+            eventContinentalRiftEnabled: false,
           },
           seed,
         );

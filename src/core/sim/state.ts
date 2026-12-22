@@ -207,6 +207,16 @@ export interface SimulationProcessConfig {
   subductionInitiationAgeMyr: number;
   subductionInitiationProbabilityPerMyr: number;
   eventLogCapacity: number;
+  // M5 stage (4): continental rifting (spec 5.4).
+  eventContinentalRiftEnabled: boolean;
+  riftContinentalAreaFractionMin: number;
+  riftMaxSpeedCmYr: number;
+  riftStagnationDurationMyr: number;
+  riftProbabilityPerMyr: number;
+  riftSeparationSpeedCmYr: number;
+  riftMinSplitLengthKm: number;
+  riftSplitNoiseAmplitude: number;
+  riftMinSideAreaFraction: number;
 }
 
 /** Manual hotspot definition: mantle-frame position and strength. */
@@ -547,6 +557,14 @@ export interface SimState {
   collisionLockDurationMyr: Float32Array;
   slabBreakoffDone: Uint8Array;
   eventLog: EventLog;
+  /** Per-plate continental-rift stagnation timer, Myr. */
+  riftStagnationMyr: Float32Array;
+  /**
+   * Plate pairs created by a rift split (index a*capacity+b,
+   * both directions): their boundary qualifies as a rift
+   * regardless of the 3000 km length gate (stage (4)).
+   */
+  riftQualifiedPairs: Uint8Array;
   /** Dedicated RNG stream for stochastic events (seeded). */
   eventRng: Rng;
   work: SimWorkBuffers;
@@ -793,7 +811,25 @@ function resolveConfig(
     !Number.isFinite(config.subductionInitiationProbabilityPerMyr) ||
     config.subductionInitiationProbabilityPerMyr < 0 ||
     !Number.isInteger(config.eventLogCapacity) ||
-    config.eventLogCapacity < 1
+    config.eventLogCapacity < 1 ||
+    !Number.isFinite(config.riftContinentalAreaFractionMin) ||
+    config.riftContinentalAreaFractionMin < 0 ||
+    config.riftContinentalAreaFractionMin >= 1 ||
+    !Number.isFinite(config.riftMaxSpeedCmYr) ||
+    config.riftMaxSpeedCmYr < 0 ||
+    !Number.isFinite(config.riftStagnationDurationMyr) ||
+    config.riftStagnationDurationMyr <= 0 ||
+    !Number.isFinite(config.riftProbabilityPerMyr) ||
+    config.riftProbabilityPerMyr < 0 ||
+    !Number.isFinite(config.riftSeparationSpeedCmYr) ||
+    config.riftSeparationSpeedCmYr < 0 ||
+    !Number.isFinite(config.riftMinSplitLengthKm) ||
+    config.riftMinSplitLengthKm < 0 ||
+    !Number.isFinite(config.riftSplitNoiseAmplitude) ||
+    config.riftSplitNoiseAmplitude < 0 ||
+    !Number.isFinite(config.riftMinSideAreaFraction) ||
+    config.riftMinSideAreaFraction < 0 ||
+    config.riftMinSideAreaFraction >= 0.5
   ) {
     throw new RangeError('Invalid plate-motion config value');
   }
@@ -802,6 +838,7 @@ function resolveConfig(
     'eventSlabBreakoffEnabled',
     'eventSmallPlateMergeEnabled',
     'eventSubductionInitiationEnabled',
+    'eventContinentalRiftEnabled',
   ] as const) {
     if (typeof config[key] !== 'boolean') {
       throw new RangeError(`${key} must be a boolean`);
@@ -1168,6 +1205,8 @@ export function createSimState(
       plateB: new Int32Array(resolved.eventLogCapacity),
       plateNew: new Int32Array(resolved.eventLogCapacity),
     },
+    riftStagnationMyr: new Float32Array(plateCapacity),
+    riftQualifiedPairs: new Uint8Array(plateCapacity * plateCapacity),
     eventRng: createRng(deriveSeed(seed, 'events')),
     diagnostics: createDiagnostics(plateCapacity),
   };

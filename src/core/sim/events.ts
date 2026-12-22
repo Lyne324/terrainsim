@@ -34,8 +34,36 @@ export function anyEventEnabled(state: SimState): boolean {
     config.eventCollisionLockEnabled ||
     config.eventSlabBreakoffEnabled ||
     config.eventSmallPlateMergeEnabled ||
-    config.eventSubductionInitiationEnabled
+    config.eventSubductionInitiationEnabled ||
+    config.eventContinentalRiftEnabled
   );
+}
+
+/**
+ * Effective plate count for the merge guard (stage (4)
+ * fix): active plates with at least smallPlateAreaFraction
+ * of the globe area. Tiny plates do not count, so cleaning
+ * them up is never blocked by the guard.
+ */
+export function effectivePlateCount(state: SimState): number {
+  const { grid, fields, plates, config } = state;
+  const areas = new Float64Array(plates.capacity);
+  let totalArea = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    areas[fields.plateId[cell]!] =
+      areas[fields.plateId[cell]!]! + grid.areas[cell]!;
+    totalArea += grid.areas[cell]!;
+  }
+  let count = 0;
+  for (let plate = 0; plate < plates.count; plate += 1) {
+    if (
+      plates.active[plate] === 1 &&
+      areas[plate]! / totalArea >= config.smallPlateAreaFraction
+    ) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function recordEvent(
@@ -150,8 +178,11 @@ export function mergePlatesCollision(
   plateB: number,
 ): number {
   const { plates, config, diagnostics, work } = state;
-  if (plates.activeCount <= config.minPlateCount) {
+  // Guard (stage (4) fix): only collision locking is
+  // guarded, and only effective (>= 0.1% area) plates count.
+  if (effectivePlateCount(state) <= config.minPlateCount) {
     diagnostics.eventMergeGuardSkippedCount += 1;
+    diagnostics.eventCollisionGuardSkippedCount += 1;
     return -1;
   }
   if (plates.count >= plates.capacity) {
@@ -246,11 +277,9 @@ export function mergeSmallPlate(
   plate: number,
   neighbour: number,
 ): number {
-  const { plates, config, diagnostics } = state;
-  if (plates.activeCount <= config.minPlateCount) {
-    diagnostics.eventMergeGuardSkippedCount += 1;
-    return -1;
-  }
+  const { diagnostics } = state;
+  // Small-plate cleanup is exempt from the guard (stage (4)
+  // fix): a tiny plate merges away even at MIN_PLATE_COUNT.
   if (neighbour < 0 || neighbour === plate) return -1;
   const position = platesCentroid(state, plate, plate);
   absorbPlates(state, [plate], neighbour);
@@ -509,6 +538,303 @@ function smallPlateMerges(state: SimState): void {
   }
 }
 
+export interface RiftSplitResult {
+  plateA: number;
+  plateB: number;
+  /** Continent centroid the split line passes near. */
+  midpoint: [number, number, number];
+  /** Split-plane normal; separation is along this at midpoint. */
+  normal: [number, number, number];
+  /** Split-line direction at the midpoint. */
+  lineDirection: [number, number, number];
+  lengthKm: number;
+}
+
+type Vec3 = [number, number, number];
+
+function cross(a: Vec3, b: Vec3): Vec3 {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function normalize(v: Vec3): Vec3 {
+  const norm = Math.hypot(v[0], v[1], v[2]);
+  return norm === 0 ? [1, 0, 0] : [v[0] / norm, v[1] / norm, v[2] / norm];
+}
+
+/**
+ * Splits a plate along a noise-distorted great circle
+ * through near its continent centroid (stage (4), spec
+ * 5.4). Both sides get fresh ids; the parent is
+ * deactivated. Separation: at the midpoint (continent
+ * centroid c) the split line runs along t = n x c, where n
+ * is the split-plane normal (n perpendicular to c, so n is
+ * tangent at c and perpendicular to the line). Each new
+ * plate gets the parent omega plus/minus the rotation
+ * delta = (c x v) / R with v = +/- separation speed along
+ * n, so at c their surface velocities differ by exactly
+ * twice the separation speed, perpendicular to the line.
+ * Returns null when capacity or geometry prevents a split.
+ */
+export function splitPlateContinentalRift(
+  state: SimState,
+  parent: number,
+): RiftSplitResult | null {
+  const { grid, fields, samples, plates, config, diagnostics } = state;
+  if (plates.count + 2 > plates.capacity) {
+    diagnostics.eventRiftCapacitySkippedCount += 1;
+    diagnostics.eventCapacitySkippedCount += 1;
+    return null;
+  }
+  // Continent centroid of the parent plate.
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  let continentalArea = 0;
+  let totalArea = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    totalArea += grid.areas[cell]!;
+    if (fields.plateId[cell] === parent && fields.crustType[cell] === 1) {
+      const area = grid.areas[cell]!;
+      continentalArea += area;
+      cx += area * grid.positions[cell * 3]!;
+      cy += area * grid.positions[cell * 3 + 1]!;
+      cz += area * grid.positions[cell * 3 + 2]!;
+    }
+  }
+  if (continentalArea === 0) return null;
+  const centroid = normalize([cx, cy, cz]);
+  // Tangent basis at the centroid.
+  const reference: Vec3 = Math.abs(centroid[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  const u = normalize(cross(reference, centroid));
+  const v = cross(centroid, u);
+  const spacingKm = grid.meanSpacing * config.radiusKm;
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const azimuth = state.eventRng.nextFloat() * 2 * Math.PI;
+    const normal: Vec3 = [
+      Math.cos(azimuth) * u[0] + Math.sin(azimuth) * v[0],
+      Math.cos(azimuth) * u[1] + Math.sin(azimuth) * v[1],
+      Math.cos(azimuth) * u[2] + Math.sin(azimuth) * v[2],
+    ];
+    const phases = [
+      state.eventRng.nextFloat() * 2 * Math.PI,
+      state.eventRng.nextFloat() * 2 * Math.PI,
+      state.eventRng.nextFloat() * 2 * Math.PI,
+    ];
+    const signedDistance = (cell: number): number => {
+      const x = grid.positions[cell * 3]!;
+      const y = grid.positions[cell * 3 + 1]!;
+      const z = grid.positions[cell * 3 + 2]!;
+      const theta = Math.atan2(
+        x * v[0] + y * v[1] + z * v[2],
+        x * u[0] + y * u[1] + z * u[2],
+      );
+      const noise =
+        (config.riftSplitNoiseAmplitude / 3) *
+        (Math.sin(2 * theta + phases[0]!) +
+          Math.sin(3 * theta + phases[1]!) +
+          Math.sin(5 * theta + phases[2]!));
+      return x * normal[0] + y * normal[1] + z * normal[2] + noise;
+    };
+    let areaA = 0;
+    let areaB = 0;
+    let boundaryPairs = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      if (fields.plateId[cell] !== parent) continue;
+      const side = signedDistance(cell) >= 0;
+      if (side) areaA += grid.areas[cell]!;
+      else areaB += grid.areas[cell]!;
+      for (
+        let edge = grid.neighborOffsets[cell]!;
+        edge < grid.neighborOffsets[cell + 1]!;
+        edge += 1
+      ) {
+        const neighbour = grid.neighborIndices[edge]!;
+        if (neighbour <= cell) continue;
+        if (fields.plateId[neighbour] !== parent) continue;
+        if (signedDistance(neighbour) >= 0 !== side) {
+          boundaryPairs += 1;
+        }
+      }
+    }
+    const lengthKm = boundaryPairs * spacingKm;
+    if (lengthKm < config.riftMinSplitLengthKm) continue;
+    if (
+      areaA / totalArea < config.riftMinSideAreaFraction ||
+      areaB / totalArea < config.riftMinSideAreaFraction
+    ) {
+      continue;
+    }
+
+    const plateA = plates.count;
+    const plateB = plates.count + 1;
+    plates.count += 2;
+    const separationKmPerMyr =
+      config.riftSeparationSpeedCmYr * config.kmPerMyrPerCmYr;
+    const velocity: Vec3 = [
+      normal[0] * separationKmPerMyr,
+      normal[1] * separationKmPerMyr,
+      normal[2] * separationKmPerMyr,
+    ];
+    const delta = cross(centroid, velocity);
+    for (let axis = 0; axis < 3; axis += 1) {
+      delta[axis] = delta[axis]! / config.radiusKm;
+    }
+    for (const [plate, sign] of [
+      [plateA, 1],
+      [plateB, -1],
+    ] as const) {
+      plates.id[plate] = plate;
+      plates.active[plate] = 1;
+      plates.activeCount += 1;
+      plates.quaternion[plate * 4] = 0;
+      plates.quaternion[plate * 4 + 1] = 0;
+      plates.quaternion[plate * 4 + 2] = 0;
+      plates.quaternion[plate * 4 + 3] = 1;
+      plates.velocityLocked[plate] = plates.velocityLocked[parent]!;
+      state.riftStagnationMyr[plate] = 0;
+      for (let axis = 0; axis < 3; axis += 1) {
+        const omega = plates.omega[parent * 3 + axis]! + sign * delta[axis]!;
+        plates.omega[plate * 3 + axis] = omega;
+        plates.omega0[plate * 3 + axis] = omega;
+      }
+    }
+    // Transfer subduction flags to both children.
+    const capacity = plates.capacity;
+    for (let other = 0; other < plates.count; other += 1) {
+      if (other === parent || other === plateA || other === plateB) {
+        continue;
+      }
+      for (const child of [plateA, plateB]) {
+        if (state.subductionFlags[parent * capacity + other] === 1) {
+          state.subductionFlags[child * capacity + other] = 1;
+        }
+        if (state.subductionFlags[other * capacity + parent] === 1) {
+          state.subductionFlags[other * capacity + child] = 1;
+        }
+      }
+    }
+    for (let other = 0; other < capacity; other += 1) {
+      state.subductionFlags[parent * capacity + other] = 0;
+      state.subductionFlags[other * capacity + parent] = 0;
+      const pair = pairIndex(capacity, parent, other);
+      state.collisionAgeMyr[pair] = 0;
+      state.collisionLockDurationMyr[pair] = 0;
+      state.slabBreakoffDone[pair] = 0;
+    }
+    // The split boundary qualifies as a rift regardless of
+    // the 3000 km length gate.
+    state.riftQualifiedPairs[plateA * capacity + plateB] = 1;
+    state.riftQualifiedPairs[plateB * capacity + plateA] = 1;
+
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      if (fields.plateId[cell] === parent) {
+        fields.plateId[cell] = signedDistance(cell) >= 0 ? plateA : plateB;
+      }
+    }
+    for (let index = 0; index < samples.aliveCount; index += 1) {
+      const sample = samples.aliveList[index]!;
+      if (samples.plate[sample] !== parent) continue;
+      const cell = samples.cell[sample]!;
+      // Samples without a cell follow their world position
+      // side via the nearest-cell fallback: use cell when
+      // present, else assign by world signed distance.
+      if (cell >= 0) {
+        samples.plate[sample] = signedDistance(cell) >= 0 ? plateA : plateB;
+      } else {
+        const offset = sample * 3;
+        const dot =
+          samples.world[offset]! * normal[0] +
+          samples.world[offset + 1]! * normal[1] +
+          samples.world[offset + 2]! * normal[2];
+        samples.plate[sample] = dot >= 0 ? plateA : plateB;
+      }
+    }
+    plates.active[parent] = 0;
+    plates.activeCount -= 1;
+    state.riftStagnationMyr[parent] = 0;
+    if (areaA / totalArea < config.smallPlateAreaFraction) {
+      diagnostics.eventTinyPlateCreatedCount += 1;
+    }
+    if (areaB / totalArea < config.smallPlateAreaFraction) {
+      diagnostics.eventTinyPlateCreatedCount += 1;
+    }
+    recordEvent(
+      state,
+      EVENT_CONTINENTAL_RIFT,
+      centroid,
+      parent,
+      plateB,
+      plateA,
+    );
+    diagnostics.eventRiftCount += 1;
+    return {
+      plateA,
+      plateB,
+      midpoint: centroid,
+      normal,
+      lineDirection: normalize(cross(normal, centroid)),
+      lengthKm,
+    };
+  }
+  return null;
+}
+
+/**
+ * Continental rifting (stage (4)): plates with a high
+ * continental fraction that have been slow for long split
+ * with probability riftProbabilityPerMyr.
+ */
+function continentalRifting(state: SimState): void {
+  const { grid, fields, plates, config, work } = state;
+  work.eventPlateArea.fill(0);
+  const continentalArea = new Float64Array(plates.capacity);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const plate = fields.plateId[cell]!;
+    work.eventPlateArea[plate] =
+      work.eventPlateArea[plate]! + grid.areas[cell]!;
+    if (fields.crustType[cell] === 1) {
+      continentalArea[plate] = continentalArea[plate]! + grid.areas[cell]!;
+    }
+  }
+  const probability =
+    1 - Math.exp(-config.riftProbabilityPerMyr * config.dtMyr);
+  for (let plate = 0; plate < plates.count; plate += 1) {
+    if (plates.active[plate] !== 1) continue;
+    const area = work.eventPlateArea[plate]!;
+    const fraction = area > 0 ? continentalArea[plate]! / area : 0;
+    const offset = plate * 3;
+    const speedCmYr =
+      (Math.hypot(
+        plates.omega[offset]!,
+        plates.omega[offset + 1]!,
+        plates.omega[offset + 2]!,
+      ) *
+        config.radiusKm) /
+      config.kmPerMyrPerCmYr;
+    if (
+      fraction > config.riftContinentalAreaFractionMin &&
+      speedCmYr < config.riftMaxSpeedCmYr
+    ) {
+      state.riftStagnationMyr[plate] =
+        state.riftStagnationMyr[plate]! + config.dtMyr;
+    } else {
+      state.riftStagnationMyr[plate] = 0;
+      continue;
+    }
+    if (
+      state.riftStagnationMyr[plate]! >= config.riftStagnationDurationMyr &&
+      state.eventRng.nextFloat() < probability
+    ) {
+      splitPlateContinentalRift(state, plate);
+    }
+  }
+}
+
 /**
  * Judges all discrete events for this step. The caller
  * reclassifies boundaries first (and again afterwards if a
@@ -530,5 +856,8 @@ export function applyDiscreteEvents(state: SimState): void {
   }
   if (config.eventSubductionInitiationEnabled) {
     subductionInitiation(state);
+  }
+  if (config.eventContinentalRiftEnabled) {
+    continentalRifting(state);
   }
 }

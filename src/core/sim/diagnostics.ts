@@ -227,6 +227,13 @@ export interface SimDiagnostics {
   eventSubductionInitiationCount: number;
   /** Merges skipped by the MIN_PLATE_COUNT guard, per step. */
   eventMergeGuardSkippedCount: number;
+  /** Guard-skipped merges by type (stage (4) guard fix). */
+  eventCollisionGuardSkippedCount: number;
+  eventSmallPlateGuardSkippedCount: number;
+  eventRiftCount: number;
+  eventRiftCapacitySkippedCount: number;
+  /** Plates created by a split below 0.1% globe area. */
+  eventTinyPlateCreatedCount: number;
   /** Merges/splits skipped for plate-table capacity. */
   eventCapacitySkippedCount: number;
 }
@@ -315,6 +322,11 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     eventSmallPlateMergeCount: 0,
     eventSubductionInitiationCount: 0,
     eventMergeGuardSkippedCount: 0,
+    eventCollisionGuardSkippedCount: 0,
+    eventSmallPlateGuardSkippedCount: 0,
+    eventRiftCount: 0,
+    eventRiftCapacitySkippedCount: 0,
+    eventTinyPlateCreatedCount: 0,
     eventCapacitySkippedCount: 0,
   };
 }
@@ -403,5 +415,10 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.eventSmallPlateMergeCount = 0;
   diagnostics.eventSubductionInitiationCount = 0;
   diagnostics.eventMergeGuardSkippedCount = 0;
+  diagnostics.eventCollisionGuardSkippedCount = 0;
+  diagnostics.eventSmallPlateGuardSkippedCount = 0;
+  diagnostics.eventRiftCount = 0;
+  diagnostics.eventRiftCapacitySkippedCount = 0;
+  diagnostics.eventTinyPlateCreatedCount = 0;
   diagnostics.eventCapacitySkippedCount = 0;
 }

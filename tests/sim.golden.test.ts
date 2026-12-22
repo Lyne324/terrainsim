@@ -132,6 +132,7 @@ describe('sim golden hashes (pre-refactor behaviour)', () => {
             eventSlabBreakoffEnabled: false,
             eventSmallPlateMergeEnabled: false,
             eventSubductionInitiationEnabled: false,
+            eventContinentalRiftEnabled: false,
           },
           seed,
         );

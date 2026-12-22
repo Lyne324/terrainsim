@@ -127,8 +127,11 @@ export {
   EVENT_SUBDUCTION_INITIATION,
   anyEventEnabled,
   applyDiscreteEvents,
+  effectivePlateCount,
   mergePlatesCollision,
   mergeSmallPlate,
+  splitPlateContinentalRift,
+  type RiftSplitResult,
 } from './events.ts';
 export { smoothedSegmentNormal } from './boundary.ts';
 export { applyErosion, buildErosionFlowTree } from './erosion.ts';
