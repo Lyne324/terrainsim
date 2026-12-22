@@ -66,6 +66,7 @@ import { rotatePlates, updateRotationMatrices } from './rotate.ts';
 import { applyErosion } from './erosion.ts';
 import { initializeSubductionFlags } from './forces.ts';
 import { updatePlateMotion } from './motion.ts';
+import { anyEventEnabled, applyDiscreteEvents } from './events.ts';
 import { applyVolcano, initializeHotspots } from './volcano.ts';
 import {
   type SimInitInput,
@@ -95,6 +96,7 @@ export {
   DEFAULT_SIMULATION_CONFIG,
 } from './state.ts';
 export type {
+  EventLog,
   SimulationProcessConfig,
   SimInitInput,
   PlateTable,
@@ -117,6 +119,17 @@ export {
   solveSymmetric3x3,
 } from './forces.ts';
 export { updatePlateMotion } from './motion.ts';
+export {
+  EVENT_COLLISION_LOCK,
+  EVENT_CONTINENTAL_RIFT,
+  EVENT_SLAB_BREAKOFF,
+  EVENT_SMALL_PLATE_MERGE,
+  EVENT_SUBDUCTION_INITIATION,
+  anyEventEnabled,
+  applyDiscreteEvents,
+  mergePlatesCollision,
+  mergeSmallPlate,
+} from './events.ts';
 export { smoothedSegmentNormal } from './boundary.ts';
 export { applyErosion, buildErosionFlowTree } from './erosion.ts';
 export {
@@ -230,5 +243,26 @@ export function stepSimulation(state: SimState): void {
     profiler.begin('elevationAfterErosion');
     computeElevation(state);
     profiler.end('elevationAfterErosion');
+  }
+
+  // Discrete events (M5 stage (3), spec 5.4): judged at the
+  // end of the step, after boundary reclassification. When
+  // every event is off this section is skipped entirely, so
+  // alpha = 0 + events off reproduces the M4 golden hashes.
+  if (anyEventEnabled(state)) {
+    profiler.begin('events');
+    classifyBoundary(state);
+    const slotsBefore = state.plates.count;
+    const activeBefore = state.plates.activeCount;
+    applyDiscreteEvents(state);
+    if (
+      state.plates.count !== slotsBefore ||
+      state.plates.activeCount !== activeBefore
+    ) {
+      // Plate ids changed: refresh segments so the next
+      // step's force balance sees the merged plates.
+      classifyBoundary(state);
+    }
+    profiler.end('events');
   }
 }

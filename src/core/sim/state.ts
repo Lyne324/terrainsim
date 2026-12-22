@@ -190,6 +190,23 @@ export interface SimulationProcessConfig {
   forceSingularRelativeEpsilon: number;
   /** Fixed plate-table capacity; ids are never reused (M5). */
   plateCapacity: number;
+  // M5 stage (3): discrete events (spec 5.4).
+  /** Merges are skipped at or below this active plate count. */
+  minPlateCount: number;
+  eventCollisionLockEnabled: boolean;
+  collisionLockVnMaxCmYr: number;
+  collisionLockDurationMyr: number;
+  eventSlabBreakoffEnabled: boolean;
+  slabBreakoffDelayMyr: number;
+  eventSmallPlateMergeEnabled: boolean;
+  smallPlateAreaFraction: number;
+  thinSliverMinCells: number;
+  thinSliverBorderFraction: number;
+  thinSliverMaxDistanceCells: number;
+  eventSubductionInitiationEnabled: boolean;
+  subductionInitiationAgeMyr: number;
+  subductionInitiationProbabilityPerMyr: number;
+  eventLogCapacity: number;
 }
 
 /** Manual hotspot definition: mantle-frame position and strength. */
@@ -229,11 +246,15 @@ export interface SimInitInput {
 }
 
 export interface PlateTable {
-  /** Number of plate slots in use (ids 0..count-1 so far). */
+  /** Number of plate slots allocated (ids 0..count-1 so far). */
   count: number;
+  /** Currently active plates (merges deactivate slots, M5). */
+  activeCount: number;
   /** Fixed capacity the arrays are allocated at (M5). */
   capacity: number;
   id: Uint16Array;
+  /** 1 = active plate; merged-away slots are 0 (M5 stage (3)). */
+  active: Uint8Array;
   /** Cumulative rotation, local -> world, [x,y,z,w] per plate. */
   quaternion: Float64Array;
   /**
@@ -462,6 +483,30 @@ export interface SimWorkBuffers {
   plateTorqueByType: Float64Array;
   /** Capped omega_target of the latest motion update (3/plate). */
   plateOmegaTarget: Float64Array;
+  // Discrete-event work buffers (M5 stage (3)).
+  eventPairVnSum: Float64Array;
+  eventPairSegmentCount: Int32Array;
+  eventPlateArea: Float64Array;
+  eventPlateCellCount: Int32Array;
+  eventPlateBorderCount: Int32Array;
+  eventContactCount: Int32Array;
+}
+
+/** Discrete-event log (M5 stage (3)), fixed capacity SoA. */
+export interface EventLog {
+  capacity: number;
+  count: number;
+  /** Entries dropped because the log was full. */
+  overflowCount: number;
+  timeMyr: Float64Array;
+  /** EVENT_* type per entry. */
+  type: Uint8Array;
+  /** Unit-vector position, 3 per entry. */
+  position: Float32Array;
+  plateA: Int32Array;
+  plateB: Int32Array;
+  /** Resulting plate id (merge target / new plate), or -1. */
+  plateNew: Int32Array;
 }
 
 export interface SimState {
@@ -489,6 +534,21 @@ export interface SimState {
    * (slab breakoff).
    */
   subductionFlags: Uint8Array;
+  /**
+   * Per unordered pair (index min*capacity+max) continuous
+   * continental-collision timers, Myr (M5 stage (3)):
+   * collisionAgeMyr counts while continental-continental
+   * convergent segments exist (slab breakoff), and
+   * collisionLockDurationMyr counts while their mean v_n is
+   * below the locking threshold. slabBreakoffDone marks a
+   * pair whose breakoff already fired for this collision.
+   */
+  collisionAgeMyr: Float32Array;
+  collisionLockDurationMyr: Float32Array;
+  slabBreakoffDone: Uint8Array;
+  eventLog: EventLog;
+  /** Dedicated RNG stream for stochastic events (seeded). */
+  eventRng: Rng;
   work: SimWorkBuffers;
   diagnostics: SimDiagnostics;
 }
@@ -709,9 +769,43 @@ function resolveConfig(
     config.forceSingularRelativeEpsilon < 0 ||
     !Number.isInteger(config.plateCapacity) ||
     config.plateCapacity < 1 ||
-    config.plateCapacity > 0xffff
+    config.plateCapacity > 0xffff ||
+    !Number.isInteger(config.minPlateCount) ||
+    config.minPlateCount < 1 ||
+    !Number.isFinite(config.collisionLockVnMaxCmYr) ||
+    config.collisionLockVnMaxCmYr < 0 ||
+    !Number.isFinite(config.collisionLockDurationMyr) ||
+    config.collisionLockDurationMyr <= 0 ||
+    !Number.isFinite(config.slabBreakoffDelayMyr) ||
+    config.slabBreakoffDelayMyr <= 0 ||
+    !Number.isFinite(config.smallPlateAreaFraction) ||
+    config.smallPlateAreaFraction < 0 ||
+    config.smallPlateAreaFraction >= 1 ||
+    !Number.isInteger(config.thinSliverMinCells) ||
+    config.thinSliverMinCells < 1 ||
+    !Number.isFinite(config.thinSliverBorderFraction) ||
+    config.thinSliverBorderFraction < 0 ||
+    config.thinSliverBorderFraction > 1 ||
+    !Number.isInteger(config.thinSliverMaxDistanceCells) ||
+    config.thinSliverMaxDistanceCells < 0 ||
+    !Number.isFinite(config.subductionInitiationAgeMyr) ||
+    config.subductionInitiationAgeMyr < 0 ||
+    !Number.isFinite(config.subductionInitiationProbabilityPerMyr) ||
+    config.subductionInitiationProbabilityPerMyr < 0 ||
+    !Number.isInteger(config.eventLogCapacity) ||
+    config.eventLogCapacity < 1
   ) {
     throw new RangeError('Invalid plate-motion config value');
+  }
+  for (const key of [
+    'eventCollisionLockEnabled',
+    'eventSlabBreakoffEnabled',
+    'eventSmallPlateMergeEnabled',
+    'eventSubductionInitiationEnabled',
+  ] as const) {
+    if (typeof config[key] !== 'boolean') {
+      throw new RangeError(`${key} must be a boolean`);
+    }
   }
   if (config.initialSubductionPairs !== null) {
     if (!Array.isArray(config.initialSubductionPairs)) {
@@ -829,8 +923,10 @@ export function createSimState(
   }
   const plates: PlateTable = {
     count: plateCount,
+    activeCount: plateCount,
     capacity: plateCapacity,
     id: new Uint16Array(plateCapacity),
+    active: new Uint8Array(plateCapacity),
     quaternion: new Float64Array(plateCapacity * 4),
     omega: new Float64Array(plateCapacity * 3),
     omega0: new Float64Array(plateCapacity * 3),
@@ -841,6 +937,7 @@ export function createSimState(
   plates.omega0.set(init.omega0);
   for (let plate = 0; plate < plateCount; plate += 1) {
     plates.id[plate] = plate;
+    plates.active[plate] = 1;
     plates.quaternion[plate * 4 + 3] = 1;
   }
 
@@ -1047,8 +1144,31 @@ export function createSimState(
       plateForceByType: new Float64Array(plateCapacity * 9),
       plateTorqueByType: new Float64Array(plateCapacity * 9),
       plateOmegaTarget: new Float64Array(plateCapacity * 3),
+      eventPairVnSum: new Float64Array(plateCapacity * plateCapacity),
+      eventPairSegmentCount: new Int32Array(plateCapacity * plateCapacity),
+      eventPlateArea: new Float64Array(plateCapacity),
+      eventPlateCellCount: new Int32Array(plateCapacity),
+      eventPlateBorderCount: new Int32Array(plateCapacity),
+      eventContactCount: new Int32Array(plateCapacity * plateCapacity),
     },
     subductionFlags: new Uint8Array(plateCapacity * plateCapacity),
+    collisionAgeMyr: new Float32Array(plateCapacity * plateCapacity),
+    collisionLockDurationMyr: new Float32Array(
+      plateCapacity * plateCapacity,
+    ),
+    slabBreakoffDone: new Uint8Array(plateCapacity * plateCapacity),
+    eventLog: {
+      capacity: resolved.eventLogCapacity,
+      count: 0,
+      overflowCount: 0,
+      timeMyr: new Float64Array(resolved.eventLogCapacity),
+      type: new Uint8Array(resolved.eventLogCapacity),
+      position: new Float32Array(resolved.eventLogCapacity * 3),
+      plateA: new Int32Array(resolved.eventLogCapacity),
+      plateB: new Int32Array(resolved.eventLogCapacity),
+      plateNew: new Int32Array(resolved.eventLogCapacity),
+    },
+    eventRng: createRng(deriveSeed(seed, 'events')),
     diagnostics: createDiagnostics(plateCapacity),
   };
   for (let cell = 0; cell < cellCount; cell += 1) {

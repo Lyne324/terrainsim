@@ -125,7 +125,13 @@ describe('sim golden hashes (pre-refactor behaviour)', () => {
             erosionEnabled: false,
             // M5 stage (1): alpha = 0 freezes omega, reproducing
             // the fixed-omega M3/M4 baseline hashes exactly.
+            // Stage (3): events off as well (the guardrail is
+            // alpha = 0 AND events off).
             motionAlpha: 0,
+            eventCollisionLockEnabled: false,
+            eventSlabBreakoffEnabled: false,
+            eventSmallPlateMergeEnabled: false,
+            eventSubductionInitiationEnabled: false,
           },
           seed,
         );

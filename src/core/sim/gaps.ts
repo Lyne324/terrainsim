@@ -580,8 +580,17 @@ export function fillGaps(state: SimState): void {
     const plate = work.gapPlateA[g]!;
     if (plate < 0) {
       // No determined cell within range (degenerate empty world):
-      // assign a nominal oceanic cell on plate 0 and count the skip.
-      fields.plateId[gapCell] = 0;
+      // assign a nominal oceanic cell on the first active plate
+      // (plate 0 may have merged away, M5 stage (3)) and count
+      // the skip.
+      let fallbackPlate = 0;
+      while (
+        fallbackPlate < state.plates.count &&
+        state.plates.active[fallbackPlate] !== 1
+      ) {
+        fallbackPlate += 1;
+      }
+      fields.plateId[gapCell] = fallbackPlate;
       fields.crustType[gapCell] = CRUST_OCEANIC;
       fields.thickness[gapCell] = config.oceanicThicknessKm;
       fields.age[gapCell] = 0;

@@ -96,6 +96,12 @@ export const VOLCANIC_MAX_KM_CONTINENTAL = 2.5;
 // omega_target in the motion update; see velocityMaxCmYr below.
 export const VELOCITY_MAX_CM_YR = 15;
 
+// Plate-count guard (M5 stage (3), provisional): merges
+// (collision locking, small-plate merging) are skipped while
+// the active plate count is at or below this, so events
+// cannot collapse the world to one or two plates.
+export const MIN_PLATE_COUNT = 4;
+
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
 export const SIMULATION_PROCESS_DEFAULTS = {
@@ -457,6 +463,40 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // would exceed the capacity is skipped and recorded in
   // diagnostics (stage (3) events).
   plateCapacity: 128,
+  // Discrete events (M5 stage (3), spec 5.4). Each event can
+  // be switched off individually; alpha = 0 with all events
+  // off reproduces the M4 golden hashes.
+  minPlateCount: MIN_PLATE_COUNT,
+  eventCollisionLockEnabled: true,
+  // Continental-continental convergence slower than this
+  // (mean v_n over the pair's segments) for the duration
+  // below locks the two plates into one (new id).
+  collisionLockVnMaxCmYr: 1,
+  collisionLockDurationMyr: 15,
+  eventSlabBreakoffEnabled: true,
+  // This long after continental collision begins for a pair,
+  // its subduction flags are cleared (slab pull becomes 0).
+  slabBreakoffDelayMyr: 30,
+  eventSmallPlateMergeEnabled: true,
+  // Plates below this fraction of the globe area, or thin
+  // slivers (the diagnostics definition: at least
+  // thinSliverMinCells cells, every cell within
+  // thinSliverMaxDistanceCells steps of another plate, at
+  // least thinSliverBorderFraction of cells bordering
+  // another plate), merge into their longest-contact
+  // neighbour.
+  smallPlateAreaFraction: 0.001,
+  thinSliverMinCells: 20,
+  thinSliverBorderFraction: 0.5,
+  thinSliverMaxDistanceCells: 2,
+  eventSubductionInitiationEnabled: true,
+  // Oceanic crust older than this at a convergent boundary
+  // starts subducting with this probability per Myr per
+  // boundary cell.
+  subductionInitiationAgeMyr: 120,
+  subductionInitiationProbabilityPerMyr: 0.02,
+  // Fixed-capacity event log (time, type, position, plates).
+  eventLogCapacity: 1024,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).

@@ -220,6 +220,15 @@ export interface SimDiagnostics {
   motionSingularResistanceCount: number;
   /** Plates whose omega_target was scaled by the speed cap. */
   motionVelocityTargetCappedCount: number;
+  // Discrete-event counters (M5 stage (3), spec 5.4), per step.
+  eventCollisionLockCount: number;
+  eventSlabBreakoffCount: number;
+  eventSmallPlateMergeCount: number;
+  eventSubductionInitiationCount: number;
+  /** Merges skipped by the MIN_PLATE_COUNT guard, per step. */
+  eventMergeGuardSkippedCount: number;
+  /** Merges/splits skipped for plate-table capacity. */
+  eventCapacitySkippedCount: number;
 }
 export function createDiagnostics(plateCount: number): SimDiagnostics {
   return {
@@ -301,6 +310,12 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     motionVelocityChangeLimitedCount: 0,
     motionSingularResistanceCount: 0,
     motionVelocityTargetCappedCount: 0,
+    eventCollisionLockCount: 0,
+    eventSlabBreakoffCount: 0,
+    eventSmallPlateMergeCount: 0,
+    eventSubductionInitiationCount: 0,
+    eventMergeGuardSkippedCount: 0,
+    eventCapacitySkippedCount: 0,
   };
 }
 
@@ -383,4 +398,10 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.motionVelocityChangeLimitedCount = 0;
   diagnostics.motionSingularResistanceCount = 0;
   diagnostics.motionVelocityTargetCappedCount = 0;
+  diagnostics.eventCollisionLockCount = 0;
+  diagnostics.eventSlabBreakoffCount = 0;
+  diagnostics.eventSmallPlateMergeCount = 0;
+  diagnostics.eventSubductionInitiationCount = 0;
+  diagnostics.eventMergeGuardSkippedCount = 0;
+  diagnostics.eventCapacitySkippedCount = 0;
 }
