@@ -64,6 +64,7 @@ import { fillGaps, thinRiftMargins } from './gaps.ts';
 import { resample } from './resample.ts';
 import { rotatePlates, updateRotationMatrices } from './rotate.ts';
 import { applyErosion } from './erosion.ts';
+import { updateSeaLevel } from './sea.ts';
 import { initializeSubductionFlags } from './forces.ts';
 import { updatePlateMotion } from './motion.ts';
 import { anyEventEnabled, applyDiscreteEvents } from './events.ts';
@@ -136,6 +137,13 @@ export {
 export { smoothedSegmentNormal } from './boundary.ts';
 export { applyErosion, buildErosionFlowTree } from './erosion.ts';
 export {
+  heightAboveSeaLevel,
+  isLand,
+  landAreaFraction,
+  updateSeaLevel,
+  type SeaLevelMode,
+} from './sea.ts';
+export {
   UniformClimate,
   createClimateProvider,
   type ClimateProvider,
@@ -171,51 +179,55 @@ export function createSimState(
  */
 export function stepSimulation(state: SimState): void {
   const { profiler, config, diagnostics } = state;
+  const endSection = (section: string): void => {
+    profiler.end(section);
+    state.sectionObserver?.(state, section);
+  };
   resetDiagnostics(diagnostics);
   state.step += 1;
   state.timeMyr += config.dtMyr;
 
   profiler.begin('forces');
   updatePlateMotion(state);
-  profiler.end('forces');
+  endSection('forces');
 
   profiler.begin('rotate');
   rotatePlates(state);
-  profiler.end('rotate');
+  endSection('rotate');
 
   profiler.begin('assign');
   updateSampleCells(state);
   buildBuckets(state);
   assignCells(state);
-  profiler.end('assign');
+  endSection('assign');
 
   profiler.begin('filter');
   if (config.majorityFilterEnabled) {
     majorityFilter(state);
   }
-  profiler.end('filter');
+  endSection('filter');
 
   profiler.begin('boundary');
   classifyBoundary(state);
   deleteOverlapLosers(state);
-  profiler.end('boundary');
+  endSection('boundary');
 
   profiler.begin('diverge');
   thinRiftMargins(state);
   fillGaps(state);
-  profiler.end('diverge');
+  endSection('diverge');
 
   profiler.begin('converge');
   converge(state);
-  profiler.end('converge');
+  endSection('converge');
 
   profiler.begin('volcano');
   applyVolcano(state);
-  profiler.end('volcano');
+  endSection('volcano');
 
   profiler.begin('age');
   ageCrust(state);
-  profiler.end('age');
+  endSection('age');
 
   profiler.begin('resample');
   if (
@@ -224,20 +236,24 @@ export function stepSimulation(state: SimState): void {
   ) {
     resample(state);
   }
-  profiler.end('resample');
+  endSection('resample');
 
   profiler.begin('diffuse');
   diffuseContinentalCrust(state);
-  profiler.end('diffuse');
+  endSection('diffuse');
 
   profiler.begin('isostasy');
   computeElevation(state);
-  profiler.end('isostasy');
+  endSection('isostasy');
+
+  // Sea level (stage (7)): adjusted before erosion so erosion,
+  // deposition and lithification use this step's sea level.
+  updateSeaLevel(state);
 
   if (config.erosionEnabled) {
     profiler.begin('erosion');
     applyErosion(state);
-    profiler.end('erosion');
+    endSection('erosion');
 
     // Erosion changed thickness/volcanic/sediment fields, so
     // elevation is recomputed in full. The cost is profiled
@@ -245,7 +261,7 @@ export function stepSimulation(state: SimState): void {
     // whether a changed-cells-only recomputation is needed.
     profiler.begin('elevationAfterErosion');
     computeElevation(state);
-    profiler.end('elevationAfterErosion');
+    endSection('elevationAfterErosion');
   }
 
   // Discrete events (M5 stage (3), spec 5.4): judged at the
@@ -266,6 +282,6 @@ export function stepSimulation(state: SimState): void {
       // step's force balance sees the merged plates.
       classifyBoundary(state);
     }
-    profiler.end('events');
+    endSection('events');
   }
 }

@@ -7,6 +7,10 @@ import { describe, expect, it } from 'vitest';
 import { createSphereGrid, type SphereGrid } from '../src/core/grid.ts';
 import { classifyBoundary } from '../src/core/sim/boundary.ts';
 import {
+  DEFAULT_INITIAL_GENERATION_CONFIG,
+  generateInitialState,
+} from '../src/core/init/index.ts';
+import {
   CRUST_CONTINENTAL,
   CRUST_OCEANIC,
   EVENT_COLLISION_LOCK,
@@ -18,6 +22,7 @@ import {
   splitPlateContinentalRift,
   computeForces,
   createSimState,
+  stepSimulation,
   type SimInitInput,
   type SimState,
   type SimulationProcessConfig,
@@ -376,4 +381,67 @@ describe('event invariants', () => {
       expect(Number.isFinite(state.fields.elevation[cell]!)).toBe(true);
     }
   });
+});
+
+describe('M5 acceptance 5.6c/e', () => {
+  it('collision decelerates both plates to <=50% within 30 Myr', () => {
+    const state = scenarioState(
+      {
+        plateCount: 2,
+        plateOf: hemispherePlate,
+        crustOf: () => CRUST_CONTINENTAL,
+        omega: [omegaZ(5), omegaZ(-5)],
+      },
+      { ...EVENTS_OFF, motionAlpha: 1 },
+    );
+    const speed = (plate: number): number =>
+      (Math.hypot(
+        state.plates.omega[plate * 3]!,
+        state.plates.omega[plate * 3 + 1]!,
+        state.plates.omega[plate * 3 + 2]!,
+      ) *
+        RADIUS_KM) /
+      10;
+    let reachedStep = -1;
+    for (let step = 1; step <= 30; step += 1) {
+      stepSimulation(state);
+      if (speed(0) <= 2.5 && speed(1) <= 2.5) {
+        reachedStep = step;
+        break;
+      }
+    }
+    expect(reachedStep).toBeGreaterThan(0);
+    expect(reachedStep).toBeLessThanOrEqual(30);
+  });
+
+  it('same seed and config reproduce exactly, events included', () => {
+    const runOnce = (): string => {
+      const grid = createSphereGrid(5);
+      const state = createSimState(
+        generateInitialState(grid, DEFAULT_INITIAL_GENERATION_CONFIG, 7),
+        grid,
+        { motionAlpha: 1 },
+        7,
+      );
+      for (let step = 0; step < 25; step += 1) stepSimulation(state);
+      const parts: string[] = [];
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        parts.push(
+          `${state.fields.plateId[cell]},${state.fields.thickness[cell]},${state.fields.elevation[cell]}`,
+        );
+      }
+      for (let plate = 0; plate < state.plates.count; plate += 1) {
+        parts.push(
+          `${state.plates.active[plate]},${state.plates.omega[plate * 3]},${state.plates.omega[plate * 3 + 1]},${state.plates.omega[plate * 3 + 2]}`,
+        );
+      }
+      for (let index = 0; index < state.eventLog.count; index += 1) {
+        parts.push(
+          `${state.eventLog.timeMyr[index]},${state.eventLog.type[index]},${state.eventLog.plateA[index]},${state.eventLog.plateB[index]},${state.eventLog.plateNew[index]}`,
+        );
+      }
+      return parts.join(';');
+    };
+    expect(runOnce()).toBe(runOnce());
+  }, 60_000);
 });

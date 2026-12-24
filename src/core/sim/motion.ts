@@ -35,6 +35,46 @@ export function updatePlateMotion(state: SimState): void {
   if (alpha === 0) {
     return;
   }
+  // Experiment (M5 stage (6)): scale the spin component of
+  // omega_eq about each plate's centroid. Default factor 1
+  // leaves omega_eq untouched (golden behaviour).
+  if (config.motionSpinFactor !== 1) {
+    const { grid, fields } = state;
+    const centroids = new Float64Array(plates.capacity * 3);
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const plate = fields.plateId[cell]!;
+      const area = grid.areas[cell]!;
+      const source = cell * 3;
+      const target = plate * 3;
+      centroids[target] = centroids[target]! + grid.positions[source]! * area;
+      centroids[target + 1] =
+        centroids[target + 1]! + grid.positions[source + 1]! * area;
+      centroids[target + 2] =
+        centroids[target + 2]! + grid.positions[source + 2]! * area;
+    }
+    for (let plate = 0; plate < plates.count; plate += 1) {
+      const offset = plate * 3;
+      const length = Math.hypot(
+        centroids[offset]!,
+        centroids[offset + 1]!,
+        centroids[offset + 2]!,
+      );
+      if (length === 0) continue;
+      const cx = centroids[offset]! / length;
+      const cy = centroids[offset + 1]! / length;
+      const cz = centroids[offset + 2]! / length;
+      const spin =
+        work.plateOmegaEq[offset]! * cx +
+        work.plateOmegaEq[offset + 1]! * cy +
+        work.plateOmegaEq[offset + 2]! * cz;
+      const cut = (1 - config.motionSpinFactor) * spin;
+      work.plateOmegaEq[offset] = work.plateOmegaEq[offset]! - cut * cx;
+      work.plateOmegaEq[offset + 1] =
+        work.plateOmegaEq[offset + 1]! - cut * cy;
+      work.plateOmegaEq[offset + 2] =
+        work.plateOmegaEq[offset + 2]! - cut * cz;
+    }
+  }
   const factor = Math.min(1, config.dtMyr / config.motionRelaxationTauMyr);
   // |delta omega| * R is the maximum surface-speed change
   // (km/Myr); cap it at the configured cm/yr per step.

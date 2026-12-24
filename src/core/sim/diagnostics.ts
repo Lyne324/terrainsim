@@ -231,6 +231,8 @@ export interface SimDiagnostics {
   eventCollisionGuardSkippedCount: number;
   eventSmallPlateGuardSkippedCount: number;
   eventRiftCount: number;
+  /** Steps where keepLandFraction sea level hit its limit. */
+  seaLevelClampedCount: number;
   eventRiftCapacitySkippedCount: number;
   /** Plates created by a split below 0.1% globe area. */
   eventTinyPlateCreatedCount: number;
@@ -325,6 +327,7 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     eventCollisionGuardSkippedCount: 0,
     eventSmallPlateGuardSkippedCount: 0,
     eventRiftCount: 0,
+    seaLevelClampedCount: 0,
     eventRiftCapacitySkippedCount: 0,
     eventTinyPlateCreatedCount: 0,
     eventCapacitySkippedCount: 0,

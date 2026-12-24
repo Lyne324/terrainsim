@@ -19,6 +19,7 @@ export type DisplayLayer =
 export interface MapOverlays {
   boundaries: boolean;
   velocity: boolean;
+  forces: boolean;
   graticule: boolean;
   hotspots: boolean;
 }
@@ -311,7 +312,9 @@ function writeColor(
   offset: number,
 ): void {
   if (layer === 'elevation') {
-    const color = elevationColorRgb(state.elevationM[cell]!);
+    const color = elevationColorRgb(
+      state.elevationM[cell]! - (state.seaLevelM ?? 0),
+    );
     target[offset] = color[0];
     target[offset + 1] = color[1];
     target[offset + 2] = color[2];
@@ -460,7 +463,8 @@ function drawGraticules(
   context.restore();
 }
 
-function drawVelocityArrows(
+function drawPlateArrows(
+  kind: 'velocity' | 'forces',
   context: CanvasRenderingContext2D,
   grid: SphereGrid,
   state: GeneratedInitialState,
@@ -485,8 +489,9 @@ function drawVelocityArrows(
     totalArea[plate] = totalArea[plate]! + area;
   }
   context.save();
-  context.strokeStyle = '#fff4bd';
-  context.fillStyle = '#fff4bd';
+  const color = kind === 'forces' ? MAP_DEFAULTS.forceArrowColor : '#fff4bd';
+  context.strokeStyle = color;
+  context.fillStyle = color;
   context.lineWidth = MAP_DEFAULTS.velocityArrowLineWidthPx;
   for (let plate = 0; plate < state.plateCount; plate += 1) {
     const offset = plate * 3;
@@ -512,13 +517,36 @@ function drawVelocityArrows(
     );
     if (center === null) continue;
 
-    const omegaOffset = plate * 3;
-    const omegaX = state.omega0[omegaOffset]!;
-    const omegaY = state.omega0[omegaOffset + 1]!;
-    const omegaZ = state.omega0[omegaOffset + 2]!;
-    const velocityX = omegaY * z - omegaZ * y;
-    const velocityY = omegaZ * x - omegaX * z;
-    const velocityZ = omegaX * y - omegaY * x;
+    if (state.plateActive !== undefined && state.plateActive[plate] !== 1) {
+      continue;
+    }
+    let velocityX: number;
+    let velocityY: number;
+    let velocityZ: number;
+    if (kind === 'forces') {
+      if (state.plateForceByType === undefined) continue;
+      let fx = 0;
+      let fy = 0;
+      let fz = 0;
+      for (let type = 0; type < 3; type += 1) {
+        const forceOffset = plate * 9 + type * 3;
+        fx += state.plateForceByType[forceOffset]!;
+        fy += state.plateForceByType[forceOffset + 1]!;
+        fz += state.plateForceByType[forceOffset + 2]!;
+      }
+      const radial = fx * x + fy * y + fz * z;
+      velocityX = fx - radial * x;
+      velocityY = fy - radial * y;
+      velocityZ = fz - radial * z;
+    } else {
+      const omegaOffset = plate * 3;
+      const omegaX = state.omega0[omegaOffset]!;
+      const omegaY = state.omega0[omegaOffset + 1]!;
+      const omegaZ = state.omega0[omegaOffset + 2]!;
+      velocityX = omegaY * z - omegaZ * y;
+      velocityY = omegaZ * x - omegaX * z;
+      velocityZ = omegaX * y - omegaY * x;
+    }
     const velocityLength = Math.hypot(velocityX, velocityY, velocityZ);
     if (velocityLength === 0) continue;
     const tangentX = velocityX / velocityLength;
@@ -760,7 +788,21 @@ export function createMap2D(
       );
     }
     if (overlays.velocity) {
-      drawVelocityArrows(
+      drawPlateArrows(
+        'velocity',
+        context,
+        grid,
+        currentState,
+        projection,
+        centerLatitude,
+        centerLongitude,
+        width,
+        height,
+      );
+    }
+    if (overlays.forces) {
+      drawPlateArrows(
+        'forces',
         context,
         grid,
         currentState,

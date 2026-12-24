@@ -97,4 +97,12 @@ export interface GeneratedInitialState {
     position: Float64Array;
     strength: Float64Array;
   };
+  // M5 display fields from a running simulation: active
+  // plate slots and per-plate force by type
+  // (plateForceByType layout: plate*9 + type*3 + axis,
+  // types slab pull / ridge push / collision resistance).
+  plateActive?: Uint8Array;
+  plateForceByType?: Float64Array;
+  /** Current sea level, m (stage (7)); display heights are relative. */
+  seaLevelM?: number;
 }

@@ -128,6 +128,8 @@ describe('sim golden hashes (pre-refactor behaviour)', () => {
             // Stage (3): events off as well (the guardrail is
             // alpha = 0 AND events off).
             motionAlpha: 0,
+            motionSpinFactor: 1,
+            seaLevelMode: 'fixed',
             eventCollisionLockEnabled: false,
             eventSlabBreakoffEnabled: false,
             eventSmallPlateMergeEnabled: false,

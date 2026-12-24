@@ -403,6 +403,19 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // plate's maximum surface speed by at most 0.5 cm/yr.
   motionAlpha: 1.0,
   motionRelaxationTauMyr: 8,
+  // Scales the spin component (about the plate centroid) of
+  // omega_eq. Stage (6) diagnostics: 0.2 nearly eliminates
+  // spin edge speed; adopted as default in stage (7).
+  motionSpinFactor: 0.2,
+  // Sea level (M5 stage (7)): keepLandFraction moves sea
+  // level so the land area fraction stays at its step-0
+  // value; fixed keeps it at PLANET_DEFAULTS.seaLevelM.
+  seaLevelMode: 'keepLandFraction',
+  seaLevelMaxStepM: 50,
+  seaLevelLimitM: 500,
+  seaLevelHistogramBinM: 10,
+  seaLevelHistogramMinM: -8000,
+  seaLevelHistogramBins: 1600,
   motionMaxSurfaceSpeedChangeCmYr: 0.5,
   // Physical speed cap (M5 stage (2)): omega_target is scaled
   // down so its maximum surface speed never exceeds this. A
@@ -681,6 +694,13 @@ export const INITIAL_GENERATION_DEFAULTS = {
     globeArrowLength: 0.12,
     globeArrowHeadLength: 0.04,
     globeArrowHeadWidth: 0.025,
+    // Force arrows (M5 stage (5)): length scales with
+    // log10(1 + |F| / reference) between min and max.
+    forceArrowColor: '#ff8a5c',
+    forceArrowReference: 1000,
+    globeForceArrowMinLength: 0.04,
+    globeForceArrowMaxLength: 0.2,
+    forceArrowAngleRad: 0.09,
     // Hotspot overlay markers (M4): 2D circle radius in px
     // (scaled by strength) and 3D sphere radius / lift.
     hotspotMarkerRadiusPx: 6,

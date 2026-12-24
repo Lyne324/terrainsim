@@ -163,6 +163,13 @@ export interface SimulationProcessConfig {
   // Defaults and calibration notes in src/config/defaults.ts.
   /** Automatic-change strength alpha, 0..1 (0 = omega frozen). */
   motionAlpha: number;
+  motionSpinFactor: number;
+  seaLevelMode: 'fixed' | 'keepLandFraction';
+  seaLevelMaxStepM: number;
+  seaLevelLimitM: number;
+  seaLevelHistogramBinM: number;
+  seaLevelHistogramMinM: number;
+  seaLevelHistogramBins: number;
   /** Relaxation time tau toward the target omega, Myr. */
   motionRelaxationTauMyr: number;
   /** Per-step cap on maximum-surface-speed change, cm/yr. */
@@ -500,6 +507,7 @@ export interface SimWorkBuffers {
   eventPlateCellCount: Int32Array;
   eventPlateBorderCount: Int32Array;
   eventContactCount: Int32Array;
+  seaLevelHistogram: Float64Array;
 }
 
 /** Discrete-event log (M5 stage (3)), fixed capacity SoA. */
@@ -526,6 +534,16 @@ export interface SimState {
   step: number;
   rng: Rng;
   profiler: Profiler;
+  /**
+   * Optional observer called after each step section
+   * (bench volume-balance accounting, M5 stage (5)).
+   * Null in normal runs; never affects the simulation.
+   */
+  sectionObserver: ((state: SimState, section: string) => void) | null;
+  /** Current sea level, m (stage (7)); see sea.ts. */
+  seaLevelM: number;
+  /** Step-0 land area fraction (keepLandFraction target). */
+  targetLandFraction: number;
   fields: WorldFields;
   plates: PlateTable;
   samples: CrustSamples;
@@ -757,6 +775,20 @@ function resolveConfig(
     !Number.isFinite(config.motionAlpha) ||
     config.motionAlpha < 0 ||
     config.motionAlpha > 1 ||
+    !Number.isFinite(config.motionSpinFactor) ||
+    config.motionSpinFactor < 0 ||
+    config.motionSpinFactor > 1 ||
+    (config.seaLevelMode !== 'fixed' &&
+      config.seaLevelMode !== 'keepLandFraction') ||
+    !Number.isFinite(config.seaLevelMaxStepM) ||
+    config.seaLevelMaxStepM <= 0 ||
+    !Number.isFinite(config.seaLevelLimitM) ||
+    config.seaLevelLimitM < 0 ||
+    !Number.isFinite(config.seaLevelHistogramBinM) ||
+    config.seaLevelHistogramBinM <= 0 ||
+    !Number.isFinite(config.seaLevelHistogramMinM) ||
+    !Number.isInteger(config.seaLevelHistogramBins) ||
+    config.seaLevelHistogramBins < 1 ||
     !Number.isFinite(config.motionRelaxationTauMyr) ||
     config.motionRelaxationTauMyr <= 0 ||
     !Number.isFinite(config.motionMaxSurfaceSpeedChangeCmYr) ||
@@ -1029,6 +1061,18 @@ export function createSimState(
     step: 0,
     rng: createRng(deriveSeed(seed, 'simulation')),
     profiler: createProfiler(resolved.profilerEnabled),
+    sectionObserver: null,
+    seaLevelM: resolved.seaLevelM,
+    targetLandFraction: (() => {
+      let land = 0;
+      let total = 0;
+      for (let cell = 0; cell < cellCount; cell += 1) {
+        const area = grid.areas[cell]!;
+        total += area;
+        if (init.elevationM[cell]! > resolved.seaLevelM) land += area;
+      }
+      return total > 0 ? land / total : 0;
+    })(),
     fields: {
       elevation: new Float32Array(init.elevationM),
       plateId: new Uint16Array(init.plateId),
@@ -1187,12 +1231,11 @@ export function createSimState(
       eventPlateCellCount: new Int32Array(plateCapacity),
       eventPlateBorderCount: new Int32Array(plateCapacity),
       eventContactCount: new Int32Array(plateCapacity * plateCapacity),
+      seaLevelHistogram: new Float64Array(resolved.seaLevelHistogramBins),
     },
     subductionFlags: new Uint8Array(plateCapacity * plateCapacity),
     collisionAgeMyr: new Float32Array(plateCapacity * plateCapacity),
-    collisionLockDurationMyr: new Float32Array(
-      plateCapacity * plateCapacity,
-    ),
+    collisionLockDurationMyr: new Float32Array(plateCapacity * plateCapacity),
     slabBreakoffDone: new Uint8Array(plateCapacity * plateCapacity),
     eventLog: {
       capacity: resolved.eventLogCapacity,

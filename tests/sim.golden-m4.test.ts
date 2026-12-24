@@ -134,6 +134,8 @@ describe('sim golden hashes (M4 volcano + erosion on)', () => {
           grid,
           {
             motionAlpha: 0,
+            motionSpinFactor: 1,
+            seaLevelMode: 'fixed',
             // Stage (3): events off (alpha = 0 AND events off
             // is the golden guardrail).
             eventCollisionLockEnabled: false,
@@ -152,4 +154,20 @@ describe('sim golden hashes (M4 volcano + erosion on)', () => {
       }, 60_000);
     }
   }
+});
+
+describe('sim golden hash (M5 stage (7) new defaults)', () => {
+  it('n=5 seed=1 50 steps, all defaults', () => {
+    const grid = createSphereGrid(5);
+    const initial = generateInitialState(
+      grid,
+      DEFAULT_INITIAL_GENERATION_CONFIG,
+      1,
+    );
+    const state = createSimState(initial, grid, {}, 1);
+    for (let step = 0; step < 50; step += 1) {
+      stepSimulation(state);
+    }
+    expect(hashState(state)).toBe('0a44e84c2317f453');
+  }, 60_000);
 });
