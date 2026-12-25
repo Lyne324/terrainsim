@@ -85,7 +85,7 @@ input {
   position: absolute;
   z-index: 2;
   top: 0.85rem;
-  bottom: 0.85rem;
+  bottom: 12.5rem;
   left: 0.85rem;
   display: flex;
   flex-direction: column;
@@ -488,5 +488,174 @@ p {
     bottom: 12rem;
     min-width: auto;
     max-width: 11rem;
+  }
+}
+
+/* Playback bar (M6 stage A, spec 8.1 bottom region). */
+.playback-bar {
+  position: absolute;
+  z-index: 2;
+  right: 0.85rem;
+  bottom: 0.85rem;
+  left: 22.6rem;
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid #ffffff24;
+  border-radius: 0.9rem;
+  background: #101820ed;
+  box-shadow: 0 0.5rem 2rem #0005;
+  backdrop-filter: blur(0.75rem);
+  color: #d3e2e8;
+  font-size: 0.72rem;
+}
+
+.playback-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.playback-bar button {
+  min-height: 1.9rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid #49606e;
+  border-radius: 0.38rem;
+  color: #d3e2e8;
+  background: #263843;
+  cursor: pointer;
+}
+
+.playback-bar button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.playback-bar .playback-play {
+  border: 0;
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 750;
+}
+
+.playback-direction,
+.playback-presets {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border-radius: 0.45rem;
+  background: #0c151c;
+}
+
+.playback-direction button,
+.playback-presets button {
+  border: 0;
+  background: transparent;
+  color: #afbec8;
+}
+
+.playback-direction button.selected,
+.playback-presets button.selected {
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 700;
+}
+
+.playback-loop {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.playback-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.playback-computed {
+  margin-left: 0.6rem;
+  color: #91a4b0;
+}
+
+.playback-waiting {
+  margin-left: 0.6rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 99px;
+  color: #101820;
+  background: #f5c13c;
+  font-weight: 700;
+}
+
+.playback-slider {
+  flex: 1 1 12rem;
+  min-width: 8rem;
+}
+
+.playback-seek-form {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.playback-seek-form input {
+  width: 5.5rem;
+  min-height: 1.9rem;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid #49606e;
+  border-radius: 0.38rem;
+  color: #e8edf2;
+  background: #1b2a34;
+}
+
+.playback-speed input[type='range'] {
+  flex: 1 1 8rem;
+  min-width: 6rem;
+}
+
+.playback-speed output {
+  min-width: 3rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.playback-compute progress {
+  flex: 1 1 10rem;
+  min-width: 6rem;
+  height: 0.7rem;
+  accent-color: #69c5b4;
+}
+
+.playback-frame-info {
+  color: #91a4b0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keep the legend and cell info clear of the playback bar. */
+.legend {
+  bottom: 12.5rem;
+}
+
+.cell-info {
+  bottom: 24rem;
+}
+
+@media (max-width: 900px) {
+  .playback-bar {
+    left: 0.45rem;
+    right: 0.45rem;
+    bottom: 0.45rem;
+  }
+
+  .control-panel {
+    bottom: 14.5rem;
+  }
+
+  .legend {
+    bottom: 15rem;
+  }
+
+  .cell-info {
+    bottom: 26rem;
   }
 }

@@ -1,25 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_INITIAL_GENERATION_CONFIG,
-  generateInitialState,
-  type GeneratedInitialState,
   type InitialGenerationConfig,
 } from '../core/init/index.ts';
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import {
-  computeForces,
-  createSimState,
-  initializeHotspots,
-  stepSimulation,
-  type SimState,
-} from '../core/sim.ts';
-import {
   PARAMETER_RANGES,
+  PLAYBACK_DEFAULTS,
   RENDER_DEFAULTS,
   SIMULATION_DEFAULTS,
   SIMULATION_PROCESS_DEFAULTS,
 } from '../config/defaults.ts';
+import {
+  FrameStore,
+  createDisplayBuffers,
+  decodeFrame,
+  type DisplayBuffers,
+} from '../playback/frame.ts';
+import { advancePlayback, clampPlaybackSpeed } from '../playback/clock.ts';
+import type {
+  ComputeStatus,
+  SimulationProcessSettings,
+  WorkerCommand,
+  WorkerEvent,
+} from '../worker/protocol.ts';
+import PlaybackBar from './PlaybackBar.tsx';
 import {
   createGlobe,
   ELEVATION_COLOR_LEGEND,
@@ -33,25 +39,10 @@ import {
   type MapProjection,
 } from '../render/map2d.ts';
 
-interface ProcessSettings {
-  // M5: force-balance motion and discrete events. Initial
-  // values come from SIMULATION_PROCESS_DEFAULTS.
-  motionAlpha: number;
-  motionRelaxationTauMyr: number;
-  seaLevelMode: 'fixed' | 'keepLandFraction';
-  eventCollisionLockEnabled: boolean;
-  eventSlabBreakoffEnabled: boolean;
-  eventSmallPlateMergeEnabled: boolean;
-  eventSubductionInitiationEnabled: boolean;
-  eventContinentalRiftEnabled: boolean;
-  volcanoEnabled: boolean;
-  erosionEnabled: boolean;
-  erosionCoefficientK: number;
-  hotspotCount: number;
-  // Seed for hotspot placement; regenerating hotspots changes
-  // this without touching the world seed.
-  hotspotSeed: number;
-}
+// Process settings are owned by the worker once a run is
+// initialised; the UI keeps the values for the next generation
+// and sends edits for subsequently computed steps.
+type ProcessSettings = SimulationProcessSettings;
 
 interface GenerationRequest {
   generation: number;
@@ -59,16 +50,23 @@ interface GenerationRequest {
   seed: number;
   config: InitialGenerationConfig;
   process: ProcessSettings;
+  durationMyr: number;
+  frameMemoryBudgetBytes: number;
 }
 
 interface WorldState {
   grid: SphereGrid;
-  initial: GeneratedInitialState;
-  sim: SimState;
-  // Adapter sharing the simulation's field arrays, so the existing
-  // renderers re-read current values on updateState.
-  display: GeneratedInitialState;
+  // Preallocated buffers decoded from retained frames; the
+  // main thread holds no calculation state (spec 7.4).
+  display: DisplayBuffers;
+  frameStore: FrameStore;
   seed: number;
+  subdivision: number;
+  durationMyr: number;
+  totalSteps: number;
+  dtMyr: number;
+  frameIntervalSteps: number;
+  plateCapacity: number;
 }
 
 type SettingsTab = 'crust' | 'plates' | 'motion';
@@ -116,6 +114,8 @@ function makeRequest(
   plates: InitialGenerationConfig['initial']['plates'],
   motion: InitialGenerationConfig['initial']['motion'],
   process: ProcessSettings,
+  durationMyr: number,
+  frameMemoryBudgetBytes: number,
 ): GenerationRequest {
   return {
     generation,
@@ -126,8 +126,42 @@ function makeRequest(
       initial: { crust, plates, motion },
     },
     process,
+    durationMyr,
+    frameMemoryBudgetBytes,
   };
 }
+
+function defaultProcessSettings(): ProcessSettings {
+  return {
+    motionAlpha: SIMULATION_PROCESS_DEFAULTS.motionAlpha,
+    motionRelaxationTauMyr: SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
+    seaLevelMode: SIMULATION_PROCESS_DEFAULTS.seaLevelMode,
+    eventCollisionLockEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
+    eventSlabBreakoffEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSlabBreakoffEnabled,
+    eventSmallPlateMergeEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSmallPlateMergeEnabled,
+    eventSubductionInitiationEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSubductionInitiationEnabled,
+    eventContinentalRiftEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventContinentalRiftEnabled,
+    volcanoEnabled: SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
+    erosionEnabled: SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
+    erosionCoefficientK: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
+    hotspotCount: SIMULATION_PROCESS_DEFAULTS.hotspotCount,
+    hotspotSeed: 1,
+  };
+}
+
+// Layers a retained frame can show (spec 7.2). Thickness, age,
+// volcanic body and sediment are not retained per frame.
+const FRAME_LAYERS: readonly DisplayLayer[] = [
+  'elevation',
+  'plateId',
+  'crustType',
+  'boundaryType',
+];
 
 interface SliderProps {
   label: string;
@@ -220,6 +254,23 @@ export default function App() {
   const globeRef = useRef<Globe | null>(null);
   const mapRef = useRef<Map2D | null>(null);
   const gridCacheRef = useRef(new Map<number, SphereGrid>());
+  const workerRef = useRef<Worker | null>(null);
+  const requestIdRef = useRef(0);
+  const frameBudgetRef = useRef<number>(
+    PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
+  );
+  const worldRef = useRef<WorldState | null>(null);
+  const viewModeRef = useRef<ViewMode>('3d');
+  const positionRef = useRef(0);
+  const playingRef = useRef(false);
+  const directionRef = useRef<1 | -1>(1);
+  const speedRef = useRef(1);
+  const loopRef = useRef(false);
+  const computedFrameTimeRef = useRef(0);
+  const computeStatusRef = useRef<ComputeStatus | 'initialising'>(
+    'initialising',
+  );
+  const lastDisplayedRef = useRef<{ step: number; alpha: number } | null>(null);
   const [tab, setTab] = useState<SettingsTab>('crust');
   const [viewMode, setViewMode] = useState<ViewMode>('3d');
   const [subdivision, setSubdivision] = useState<number>(
@@ -273,6 +324,13 @@ export default function App() {
   const [centerLongitude, setCenterLongitude] = useState(0);
   const [selectedCell, setSelectedCell] = useState<number | null>(null);
   const [world, setWorld] = useState<WorldState | null>(null);
+  const [durationMyr, setDurationMyr] = useState<number>(
+    SIMULATION_DEFAULTS.durationMyr,
+  );
+  const [frameBudgetMb, setFrameBudgetMb] = useState<number>(
+    PLAYBACK_DEFAULTS.frameMemoryBudgetBytes /
+      PLAYBACK_DEFAULTS.bytesPerMegabyte,
+  );
   const [request, setRequest] = useState<GenerationRequest>(() =>
     makeRequest(
       0,
@@ -281,27 +339,9 @@ export default function App() {
       INITIAL_CONFIG.initial.crust,
       INITIAL_CONFIG.initial.plates,
       INITIAL_CONFIG.initial.motion,
-      {
-        motionAlpha: SIMULATION_PROCESS_DEFAULTS.motionAlpha,
-        motionRelaxationTauMyr:
-          SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
-        seaLevelMode: SIMULATION_PROCESS_DEFAULTS.seaLevelMode,
-        eventCollisionLockEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
-        eventSlabBreakoffEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventSlabBreakoffEnabled,
-        eventSmallPlateMergeEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventSmallPlateMergeEnabled,
-        eventSubductionInitiationEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventSubductionInitiationEnabled,
-        eventContinentalRiftEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventContinentalRiftEnabled,
-        volcanoEnabled: SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
-        erosionEnabled: SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
-        erosionCoefficientK: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
-        hotspotCount: SIMULATION_PROCESS_DEFAULTS.hotspotCount,
-        hotspotSeed: 1,
-      },
+      defaultProcessSettings(),
+      SIMULATION_DEFAULTS.durationMyr,
+      PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
     ),
   );
   const [motionAlpha, setMotionAlpha] = useState<number>(
@@ -339,9 +379,19 @@ export default function App() {
   );
   const [hotspotSeed, setHotspotSeed] = useState(1);
   const [fps, setFps] = useState<number | null>(null);
-  const [simStep, setSimStep] = useState(0);
-  const [simTimeMyr, setSimTimeMyr] = useState(0);
-  const [isRunning, setIsRunning] = useState(false);
+  const [playbackPositionMyr, setPlaybackPositionMyr] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [direction, setDirection] = useState<1 | -1>(1);
+  const [speed, setSpeed] = useState(1);
+  const [loop, setLoop] = useState(false);
+  const [waitingForCompute, setWaitingForCompute] = useState(false);
+  const [computeStatus, setComputeStatus] = useState<
+    ComputeStatus | 'initialising'
+  >('initialising');
+  const [completedSteps, setCompletedSteps] = useState(0);
+  const [computedTimeMyr, setComputedTimeMyr] = useState(0);
+  const [frameIntervalSteps, setFrameIntervalSteps] = useState(1);
+  const [frameBytes, setFrameBytes] = useState(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -351,86 +401,221 @@ export default function App() {
     Number.isInteger(parsedSeed) &&
     parsedSeed >= 0 &&
     parsedSeed <= 0xffff_ffff;
+  const durationIsValid =
+    Number.isFinite(durationMyr) &&
+    durationMyr >= PARAMETER_RANGES.durationMyr.min &&
+    durationMyr <= PARAMETER_RANGES.durationMyr.max;
+  const frameBudgetIsValid =
+    Number.isFinite(frameBudgetMb) &&
+    frameBudgetMb >= PARAMETER_RANGES.frameMemoryBudgetMb.min &&
+    frameBudgetMb <= PARAMETER_RANGES.frameMemoryBudgetMb.max;
 
   const onSelectCell = useCallback((cell: number) => {
     setSelectedCell(cell);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    try {
-      setIsGenerating(true);
-      setError(null);
-      let grid = gridCacheRef.current.get(request.subdivision);
-      if (grid === undefined) {
-        grid = createSphereGrid(request.subdivision);
-        gridCacheRef.current.set(request.subdivision, grid);
+  const sendCommand = useCallback((command: WorkerCommand): void => {
+    workerRef.current?.postMessage(command);
+  }, []);
+
+  // Decodes the retained frame at a playback position into the
+  // display buffers and updates only the visible renderer.
+  // Elevation interpolates toward the next frame; plate, crust,
+  // boundary and sea level stay with the base frame (7.2).
+  const displayAt = useCallback((positionMyr: number, force = false): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const store = currentWorld.frameStore;
+    const index = store.indexAtOrBefore(positionMyr);
+    if (index < 0) return;
+    const frame = store.frameAt(index)!;
+    const nextFrame = store.frameAt(index + 1);
+    const alpha =
+      nextFrame !== null && nextFrame.timeMyr > frame.timeMyr
+        ? Math.min(
+            1,
+            Math.max(
+              0,
+              (positionMyr - frame.timeMyr) /
+                (nextFrame.timeMyr - frame.timeMyr),
+            ),
+          )
+        : 0;
+    const last = lastDisplayedRef.current;
+    if (
+      !force &&
+      last !== null &&
+      last.step === frame.step &&
+      Math.abs(last.alpha - alpha) < 1e-4
+    ) {
+      return;
+    }
+    const sameBaseFrame = last !== null && last.step === frame.step;
+    decodeFrame(frame, nextFrame, alpha, currentWorld.display);
+    lastDisplayedRef.current = { step: frame.step, alpha };
+    if (viewModeRef.current === '3d') {
+      if (sameBaseFrame && !force) {
+        // Only interpolated elevation changed; arrows and
+        // boundary colours belong to the base frame.
+        globeRef.current?.updateElevation(currentWorld.display.elevationM);
+      } else {
+        globeRef.current?.updateState(currentWorld.display);
       }
-      const initial = generateInitialState(grid, request.config, request.seed);
-      const sim = createSimState(
-        initial,
-        grid,
-        {
-          motionAlpha: request.process.motionAlpha,
-          seaLevelMode: request.process.seaLevelMode,
-          motionRelaxationTauMyr: request.process.motionRelaxationTauMyr,
-          eventCollisionLockEnabled: request.process.eventCollisionLockEnabled,
-          eventSlabBreakoffEnabled: request.process.eventSlabBreakoffEnabled,
-          eventSmallPlateMergeEnabled:
-            request.process.eventSmallPlateMergeEnabled,
-          eventSubductionInitiationEnabled:
-            request.process.eventSubductionInitiationEnabled,
-          eventContinentalRiftEnabled:
-            request.process.eventContinentalRiftEnabled,
-          volcanoEnabled: request.process.volcanoEnabled,
-          erosionEnabled: request.process.erosionEnabled,
-          erosionCoefficientK: request.process.erosionCoefficientK,
-          hotspotCount: request.process.hotspotCount,
-        },
-        request.seed,
-      );
-      if (request.process.hotspotSeed !== request.seed) {
-        initializeHotspots(sim, request.process.hotspotSeed);
-      }
-      computeForces(sim);
-      const display: GeneratedInitialState = {
-        crustType: sim.fields.crustType,
-        thickness: sim.fields.thickness,
-        age: sim.fields.age,
-        plateId: sim.fields.plateId,
-        plateCount: sim.plates.count,
-        seedPositions: initial.seedPositions,
-        targetFractions: initial.targetFractions,
-        omega0: sim.plates.omega,
-        elevationM: sim.fields.elevation,
-        boundaryType: sim.fields.boundaryType,
-        volcanic: sim.fields.volcanic,
-        sediment: sim.fields.sediment,
-        hotspots: sim.hotspots,
-        plateActive: sim.plates.active,
-        plateForceByType: sim.work.plateForceByType,
-        seaLevelM: sim.seaLevelM,
-      };
-      if (active) {
-        setIsRunning(false);
-        setSimStep(sim.step);
-        setSimTimeMyr(sim.timeMyr);
-        setWorld({ grid, initial, sim, display, seed: request.seed });
-        setSelectedCell((current) =>
-          current !== null && current < grid.cellCount ? current : null,
-        );
-        setIsGenerating(false);
-      }
-    } catch (caught) {
-      if (active) {
+    } else {
+      mapRef.current?.updateState(currentWorld.display);
+    }
+  }, []);
+
+  const handleWorkerEvent = useCallback(
+    (event: WorkerEvent): void => {
+      if (event.requestId !== requestIdRef.current) return;
+      try {
+        if (event.type === 'ready') {
+          const { metadata, frame } = event;
+          let grid = gridCacheRef.current.get(metadata.subdivision);
+          if (grid === undefined) {
+            grid = createSphereGrid(metadata.subdivision);
+            gridCacheRef.current.set(metadata.subdivision, grid);
+          }
+          const frameStore = new FrameStore(frameBudgetRef.current);
+          frameStore.clear(metadata.frameIntervalSteps);
+          frameStore.add(frame);
+          const display = createDisplayBuffers(
+            metadata.cellCount,
+            metadata.plateCapacity,
+            metadata.hotspots,
+          );
+          decodeFrame(frame, null, 0, display);
+          const nextWorld: WorldState = {
+            grid,
+            display,
+            frameStore,
+            seed: metadata.seed,
+            subdivision: metadata.subdivision,
+            durationMyr: metadata.durationMyr,
+            totalSteps: metadata.totalSteps,
+            dtMyr: metadata.dtMyr,
+            frameIntervalSteps: metadata.frameIntervalSteps,
+            plateCapacity: metadata.plateCapacity,
+          };
+          worldRef.current = nextWorld;
+          positionRef.current = 0;
+          computedFrameTimeRef.current = frame.timeMyr;
+          lastDisplayedRef.current = { step: frame.step, alpha: 0 };
+          setWorld(nextWorld);
+          setPlaybackPositionMyr(0);
+          setComputedTimeMyr(frame.timeMyr);
+          setFrameIntervalSteps(metadata.frameIntervalSteps);
+          setFrameBytes(frameStore.byteLength);
+          setSelectedCell((current) =>
+            current !== null && current < grid.cellCount ? current : null,
+          );
+          setIsGenerating(false);
+        } else if (event.type === 'frameReady') {
+          const currentWorld = worldRef.current;
+          if (currentWorld === null) return;
+          const result = currentWorld.frameStore.add(event.frame);
+          computedFrameTimeRef.current = Math.max(
+            computedFrameTimeRef.current,
+            event.frame.timeMyr,
+          );
+          setComputedTimeMyr(computedFrameTimeRef.current);
+          setCompletedSteps((current) => Math.max(current, event.frame.step));
+          setFrameBytes(currentWorld.frameStore.byteLength);
+          if (result.thinned) {
+            setFrameIntervalSteps(result.suggestedIntervalSteps);
+            sendCommand({
+              type: 'edit',
+              requestId: requestIdRef.current,
+              edit: {
+                kind: 'frameInterval',
+                intervalSteps: result.suggestedIntervalSteps,
+              },
+            });
+          }
+        } else if (event.type === 'progress') {
+          computeStatusRef.current = event.status;
+          setComputeStatus(event.status);
+          setCompletedSteps(event.completedSteps);
+        } else if (event.type === 'metadata') {
+          const currentWorld = worldRef.current;
+          if (currentWorld !== null) {
+            currentWorld.display.hotspots = event.hotspots;
+            currentWorld.frameIntervalSteps = event.frameIntervalSteps;
+            setFrameIntervalSteps(event.frameIntervalSteps);
+            displayAt(positionRef.current, true);
+          }
+        } else if (event.type === 'error') {
+          setError(event.message);
+          setIsGenerating(false);
+          playingRef.current = false;
+          setIsPlaying(false);
+        }
+      } catch (caught) {
         setError(caught instanceof Error ? caught.message : String(caught));
         setIsGenerating(false);
       }
+    },
+    [displayAt, sendCommand],
+  );
+
+  const ensureWorker = useCallback((): Worker => {
+    if (workerRef.current === null) {
+      const worker = new Worker(
+        new URL('../worker/simulation.worker.ts', import.meta.url),
+        { type: 'module' },
+      );
+      worker.onmessage = (message: MessageEvent<WorkerEvent>) => {
+        handleWorkerEvent(message.data);
+      };
+      worker.onerror = (workerError) => {
+        setError(workerError.message || 'Worker error');
+        setIsGenerating(false);
+      };
+      workerRef.current = worker;
     }
-    return () => {
-      active = false;
-    };
-  }, [request]);
+    return workerRef.current;
+  }, [handleWorkerEvent]);
+
+  // Initial generation and simulation state live in the worker;
+  // this only sends the configuration (spec 7.4/10.4).
+  useEffect(() => {
+    const requestId = request.generation + 1;
+    requestIdRef.current = requestId;
+    frameBudgetRef.current = request.frameMemoryBudgetBytes;
+    setIsGenerating(true);
+    setError(null);
+    playingRef.current = false;
+    setIsPlaying(false);
+    setWaitingForCompute(false);
+    computeStatusRef.current = 'initialising';
+    setComputeStatus('initialising');
+    setCompletedSteps(0);
+    setComputedTimeMyr(0);
+    computedFrameTimeRef.current = 0;
+    positionRef.current = 0;
+    setPlaybackPositionMyr(0);
+    setFrameBytes(0);
+    const worker = ensureWorker();
+    worker.postMessage({
+      type: 'init',
+      requestId,
+      seed: request.seed,
+      subdivision: request.subdivision,
+      initialConfig: request.config,
+      process: request.process,
+      durationMyr: request.durationMyr,
+      frameMemoryBudgetBytes: request.frameMemoryBudgetBytes,
+    } satisfies WorkerCommand);
+  }, [request, ensureWorker]);
+
+  useEffect(
+    () => () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (world === null || globeContainerRef.current === null) {
@@ -499,8 +684,10 @@ export default function App() {
   }, [world, viewMode]);
 
   useEffect(() => {
+    viewModeRef.current = viewMode;
     globeRef.current?.setVisible(viewMode === '3d');
-  }, [viewMode]);
+    displayAt(positionRef.current, true);
+  }, [viewMode, displayAt]);
   useEffect(() => {
     globeRef.current?.setExaggeration(exaggeration);
   }, [exaggeration]);
@@ -523,35 +710,153 @@ export default function App() {
     mapRef.current?.setSelectedCell(selectedCell);
   }, [selectedCell]);
 
-  const stepOnce = useCallback((): void => {
-    if (world === null) return;
-    try {
-      stepSimulation(world.sim);
-      world.display.plateCount = world.sim.plates.count;
-      world.display.seaLevelM = world.sim.seaLevelM;
-      globeRef.current?.updateState(world.display);
-      mapRef.current?.updateState(world.display);
-      setSimStep(world.sim.step);
-      setSimTimeMyr(world.sim.timeMyr);
-    } catch (caught) {
-      setIsRunning(false);
-      setError(caught instanceof Error ? caught.message : String(caught));
-    }
-  }, [world]);
+  const seekTo = useCallback(
+    (timeMyr: number): void => {
+      const clamped = Math.min(
+        computedFrameTimeRef.current,
+        Math.max(0, timeMyr),
+      );
+      positionRef.current = clamped;
+      setPlaybackPositionMyr(clamped);
+      setWaitingForCompute(false);
+      displayAt(clamped, true);
+    },
+    [displayAt],
+  );
 
-  // Provisional continuous execution (playback proper is M6): one
-  // step per timer tick on the main thread.
-  useEffect(() => {
-    if (!isRunning || world === null) {
+  const startCompute = useCallback((): void => {
+    if (worldRef.current === null) return;
+    if (
+      computeStatusRef.current === 'running' ||
+      computeStatusRef.current === 'complete' ||
+      computeStatusRef.current === 'initialising'
+    ) {
       return;
     }
-    const timer = window.setTimeout(stepOnce, 30);
-    return () => window.clearTimeout(timer);
-  }, [isRunning, world, simStep, stepOnce]);
+    sendCommand({ type: 'run', requestId: requestIdRef.current });
+  }, [sendCommand]);
+
+  const handlePlayPause = useCallback((): void => {
+    if (worldRef.current === null) return;
+    if (playingRef.current) {
+      playingRef.current = false;
+      setIsPlaying(false);
+      setWaitingForCompute(false);
+      return;
+    }
+    if (directionRef.current > 0) {
+      // Compute while playing (spec 7.4): playback waits at
+      // the computed tip until new frames arrive.
+      if (
+        computeStatusRef.current === 'complete' &&
+        positionRef.current >= computedFrameTimeRef.current
+      ) {
+        seekTo(0);
+      }
+      startCompute();
+    } else if (positionRef.current <= 0) {
+      seekTo(computedFrameTimeRef.current);
+    }
+    playingRef.current = true;
+    setIsPlaying(true);
+  }, [seekTo, startCompute]);
+
+  const handleDirectionChange = useCallback((next: 1 | -1): void => {
+    directionRef.current = next;
+    setDirection(next);
+  }, []);
+
+  const handleSpeedChange = useCallback((next: number): void => {
+    const clamped = clampPlaybackSpeed(next);
+    speedRef.current = clamped;
+    setSpeed(clamped);
+  }, []);
+
+  const handleLoopChange = useCallback((next: boolean): void => {
+    loopRef.current = next;
+    setLoop(next);
+  }, []);
+
+  const handleFrameStep = useCallback(
+    (stepDirection: 1 | -1): void => {
+      const currentWorld = worldRef.current;
+      if (currentWorld === null) return;
+      playingRef.current = false;
+      setIsPlaying(false);
+      const target = currentWorld.frameStore.adjacentFrameTime(
+        positionRef.current,
+        stepDirection,
+      );
+      if (target !== null) {
+        seekTo(target);
+      } else if (stepDirection > 0) {
+        seekTo(computedFrameTimeRef.current);
+      } else {
+        seekTo(0);
+      }
+    },
+    [seekTo],
+  );
+
+  // Playback clock: position advances by real elapsed time;
+  // display updates are thinned to about 30 fps so high speeds
+  // skip intermediate frames instead of queueing renders
+  // (spec 7.5).
+  useEffect(() => {
+    if (!isPlaying || world === null) return;
+    let animationFrame = 0;
+    let lastTimestamp: number | null = null;
+    let lastDisplayTimestamp = 0;
+    let lastPositionStateTimestamp = 0;
+    const tick = (timestamp: number): void => {
+      if (!playingRef.current) return;
+      const elapsedSeconds =
+        lastTimestamp === null ? 0 : (timestamp - lastTimestamp) / 1000;
+      lastTimestamp = timestamp;
+      const result = advancePlayback({
+        positionMyr: positionRef.current,
+        elapsedSeconds,
+        speed: speedRef.current,
+        direction: directionRef.current,
+        computedTimeMyr: computedFrameTimeRef.current,
+        durationMyr: world.durationMyr,
+        loop: loopRef.current,
+        computeComplete: computeStatusRef.current === 'complete',
+      });
+      positionRef.current = result.positionMyr;
+      setWaitingForCompute(result.waitingForCompute);
+      const displayIntervalMs =
+        1000 / PLAYBACK_DEFAULTS.maxDisplayUpdatesPerSecond;
+      if (
+        timestamp - lastDisplayTimestamp >= displayIntervalMs ||
+        result.ended
+      ) {
+        lastDisplayTimestamp = timestamp;
+        displayAt(result.positionMyr);
+      }
+      if (timestamp - lastPositionStateTimestamp >= 100 || result.ended) {
+        lastPositionStateTimestamp = timestamp;
+        setPlaybackPositionMyr(result.positionMyr);
+      }
+      if (
+        result.ended ||
+        (result.waitingForCompute && computeStatusRef.current !== 'running')
+      ) {
+        playingRef.current = false;
+        setIsPlaying(false);
+        setPlaybackPositionMyr(result.positionMyr);
+        displayAt(result.positionMyr, true);
+        return;
+      }
+      animationFrame = window.requestAnimationFrame(tick);
+    };
+    animationFrame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [isPlaying, world, displayAt]);
 
   const handleGenerate = (): void => {
-    if (!seedIsValid || isGenerating) return;
-    setIsRunning(false);
+    if (!seedIsValid || !durationIsValid || !frameBudgetIsValid || isGenerating)
+      return;
     const nextSeed = parsedSeed;
     setRequest(
       makeRequest(
@@ -584,6 +889,8 @@ export default function App() {
           hotspotCount,
           hotspotSeed,
         },
+        durationMyr,
+        Math.round(frameBudgetMb * PLAYBACK_DEFAULTS.bytesPerMegabyte),
       ),
     );
   };
@@ -597,66 +904,76 @@ export default function App() {
     setOverlays((current) => ({ ...current, [key]: value }));
   };
 
-  // M4 process settings apply to the running simulation
-  // immediately and are also carried into the next generation.
-  const refreshRenderers = (): void => {
-    if (world === null) return;
-    globeRef.current?.updateState(world.display);
-    mapRef.current?.updateState(world.display);
+  // Process settings are sent to the worker as edits and
+  // apply at the next step boundary to subsequently computed
+  // steps; retained frames are history and do not change.
+  // They are also carried into the next generation.
+  const currentProcessSettings = (
+    overrides: Partial<ProcessSettings> = {},
+  ): ProcessSettings => ({
+    motionAlpha,
+    motionRelaxationTauMyr: motionTau,
+    seaLevelMode,
+    ...eventToggles,
+    volcanoEnabled,
+    erosionEnabled,
+    erosionCoefficientK,
+    hotspotCount,
+    hotspotSeed,
+    ...overrides,
+  });
+  const sendProcessEdit = (settings: ProcessSettings): void => {
+    if (
+      worldRef.current === null ||
+      computeStatusRef.current === 'initialising'
+    ) {
+      return;
+    }
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      edit: { kind: 'process', settings },
+    });
   };
   const handleVolcanoEnabled = (value: boolean): void => {
     setVolcanoEnabled(value);
-    if (world !== null) world.sim.config.volcanoEnabled = value;
+    sendProcessEdit(currentProcessSettings({ volcanoEnabled: value }));
   };
   const handleMotionAlpha = (value: number): void => {
     setMotionAlpha(value);
-    if (world !== null) world.sim.config.motionAlpha = value;
+    sendProcessEdit(currentProcessSettings({ motionAlpha: value }));
   };
   const handleMotionTau = (value: number): void => {
     setMotionTau(value);
-    if (world !== null) world.sim.config.motionRelaxationTauMyr = value;
+    sendProcessEdit(currentProcessSettings({ motionRelaxationTauMyr: value }));
   };
   const handleSeaLevelMode = (value: 'fixed' | 'keepLandFraction'): void => {
     setSeaLevelMode(value);
-    if (world !== null) {
-      world.sim.config.seaLevelMode = value;
-      if (value === 'fixed') world.sim.seaLevelM = world.sim.config.seaLevelM;
-      world.display.seaLevelM = world.sim.seaLevelM;
-      refreshRenderers();
-    }
+    sendProcessEdit(currentProcessSettings({ seaLevelMode: value }));
   };
   const handleEventToggle = (
     key: keyof typeof eventToggles,
     value: boolean,
   ): void => {
     setEventToggles((current) => ({ ...current, [key]: value }));
-    if (world !== null) world.sim.config[key] = value;
+    sendProcessEdit(currentProcessSettings({ [key]: value }));
   };
   const handleErosionEnabled = (value: boolean): void => {
     setErosionEnabled(value);
-    if (world !== null) world.sim.config.erosionEnabled = value;
+    sendProcessEdit(currentProcessSettings({ erosionEnabled: value }));
   };
   const handleErosionCoefficientK = (value: number): void => {
     setErosionCoefficientK(value);
-    if (world !== null) world.sim.config.erosionCoefficientK = value;
+    sendProcessEdit(currentProcessSettings({ erosionCoefficientK: value }));
   };
   const handleHotspotCount = (value: number): void => {
     setHotspotCount(value);
-    if (world !== null) {
-      world.sim.config.hotspotCount = value;
-      world.sim.config.hotspots = null;
-      initializeHotspots(world.sim, hotspotSeed);
-      refreshRenderers();
-    }
+    sendProcessEdit(currentProcessSettings({ hotspotCount: value }));
   };
   const handleRegenerateHotspots = (): void => {
     const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
     setHotspotSeed(nextSeed);
-    if (world !== null) {
-      world.sim.config.hotspots = null;
-      initializeHotspots(world.sim, nextSeed);
-      refreshRenderers();
-    }
+    sendProcessEdit(currentProcessSettings({ hotspotSeed: nextSeed }));
   };
 
   const activeCell =
@@ -665,13 +982,12 @@ export default function App() {
           latitude: (world.grid.lat[selectedCell]! * 180) / Math.PI,
           longitude: (world.grid.lon[selectedCell]! * 180) / Math.PI,
           elevation:
-            world.display.elevationM[selectedCell]! - world.sim.seaLevelM,
+            world.display.elevationM[selectedCell]! -
+            (world.display.seaLevelM ?? 0),
+          seaLevel: world.display.seaLevelM ?? 0,
           plate: world.display.plateId[selectedCell]!,
           crust: world.display.crustType[selectedCell] === 1 ? '大陸' : '海洋',
-          thickness: world.display.thickness[selectedCell]!,
-          age: world.display.age[selectedCell]!,
-          volcanic: world.display.volcanic?.[selectedCell] ?? 0,
-          sediment: world.display.sediment?.[selectedCell] ?? 0,
+          boundary: world.display.boundaryType[selectedCell]!,
         }
       : null;
 
@@ -690,8 +1006,8 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M5</span>
-          <h1>初期生成とプレート運動</h1>
+          <span className="eyebrow">TECTOSIM · M6</span>
+          <h1>時間管理と再生</h1>
         </div>
 
         <div className="view-switch" role="group" aria-label="表示モード">
@@ -903,39 +1219,54 @@ export default function App() {
           <button
             type="button"
             className="generate-button"
-            disabled={!seedIsValid || isGenerating}
+            disabled={
+              !seedIsValid ||
+              !durationIsValid ||
+              !frameBudgetIsValid ||
+              isGenerating
+            }
             onClick={handleGenerate}
           >
             {isGenerating ? '生成中…' : '初期状態を生成'}
           </button>
         </section>
 
-        <section className="simulation-section" aria-label="シミュレーション">
+        <section className="simulation-section" aria-label="計算と再生">
           <div className="section-heading">
-            <h2>シミュレーション</h2>
+            <h2>計算と再生</h2>
             <span>
-              {simStep} ステップ · {simTimeMyr.toFixed(0)} Myr
+              {completedSteps} ステップ · 計算済み {computedTimeMyr.toFixed(0)}{' '}
+              Myr
             </span>
           </div>
-          <div className="simulation-buttons">
-            <button
-              type="button"
-              className="step-button"
-              disabled={world === null || isGenerating || isRunning}
-              onClick={stepOnce}
-            >
-              1ステップ進める
-            </button>
-            <button
-              type="button"
-              className="run-button"
-              disabled={world === null || isGenerating}
-              onClick={() => setIsRunning((current) => !current)}
-            >
-              {isRunning ? '停止' : '連続実行'}
-            </button>
-          </div>
-          <p className="field-note">再生機能はM6で実装予定です。</p>
+          <label className="compact-field">
+            <span>期間 Myr</span>
+            <input
+              type="number"
+              min={PARAMETER_RANGES.durationMyr.min}
+              max={PARAMETER_RANGES.durationMyr.max}
+              step={10}
+              value={durationMyr}
+              aria-invalid={!durationIsValid}
+              onChange={(event) => setDurationMyr(Number(event.target.value))}
+            />
+          </label>
+          <label className="compact-field">
+            <span>フレーム予算 MB</span>
+            <input
+              type="number"
+              min={PARAMETER_RANGES.frameMemoryBudgetMb.min}
+              max={PARAMETER_RANGES.frameMemoryBudgetMb.max}
+              step={10}
+              value={frameBudgetMb}
+              aria-invalid={!frameBudgetIsValid}
+              onChange={(event) => setFrameBudgetMb(Number(event.target.value))}
+            />
+          </label>
+          <p className="field-note">
+            期間と予算は初期状態の生成時に反映されます。計算はWeb
+            Workerで進み、下部の再生バーで計算しながら再生できます。予算を超えそうな場合はフレーム保存間隔が自動で広がります。
+          </p>
         </section>
 
         <section
@@ -1002,7 +1333,7 @@ export default function App() {
             </select>
           </label>
           <p className="field-note">
-            α=0ではωが凍結します。設定は実行中のシミュレーションに即時反映され、次回の初期生成にも引き継がれます。
+            α=0ではωが凍結します。設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
           </p>
         </section>
 
@@ -1053,7 +1384,7 @@ export default function App() {
             onChange={handleErosionCoefficientK}
           />
           <p className="field-note">
-            設定は実行中のシミュレーションに即時反映され、次回の初期生成にも引き継がれます。
+            設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
           </p>
         </section>
 
@@ -1065,13 +1396,16 @@ export default function App() {
               value={layer}
               onChange={(event) => setLayer(event.target.value as DisplayLayer)}
             >
-              {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map((item) => (
+              {FRAME_LAYERS.map((item) => (
                 <option key={item} value={item}>
                   {LAYER_LABELS[item]}
                 </option>
               ))}
             </select>
           </label>
+          <p className="field-note">
+            フレームに保存される標高・プレート・地殻・境界のみ表示します（地殻厚さ・年齢・火山体・堆積物は保存されません）。
+          </p>
           {viewMode === '2d' && (
             <>
               <label className="compact-field">
@@ -1193,10 +1527,41 @@ export default function App() {
         )}
       </aside>
 
+      <PlaybackBar
+        disabled={world === null || isGenerating}
+        positionMyr={playbackPositionMyr}
+        computedTimeMyr={computedTimeMyr}
+        durationMyr={world?.durationMyr ?? durationMyr}
+        isPlaying={isPlaying}
+        direction={direction}
+        speed={speed}
+        loop={loop}
+        waitingForCompute={waitingForCompute}
+        computeStatus={computeStatus}
+        completedSteps={completedSteps}
+        totalSteps={world?.totalSteps ?? 0}
+        frameIntervalSteps={frameIntervalSteps}
+        frameBytes={frameBytes}
+        frameBudgetBytes={frameBudgetRef.current}
+        onPlayPause={handlePlayPause}
+        onDirectionChange={handleDirectionChange}
+        onSpeedChange={handleSpeedChange}
+        onLoopChange={handleLoopChange}
+        onSeek={seekTo}
+        onFrameStep={handleFrameStep}
+        onComputeStart={startCompute}
+        onComputePause={() =>
+          sendCommand({ type: 'pause', requestId: requestIdRef.current })
+        }
+        onComputeCancel={() =>
+          sendCommand({ type: 'cancel', requestId: requestIdRef.current })
+        }
+      />
+
       <div className="status-bar" role="status" aria-live="polite">
         <span>
           {world
-            ? `seed ${world.seed} · n=${world.grid.n} · ${simStep} ステップ · ${simTimeMyr.toFixed(0)} Myr`
+            ? `seed ${world.seed} · n=${world.grid.n} · 再生 ${playbackPositionMyr.toFixed(1)} Myr · 計算済み ${computedTimeMyr.toFixed(0)} Myr`
             : '準備中'}
         </span>
         <span>{fps === null ? '--' : fps} FPS</span>
@@ -1217,14 +1582,13 @@ export default function App() {
             {activeCell.latitude.toFixed(1)}°, {activeCell.longitude.toFixed(1)}
             °
           </span>
-          <span>標高 {activeCell.elevation.toFixed(0)} m</span>
+          <span>標高 {activeCell.elevation.toFixed(0)} m（海面比）</span>
+          <span>海面 {activeCell.seaLevel.toFixed(0)} m</span>
+          <span>{activeCell.crust}地殻</span>
           <span>
-            {activeCell.crust}地殻 · {activeCell.thickness.toFixed(1)} km
-          </span>
-          <span>年齢 {activeCell.age.toFixed(1)} Myr</span>
-          <span>
-            火山体 {activeCell.volcanic.toFixed(2)} km · 堆積物{' '}
-            {activeCell.sediment.toFixed(2)} km
+            境界{' '}
+            {['内部', '収束', '発散', 'すれ違い'][activeCell.boundary] ??
+              activeCell.boundary}
           </span>
           <span>プレート {activeCell.plate}</span>
         </aside>

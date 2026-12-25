@@ -23,6 +23,36 @@ export const SIMULATION_DEFAULTS = {
   subdivision: 7,
 } as const;
 
+// Time management and playback (spec chapter 7, M6 stage A).
+// Frame memory is budgeted in decimal MB, matching the spec's
+// 0.65 MB/frame estimate at n=7. The frame interval starts at
+// one step and doubles (1, 2, 4, ...) until the estimated frame
+// history fits the budget; the main-thread frame store also
+// thins retained frames if actual bytes ever exceed it.
+export const PLAYBACK_DEFAULTS = {
+  frameMemoryBudgetBytes: 400_000_000,
+  bytesPerMegabyte: 1_000_000,
+  /** 1x playback speed, Myr per real second (spec 7.5). */
+  baseMyrPerSecond: 10,
+  speedMin: 0.1,
+  speedMax: 50,
+  speedPresets: [0.1, 0.25, 0.5, 1, 2, 5, 10, 50],
+  /** Worker progress events are throttled to this step interval. */
+  progressIntervalSteps: 10,
+  /**
+   * The worker yields to its message loop after roughly this
+   * much compute so pause/cancel/edit commands are received at
+   * a step boundary without waiting for the whole run.
+   */
+  workerYieldIntervalMs: 16,
+  /**
+   * At high playback speeds, display updates are thinned to
+   * about 30 fps (spec 7.5); the playback position itself
+   * always advances by real elapsed time.
+   */
+  maxDisplayUpdatesPerSecond: 30,
+} as const;
+
 // Climate provider (spec 6.6): M4 ships only the uniform provider
 // (P = 1.0 relative to the reference P0 = 1.0, T = 15 C). A future
 // climate module implements the same interface and is selected by
@@ -727,11 +757,13 @@ export const PARAMETER_RANGES = {
   continentIntegrity: { min: 0, max: 1 },
   hotspotCount: { min: 0, max: 20 },
   erosionCoefficientK: { min: 0, max: 2000 },
+  frameMemoryBudgetMb: { min: 16, max: 2000 },
 } as const;
 
 export const DEFAULTS = {
   planet: PLANET_DEFAULTS,
   simulation: SIMULATION_DEFAULTS,
+  playback: PLAYBACK_DEFAULTS,
   climate: CLIMATE_DEFAULTS,
   simulationProcess: SIMULATION_PROCESS_DEFAULTS,
   performanceBudget: PERFORMANCE_BUDGET,
