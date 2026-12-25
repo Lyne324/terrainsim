@@ -120,6 +120,64 @@ function platesCentroid(
 }
 
 /**
+ * Moves one sample to a new plate, converting its local
+ * coordinates into the new plate's rotation frame:
+ * local_new = Q[to]^-1 * world. The sample's world position
+ * is unchanged by the ownership change, so the invariant
+ * world == Q[plate] * local that rotatePlates relies on
+ * keeps holding across merges and splits. (Without the
+ * conversion the next rotation interprets the old frame's
+ * local coordinates in the new frame and the sample
+ * teleports by the old plate's accumulated rotation.)
+ * Every sample ownership change in this module goes
+ * through here; samples are otherwise only created by
+ * addSample, which computes local from world the same way.
+ */
+function reassignSamplePlate(
+  state: SimState,
+  sample: number,
+  to: number,
+): void {
+  const { samples, plates } = state;
+  const offset = sample * 3;
+  const wx = samples.world[offset]!;
+  const wy = samples.world[offset + 1]!;
+  const wz = samples.world[offset + 2]!;
+  // Conjugate quaternion (inverse rotation), [x, y, z, w].
+  const q = to * 4;
+  const qx = -plates.quaternion[q]!;
+  const qy = -plates.quaternion[q + 1]!;
+  const qz = -plates.quaternion[q + 2]!;
+  const qw = plates.quaternion[q + 3]!;
+  const cx = qy * wz - qz * wy + qw * wx;
+  const cy = qz * wx - qx * wz + qw * wy;
+  const cz = qx * wy - qy * wx + qw * wz;
+  samples.local[offset] = wx + 2 * (qy * cz - qz * cy);
+  samples.local[offset + 1] = wy + 2 * (qz * cx - qx * cz);
+  samples.local[offset + 2] = wz + 2 * (qx * cy - qy * cx);
+  samples.plate[sample] = to;
+}
+
+/**
+ * Resets a fresh plate slot's rotation to the identity,
+ * including the derived rotation matrix, so the matrix is
+ * never left as zeros between the event that creates the
+ * plate and the next rotatePlates call (addSample reads
+ * the matrix to compute a new sample's local coordinates).
+ */
+function resetPlateRotation(state: SimState, plate: number): void {
+  const { plates } = state;
+  plates.quaternion[plate * 4] = 0;
+  plates.quaternion[plate * 4 + 1] = 0;
+  plates.quaternion[plate * 4 + 2] = 0;
+  plates.quaternion[plate * 4 + 3] = 1;
+  const m = plate * 9;
+  for (let index = 0; index < 9; index += 1) {
+    plates.rotationMatrix[m + index] = index % 4 === 0 ? 1 : 0;
+  }
+}
+
+/**
  * Moves every cell and sample of `from` plates to `to`,
  * transfers subduction flags to the surviving id, and
  * deactivates the `from` slots.
@@ -143,7 +201,7 @@ function absorbPlates(
     const sample = samples.aliveList[index]!;
     const plate = samples.plate[sample]!;
     if (plate === fromA || plate === fromB) {
-      samples.plate[sample] = to;
+      reassignSamplePlate(state, sample, to);
     }
   }
   // Transfer subduction flags to the surviving id.
@@ -255,10 +313,7 @@ export function mergePlatesCollision(
   plates.id[newId] = newId;
   plates.active[newId] = 1;
   plates.activeCount += 1;
-  plates.quaternion[newId * 4] = 0;
-  plates.quaternion[newId * 4 + 1] = 0;
-  plates.quaternion[newId * 4 + 2] = 0;
-  plates.quaternion[newId * 4 + 3] = 1;
+  resetPlateRotation(state, newId);
   plates.velocityLocked[newId] =
     plates.velocityLocked[plateA]! & plates.velocityLocked[plateB]!;
   for (let axis = 0; axis < 3; axis += 1) {
@@ -759,10 +814,7 @@ export function splitPlateContinentalRift(
       plates.id[plate] = plate;
       plates.active[plate] = 1;
       plates.activeCount += 1;
-      plates.quaternion[plate * 4] = 0;
-      plates.quaternion[plate * 4 + 1] = 0;
-      plates.quaternion[plate * 4 + 2] = 0;
-      plates.quaternion[plate * 4 + 3] = 1;
+      resetPlateRotation(state, plate);
       plates.velocityLocked[plate] = plates.velocityLocked[parent]!;
       state.riftStagnationMyr[plate] = 0;
       for (let axis = 0; axis < 3; axis += 1) {
@@ -812,14 +864,18 @@ export function splitPlateContinentalRift(
       // side via the nearest-cell fallback: use cell when
       // present, else assign by world signed distance.
       if (cell >= 0) {
-        samples.plate[sample] = signedDistance(cell) >= 0 ? plateA : plateB;
+        reassignSamplePlate(
+          state,
+          sample,
+          signedDistance(cell) >= 0 ? plateA : plateB,
+        );
       } else {
         const offset = sample * 3;
         const dot =
           samples.world[offset]! * normal[0] +
           samples.world[offset + 1]! * normal[1] +
           samples.world[offset + 2]! * normal[2];
-        samples.plate[sample] = dot >= 0 ? plateA : plateB;
+        reassignSamplePlate(state, sample, dot >= 0 ? plateA : plateB);
       }
     }
     plates.active[parent] = 0;

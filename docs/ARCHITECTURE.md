@@ -181,6 +181,11 @@ Three.js(y軸が上)への変換は描画層だけが行う。クォータニオ
 `freeList` / `freeCount`(空きスロットの再利用)。
 `aliveCount` が生存数。密度上限はセルあたり約1.25
 (`sampleDensityTarget`)で、容量に迫ると強制間引きが働く。
+サンプルの所属プレートが変わる経路(衝突固着・小プレート統合・
+大陸リフト)は `sim/events.ts` の `reassignSamplePlate` に集約し、
+`local = Q[新プレート]^-1 * world` と変換して world を不変に保つ
+(M6診断で未変換による瞬間移動が見つかり修正)。新規スロットの
+`quaternion` と `rotationMatrix` は単位で初期化する。
 
 ### WorldFields(セルごと)
 
