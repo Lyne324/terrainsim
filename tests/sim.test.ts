@@ -304,7 +304,10 @@ describe('M3 simulation invariants (6.9a, 5.6b)', () => {
         DEFAULT_INITIAL_GENERATION_CONFIG,
         seed,
       );
-      const state = createSimState(init, grid, {}, seed);
+      // alpha = 0: the invariant helper asserts omega is fixed
+      // (spec 5.6b); automatic change is covered in
+      // tests/forces-motion.test.ts.
+      const state = createSimState(init, grid, { motionAlpha: 0 }, seed);
       const omegaBefore = new Float64Array(state.plates.omega);
       for (let step = 0; step < 10; step += 1) {
         stepSimulation(state);
@@ -417,7 +420,9 @@ describe('M3 simple scenarios (n=5)', () => {
       ageOf: () => 50,
       omega: [omegaForSpeed([0, 0, -1], 5), omegaForSpeed([0, 0, 1], 5)],
     });
-    const state = createSimState(init, grid, { dtMyr: 5 }, 7);
+    // Prescribed omega scenarios pin alpha = 0 (M5); automatic
+    // change is covered in tests/forces-motion.test.ts.
+    const state = createSimState(init, grid, { dtMyr: 5, motionAlpha: 0 }, 7);
     let addedGapSamples = 0;
     for (let step = 0; step < 4; step += 1) {
       stepSimulation(state);
@@ -453,7 +458,7 @@ describe('M3 simple scenarios (n=5)', () => {
       ageOf: (plate) => (plate === 1 ? 0 : 50),
       omega: [omegaForSpeed([0, 0, 1], 5), omegaForSpeed([0, 0, -1], 5)],
     });
-    const state = createSimState(init, grid, { dtMyr: 2 }, 7);
+    const state = createSimState(init, grid, { dtMyr: 2, motionAlpha: 0 }, 7);
     // Subduction deletion is measured directly: the antipodal side of
     // this two-hemisphere setup is a divergent boundary whose young
     // gap crust roughly balances the deletion (that balance is the
@@ -506,7 +511,7 @@ describe('M3 simple scenarios (n=5)', () => {
     const state = createSimState(
       init,
       grid,
-      { dtMyr: 2, volcanoEnabled: false, erosionEnabled: false },
+      { dtMyr: 2, volcanoEnabled: false, erosionEnabled: false, motionAlpha: 0 },
       7,
     );
     for (let step = 0; step < 8; step += 1) {
@@ -566,7 +571,7 @@ describe('M3 simple scenarios (n=5)', () => {
       ageOf: (plate) => (plate === 1 ? 10 : 80),
       omega: [omegaForSpeed([0, 0, 1], 5), omegaForSpeed([0, 0, -1], 5)],
     });
-    const state = createSimState(init, grid, { dtMyr: 2 }, 7);
+    const state = createSimState(init, grid, { dtMyr: 2, motionAlpha: 0 }, 7);
     for (let step = 0; step < 6; step += 1) {
       stepSimulation(state);
     }
@@ -585,7 +590,8 @@ describe('M3 repair long-run balance (diagnose)', () => {
         DEFAULT_INITIAL_GENERATION_CONFIG,
         seed,
       );
-      const state = createSimState(init, grid, {}, seed);
+      // M3 balance regression under fixed omega (alpha = 0).
+      const state = createSimState(init, grid, { motionAlpha: 0 }, seed);
       let deleted = 0;
       let addedGap = 0;
       let addedYoung = 0;
@@ -703,7 +709,7 @@ describe('M3 repair 2 continental balance (diagnose)', () => {
         INTEGRITY_ZERO_CONFIG,
         seed,
       );
-      const state = createSimState(init, grid, {}, seed);
+      const state = createSimState(init, grid, { motionAlpha: 0 }, seed);
       const initial = continentalStats(state);
       let deleted = 0;
       let addedGap = 0;
@@ -811,7 +817,7 @@ describe('M3 finishing (roughness, rift, oceanic thickness)', () => {
       ageOf: () => 0,
       omega: [omegaForSpeed([0, 0, -1], 2.5), omegaForSpeed([0, 0, 1], 2.5)],
     });
-    const state = createSimState(init, grid, { dtMyr: 1 }, 7);
+    const state = createSimState(init, grid, { dtMyr: 1, motionAlpha: 0 }, 7);
     let riftOceanized = 0;
     let youngGap = 0;
     for (let step = 0; step < 20; step += 1) {
@@ -929,7 +935,7 @@ describe('M3 finishing (roughness, rift, oceanic thickness)', () => {
       ageOf: (plate) => (plate === 1 ? 0 : 50),
       omega: [omegaForSpeed([0, 0, 1], 5), omegaForSpeed([0, 0, -1], 5)],
     });
-    const state = createSimState(init, grid, { dtMyr: 2 }, 7);
+    const state = createSimState(init, grid, { dtMyr: 2, motionAlpha: 0 }, 7);
     for (let step = 0; step < 6; step += 1) {
       stepSimulation(state);
     }

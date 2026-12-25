@@ -139,6 +139,8 @@ export interface SimulationProcessConfig {
   arcVolcanicRateKmPerMyr: number;
   arcVolcanicReferenceVnCmYr: number;
   arcVolcanicMaxKm: number;
+  /** Total volcanic-body cap on continental crust, km (M5). */
+  volcanicMaxKmContinental: number;
   volcanicDecayTauMyr: number;
   erosionFloodEpsilonM: number;
   /** Stream-power coefficient K (spec 6.6); K_eff = K * P / P0. */
@@ -157,6 +159,71 @@ export interface SimulationProcessConfig {
   sedimentMaxKm: number;
   /** Bypass reach from a river mouth, km (spec 6.6). */
   sedimentBypassRadiusKm: number;
+  // M5 stage (1): plate-motion automatic change (spec 5.2-5.3).
+  // Defaults and calibration notes in src/config/defaults.ts.
+  /** Automatic-change strength alpha, 0..1 (0 = omega frozen). */
+  motionAlpha: number;
+  motionSpinFactor: number;
+  seaLevelMode: 'fixed' | 'keepLandFraction';
+  seaLevelMaxStepM: number;
+  seaLevelLimitM: number;
+  seaLevelHistogramBinM: number;
+  seaLevelHistogramMinM: number;
+  seaLevelHistogramBins: number;
+  /** Relaxation time tau toward the target omega, Myr. */
+  motionRelaxationTauMyr: number;
+  /** Per-step cap on maximum-surface-speed change, cm/yr. */
+  motionMaxSurfaceSpeedChangeCmYr: number;
+  /** Physical cap on omega_target surface speed, cm/yr. */
+  velocityMaxCmYr: number;
+  /**
+   * Explicit initial subduction pairs [subducting, upper], or
+   * null to flag the oceanic side of every initial convergent
+   * boundary. When set, only these pairs are flagged.
+   */
+  initialSubductionPairs: readonly (readonly [number, number])[] | null;
+  slabPullCoefficient: number;
+  ridgePushCoefficient: number;
+  collisionResistanceCoefficient: number;
+  slabPullAgeReferenceMyr: number;
+  collisionReferenceThicknessKm: number;
+  resistanceMuOceanic: number;
+  resistanceMuContinentalBase: number;
+  resistanceMuContinentalThicknessCoefficient: number;
+  resistanceMuContinentalThicknessOffsetKm: number;
+  resistanceMuContinentalThicknessScaleKm: number;
+  /** Calibration factor kappa in omega_eq = kappa * M^-1 * tau. */
+  forceBalanceKappa: number;
+  forceSingularRelativeEpsilon: number;
+  /** Fixed plate-table capacity; ids are never reused (M5). */
+  plateCapacity: number;
+  // M5 stage (3): discrete events (spec 5.4).
+  /** Merges are skipped at or below this active plate count. */
+  minPlateCount: number;
+  eventCollisionLockEnabled: boolean;
+  collisionLockVnMaxCmYr: number;
+  collisionLockDurationMyr: number;
+  eventSlabBreakoffEnabled: boolean;
+  slabBreakoffDelayMyr: number;
+  eventSmallPlateMergeEnabled: boolean;
+  smallPlateAreaFraction: number;
+  thinSliverMinCells: number;
+  thinSliverBorderFraction: number;
+  thinSliverMaxDistanceCells: number;
+  eventSubductionInitiationEnabled: boolean;
+  subductionInitiationAgeMyr: number;
+  subductionInitiationProbabilityPerMyr: number;
+  eventLogCapacity: number;
+  // M5 stage (4): continental rifting (spec 5.4).
+  eventContinentalRiftEnabled: boolean;
+  riftContinentalAreaFractionMin: number;
+  riftMaxSpeedCmYr: number;
+  riftStagnationDurationMyr: number;
+  riftProbabilityPerMyr: number;
+  riftSeparationSpeedCmYr: number;
+  riftMinSplitLengthKm: number;
+  riftSplitNoiseAmplitude: number;
+  riftMinSideAreaFraction: number;
 }
 
 /** Manual hotspot definition: mantle-frame position and strength. */
@@ -196,13 +263,26 @@ export interface SimInitInput {
 }
 
 export interface PlateTable {
+  /** Number of plate slots allocated (ids 0..count-1 so far). */
   count: number;
+  /** Currently active plates (merges deactivate slots, M5). */
+  activeCount: number;
+  /** Fixed capacity the arrays are allocated at (M5). */
+  capacity: number;
   id: Uint16Array;
+  /** 1 = active plate; merged-away slots are 0 (M5 stage (3)). */
+  active: Uint8Array;
   /** Cumulative rotation, local -> world, [x,y,z,w] per plate. */
   quaternion: Float64Array;
-  /** Current angular velocity, world frame, rad/Myr. Fixed in M3. */
+  /**
+   * Current angular velocity, world frame, rad/Myr. Updated by
+   * the force balance each step unless motionAlpha is 0 or the
+   * plate is velocityLocked (M5 stage (1), spec 5.2).
+   */
   omega: Float64Array;
   omega0: Float64Array;
+  /** 1 = velocity locked: omega stays at omega0 (spec 4.7). */
+  velocityLocked: Uint8Array;
   /** Row-major rotation matrix per plate (work buffer). */
   rotationMatrix: Float64Array;
 }
@@ -304,6 +384,13 @@ export interface SimWorkBuffers {
   segmentAdjacencyCount: Uint8Array;
   segmentMidpoint: Float32Array;
   segmentNormal: Float32Array;
+  /**
+   * PCA-smoothed segment normal (same orientation as
+   * segmentNormal), written by finalizeSegmentRange; the
+   * force calculation uses this (stage (2): raw normals
+   * changed reference torques by 23-44%).
+   */
+  segmentSmoothedNormal: Float32Array;
   segmentSubductingPlate: Int32Array;
   segmentUpperPlate: Int32Array;
   /** Same-plate-pair divergent component size (segments), 0 if none. */
@@ -399,6 +486,45 @@ export interface SimWorkBuffers {
   // convergence distance field so sample/field loops are lookups.
   arcVolcanicDeltaKm: Float32Array;
   arcVolcanicUpperPlate: Int32Array;
+  // Force balance (M5 stage (1), spec 5.3), per plate slot
+  // (capacity-sized): driving torque tau_drive (3), resistance
+  // matrix M row-major (9), equilibrium omega_eq (3), and the
+  // summed force vectors F * segmentLength by kind (9: slab
+  // pull, ridge push, collision resistance; for the stage (5)
+  // force arrows and sign tests).
+  plateTorqueDrive: Float64Array;
+  plateResistance: Float64Array;
+  plateOmegaEq: Float64Array;
+  plateForceByType: Float64Array;
+  /** Driving torque by kind, same layout as plateForceByType. */
+  plateTorqueByType: Float64Array;
+  /** Capped omega_target of the latest motion update (3/plate). */
+  plateOmegaTarget: Float64Array;
+  // Discrete-event work buffers (M5 stage (3)).
+  eventPairVnSum: Float64Array;
+  eventPairSegmentCount: Int32Array;
+  eventPlateArea: Float64Array;
+  eventPlateCellCount: Int32Array;
+  eventPlateBorderCount: Int32Array;
+  eventContactCount: Int32Array;
+  seaLevelHistogram: Float64Array;
+}
+
+/** Discrete-event log (M5 stage (3)), fixed capacity SoA. */
+export interface EventLog {
+  capacity: number;
+  count: number;
+  /** Entries dropped because the log was full. */
+  overflowCount: number;
+  timeMyr: Float64Array;
+  /** EVENT_* type per entry. */
+  type: Uint8Array;
+  /** Unit-vector position, 3 per entry. */
+  position: Float32Array;
+  plateA: Int32Array;
+  plateB: Int32Array;
+  /** Resulting plate id (merge target / new plate), or -1. */
+  plateNew: Int32Array;
 }
 
 export interface SimState {
@@ -408,6 +534,16 @@ export interface SimState {
   step: number;
   rng: Rng;
   profiler: Profiler;
+  /**
+   * Optional observer called after each step section
+   * (bench volume-balance accounting, M5 stage (5)).
+   * Null in normal runs; never affects the simulation.
+   */
+  sectionObserver: ((state: SimState, section: string) => void) | null;
+  /** Current sea level, m (stage (7)); see sea.ts. */
+  seaLevelM: number;
+  /** Step-0 land area fraction (keepLandFraction target). */
+  targetLandFraction: number;
   fields: WorldFields;
   plates: PlateTable;
   samples: CrustSamples;
@@ -415,6 +551,40 @@ export interface SimState {
   climate: ClimateProvider;
   /** Hotspots in use; filled by initializeHotspots (volcano.ts). */
   hotspots: HotspotTable;
+  /**
+   * Subduction flags per ordered plate pair (M5 stage (1)):
+   * subductionFlags[a * capacity + b] = 1 means plate a's
+   * oceanic side subducts under plate b, so slab pull acts on
+   * a at their convergent boundary. Initialised from the
+   * initial boundary classification (oceanic side of every
+   * convergent boundary, regardless of age); stage (3) events
+   * add flags (subduction initiation) and clear slab pull
+   * (slab breakoff).
+   */
+  subductionFlags: Uint8Array;
+  /**
+   * Per unordered pair (index min*capacity+max) continuous
+   * continental-collision timers, Myr (M5 stage (3)):
+   * collisionAgeMyr counts while continental-continental
+   * convergent segments exist (slab breakoff), and
+   * collisionLockDurationMyr counts while their mean v_n is
+   * below the locking threshold. slabBreakoffDone marks a
+   * pair whose breakoff already fired for this collision.
+   */
+  collisionAgeMyr: Float32Array;
+  collisionLockDurationMyr: Float32Array;
+  slabBreakoffDone: Uint8Array;
+  eventLog: EventLog;
+  /** Per-plate continental-rift stagnation timer, Myr. */
+  riftStagnationMyr: Float32Array;
+  /**
+   * Plate pairs created by a rift split (index a*capacity+b,
+   * both directions): their boundary qualifies as a rift
+   * regardless of the 3000 km length gate (stage (4)).
+   */
+  riftQualifiedPairs: Uint8Array;
+  /** Dedicated RNG stream for stochastic events (seeded). */
+  eventRng: Rng;
   work: SimWorkBuffers;
   diagnostics: SimDiagnostics;
 }
@@ -572,6 +742,8 @@ function resolveConfig(
     config.arcVolcanicReferenceVnCmYr <= 0 ||
     !Number.isFinite(config.arcVolcanicMaxKm) ||
     config.arcVolcanicMaxKm <= 0 ||
+    !Number.isFinite(config.volcanicMaxKmContinental) ||
+    config.volcanicMaxKmContinental <= 0 ||
     !Number.isFinite(config.volcanicDecayTauMyr) ||
     config.volcanicDecayTauMyr <= 0 ||
     !Number.isFinite(config.erosionFloodEpsilonM) ||
@@ -598,6 +770,132 @@ function resolveConfig(
     !Number.isFinite(config.seaLevelM)
   ) {
     throw new RangeError('Invalid volcano/hotspot config value');
+  }
+  if (
+    !Number.isFinite(config.motionAlpha) ||
+    config.motionAlpha < 0 ||
+    config.motionAlpha > 1 ||
+    !Number.isFinite(config.motionSpinFactor) ||
+    config.motionSpinFactor < 0 ||
+    config.motionSpinFactor > 1 ||
+    (config.seaLevelMode !== 'fixed' &&
+      config.seaLevelMode !== 'keepLandFraction') ||
+    !Number.isFinite(config.seaLevelMaxStepM) ||
+    config.seaLevelMaxStepM <= 0 ||
+    !Number.isFinite(config.seaLevelLimitM) ||
+    config.seaLevelLimitM < 0 ||
+    !Number.isFinite(config.seaLevelHistogramBinM) ||
+    config.seaLevelHistogramBinM <= 0 ||
+    !Number.isFinite(config.seaLevelHistogramMinM) ||
+    !Number.isInteger(config.seaLevelHistogramBins) ||
+    config.seaLevelHistogramBins < 1 ||
+    !Number.isFinite(config.motionRelaxationTauMyr) ||
+    config.motionRelaxationTauMyr <= 0 ||
+    !Number.isFinite(config.motionMaxSurfaceSpeedChangeCmYr) ||
+    config.motionMaxSurfaceSpeedChangeCmYr <= 0 ||
+    !Number.isFinite(config.velocityMaxCmYr) ||
+    config.velocityMaxCmYr <= 0 ||
+    !Number.isFinite(config.slabPullCoefficient) ||
+    config.slabPullCoefficient < 0 ||
+    !Number.isFinite(config.ridgePushCoefficient) ||
+    config.ridgePushCoefficient < 0 ||
+    !Number.isFinite(config.collisionResistanceCoefficient) ||
+    config.collisionResistanceCoefficient < 0 ||
+    !Number.isFinite(config.slabPullAgeReferenceMyr) ||
+    config.slabPullAgeReferenceMyr <= 0 ||
+    !Number.isFinite(config.collisionReferenceThicknessKm) ||
+    config.collisionReferenceThicknessKm <= 0 ||
+    !Number.isFinite(config.resistanceMuOceanic) ||
+    config.resistanceMuOceanic < 0 ||
+    !Number.isFinite(config.resistanceMuContinentalBase) ||
+    config.resistanceMuContinentalBase < 0 ||
+    !Number.isFinite(config.resistanceMuContinentalThicknessCoefficient) ||
+    !Number.isFinite(config.resistanceMuContinentalThicknessOffsetKm) ||
+    !Number.isFinite(config.resistanceMuContinentalThicknessScaleKm) ||
+    config.resistanceMuContinentalThicknessScaleKm === 0 ||
+    !Number.isFinite(config.forceBalanceKappa) ||
+    config.forceBalanceKappa < 0 ||
+    !Number.isFinite(config.forceSingularRelativeEpsilon) ||
+    config.forceSingularRelativeEpsilon < 0 ||
+    !Number.isInteger(config.plateCapacity) ||
+    config.plateCapacity < 1 ||
+    config.plateCapacity > 0xffff ||
+    !Number.isInteger(config.minPlateCount) ||
+    config.minPlateCount < 1 ||
+    !Number.isFinite(config.collisionLockVnMaxCmYr) ||
+    config.collisionLockVnMaxCmYr < 0 ||
+    !Number.isFinite(config.collisionLockDurationMyr) ||
+    config.collisionLockDurationMyr <= 0 ||
+    !Number.isFinite(config.slabBreakoffDelayMyr) ||
+    config.slabBreakoffDelayMyr <= 0 ||
+    !Number.isFinite(config.smallPlateAreaFraction) ||
+    config.smallPlateAreaFraction < 0 ||
+    config.smallPlateAreaFraction >= 1 ||
+    !Number.isInteger(config.thinSliverMinCells) ||
+    config.thinSliverMinCells < 1 ||
+    !Number.isFinite(config.thinSliverBorderFraction) ||
+    config.thinSliverBorderFraction < 0 ||
+    config.thinSliverBorderFraction > 1 ||
+    !Number.isInteger(config.thinSliverMaxDistanceCells) ||
+    config.thinSliverMaxDistanceCells < 0 ||
+    !Number.isFinite(config.subductionInitiationAgeMyr) ||
+    config.subductionInitiationAgeMyr < 0 ||
+    !Number.isFinite(config.subductionInitiationProbabilityPerMyr) ||
+    config.subductionInitiationProbabilityPerMyr < 0 ||
+    !Number.isInteger(config.eventLogCapacity) ||
+    config.eventLogCapacity < 1 ||
+    !Number.isFinite(config.riftContinentalAreaFractionMin) ||
+    config.riftContinentalAreaFractionMin < 0 ||
+    config.riftContinentalAreaFractionMin >= 1 ||
+    !Number.isFinite(config.riftMaxSpeedCmYr) ||
+    config.riftMaxSpeedCmYr < 0 ||
+    !Number.isFinite(config.riftStagnationDurationMyr) ||
+    config.riftStagnationDurationMyr <= 0 ||
+    !Number.isFinite(config.riftProbabilityPerMyr) ||
+    config.riftProbabilityPerMyr < 0 ||
+    !Number.isFinite(config.riftSeparationSpeedCmYr) ||
+    config.riftSeparationSpeedCmYr < 0 ||
+    !Number.isFinite(config.riftMinSplitLengthKm) ||
+    config.riftMinSplitLengthKm < 0 ||
+    !Number.isFinite(config.riftSplitNoiseAmplitude) ||
+    config.riftSplitNoiseAmplitude < 0 ||
+    !Number.isFinite(config.riftMinSideAreaFraction) ||
+    config.riftMinSideAreaFraction < 0 ||
+    config.riftMinSideAreaFraction >= 0.5
+  ) {
+    throw new RangeError('Invalid plate-motion config value');
+  }
+  for (const key of [
+    'eventCollisionLockEnabled',
+    'eventSlabBreakoffEnabled',
+    'eventSmallPlateMergeEnabled',
+    'eventSubductionInitiationEnabled',
+    'eventContinentalRiftEnabled',
+  ] as const) {
+    if (typeof config[key] !== 'boolean') {
+      throw new RangeError(`${key} must be a boolean`);
+    }
+  }
+  if (config.initialSubductionPairs !== null) {
+    if (!Array.isArray(config.initialSubductionPairs)) {
+      throw new RangeError('initialSubductionPairs must be an array or null');
+    }
+    for (const pair of config.initialSubductionPairs) {
+      if (
+        !Array.isArray(pair) ||
+        pair.length !== 2 ||
+        !Number.isInteger(pair[0]) ||
+        !Number.isInteger(pair[1]) ||
+        pair[0] < 0 ||
+        pair[1] < 0 ||
+        pair[0] === pair[1]
+      ) {
+        throw new RangeError(
+          'initialSubductionPairs entries must be [subducting, upper] ' +
+            'distinct non-negative plate ids',
+        );
+      }
+    }
   }
   if (config.hotspots !== null) {
     if (
@@ -686,16 +984,29 @@ export function createSimState(
   const capacity = Math.floor(cellCount * resolved.sampleCapacityFactor);
   const edgeCount = grid.neighborIndices.length / 2;
 
+  const plateCapacity = resolved.plateCapacity;
+  if (plateCapacity < plateCount) {
+    throw new RangeError(
+      'plateCapacity must be at least the initial plate count',
+    );
+  }
   const plates: PlateTable = {
     count: plateCount,
-    id: new Uint16Array(plateCount),
-    quaternion: new Float64Array(plateCount * 4),
-    omega: new Float64Array(init.omega0),
-    omega0: new Float64Array(init.omega0),
-    rotationMatrix: new Float64Array(plateCount * 9),
+    activeCount: plateCount,
+    capacity: plateCapacity,
+    id: new Uint16Array(plateCapacity),
+    active: new Uint8Array(plateCapacity),
+    quaternion: new Float64Array(plateCapacity * 4),
+    omega: new Float64Array(plateCapacity * 3),
+    omega0: new Float64Array(plateCapacity * 3),
+    velocityLocked: new Uint8Array(plateCapacity),
+    rotationMatrix: new Float64Array(plateCapacity * 9),
   };
+  plates.omega.set(init.omega0);
+  plates.omega0.set(init.omega0);
   for (let plate = 0; plate < plateCount; plate += 1) {
     plates.id[plate] = plate;
+    plates.active[plate] = 1;
     plates.quaternion[plate * 4 + 3] = 1;
   }
 
@@ -750,6 +1061,18 @@ export function createSimState(
     step: 0,
     rng: createRng(deriveSeed(seed, 'simulation')),
     profiler: createProfiler(resolved.profilerEnabled),
+    sectionObserver: null,
+    seaLevelM: resolved.seaLevelM,
+    targetLandFraction: (() => {
+      let land = 0;
+      let total = 0;
+      for (let cell = 0; cell < cellCount; cell += 1) {
+        const area = grid.areas[cell]!;
+        total += area;
+        if (init.elevationM[cell]! > resolved.seaLevelM) land += area;
+      }
+      return total > 0 ? land / total : 0;
+    })(),
     fields: {
       elevation: new Float32Array(init.elevationM),
       plateId: new Uint16Array(init.plateId),
@@ -789,12 +1112,12 @@ export function createSimState(
       cellConvergentPlateB2: new Int32Array(cellCount),
       candidateIndices: new Int32Array(capacity),
       candidateDistSq: new Float32Array(capacity),
-      candidatePlates: new Int32Array(plateCount),
-      candidateBestSample: new Int32Array(plateCount),
-      candidateBestDistSq: new Float64Array(plateCount),
-      candidateWeightSum: new Float64Array(plateCount),
-      plateCandidateStamp: new Int32Array(plateCount),
-      plateCandidateSlot: new Int32Array(plateCount),
+      candidatePlates: new Int32Array(plateCapacity),
+      candidateBestSample: new Int32Array(plateCapacity),
+      candidateBestDistSq: new Float64Array(plateCapacity),
+      candidateWeightSum: new Float64Array(plateCapacity),
+      plateCandidateStamp: new Int32Array(plateCapacity),
+      plateCandidateSlot: new Int32Array(plateCapacity),
       assignGeneration: 0,
       gapClass: new Uint8Array(cellCount),
       gapPlateA: new Int32Array(cellCount),
@@ -802,11 +1125,11 @@ export function createSimState(
       gapVnCmYr: new Float32Array(cellCount),
       gapRiftComponentSegments: new Int32Array(cellCount),
       gapNearestCell: new Int32Array(cellCount),
-      facingPlates: new Int32Array(plateCount),
-      facingCellCount: new Int32Array(plateCount),
-      facingContinentalCellCount: new Int32Array(plateCount),
-      facingNearestCell: new Int32Array(plateCount),
-      facingNearestDistSq: new Float64Array(plateCount),
+      facingPlates: new Int32Array(plateCapacity),
+      facingCellCount: new Int32Array(plateCapacity),
+      facingContinentalCellCount: new Int32Array(plateCapacity),
+      facingNearestCell: new Int32Array(plateCapacity),
+      facingNearestDistSq: new Float64Array(plateCapacity),
       segmentCellI: new Int32Array(edgeCount),
       segmentCellJ: new Int32Array(edgeCount),
       segmentPlateI: new Int32Array(edgeCount),
@@ -830,6 +1153,7 @@ export function createSimState(
       segmentAdjacencyCount: new Uint8Array(edgeCount),
       segmentMidpoint: new Float32Array(edgeCount * 3),
       segmentNormal: new Float32Array(edgeCount * 3),
+      segmentSmoothedNormal: new Float32Array(edgeCount * 3),
       segmentSubductingPlate: new Int32Array(edgeCount),
       segmentUpperPlate: new Int32Array(edgeCount),
       segmentComponentSize: new Int32Array(edgeCount),
@@ -847,8 +1171,8 @@ export function createSimState(
       componentId: new Int32Array(cellCount),
       componentSizes: new Int32Array(cellCount),
       componentPlates: new Int32Array(cellCount),
-      plateLargestComponent: new Int32Array(plateCount),
-      plateMainComponent: new Int32Array(plateCount),
+      plateLargestComponent: new Int32Array(plateCapacity),
+      plateMainComponent: new Int32Array(plateCapacity),
       flipCells: new Int32Array(cellCount),
       flipTargetPlate: new Int32Array(cellCount),
       flipSourceCell: new Int32Array(cellCount),
@@ -895,8 +1219,39 @@ export function createSimState(
       depositionOverflowVolumeKm3: new Float64Array(cellCount),
       arcVolcanicDeltaKm: new Float32Array(cellCount),
       arcVolcanicUpperPlate: new Int32Array(cellCount),
+      plateTorqueDrive: new Float64Array(plateCapacity * 3),
+      plateResistance: new Float64Array(plateCapacity * 9),
+      plateOmegaEq: new Float64Array(plateCapacity * 3),
+      plateForceByType: new Float64Array(plateCapacity * 9),
+      plateTorqueByType: new Float64Array(plateCapacity * 9),
+      plateOmegaTarget: new Float64Array(plateCapacity * 3),
+      eventPairVnSum: new Float64Array(plateCapacity * plateCapacity),
+      eventPairSegmentCount: new Int32Array(plateCapacity * plateCapacity),
+      eventPlateArea: new Float64Array(plateCapacity),
+      eventPlateCellCount: new Int32Array(plateCapacity),
+      eventPlateBorderCount: new Int32Array(plateCapacity),
+      eventContactCount: new Int32Array(plateCapacity * plateCapacity),
+      seaLevelHistogram: new Float64Array(resolved.seaLevelHistogramBins),
     },
-    diagnostics: createDiagnostics(plateCount),
+    subductionFlags: new Uint8Array(plateCapacity * plateCapacity),
+    collisionAgeMyr: new Float32Array(plateCapacity * plateCapacity),
+    collisionLockDurationMyr: new Float32Array(plateCapacity * plateCapacity),
+    slabBreakoffDone: new Uint8Array(plateCapacity * plateCapacity),
+    eventLog: {
+      capacity: resolved.eventLogCapacity,
+      count: 0,
+      overflowCount: 0,
+      timeMyr: new Float64Array(resolved.eventLogCapacity),
+      type: new Uint8Array(resolved.eventLogCapacity),
+      position: new Float32Array(resolved.eventLogCapacity * 3),
+      plateA: new Int32Array(resolved.eventLogCapacity),
+      plateB: new Int32Array(resolved.eventLogCapacity),
+      plateNew: new Int32Array(resolved.eventLogCapacity),
+    },
+    riftStagnationMyr: new Float32Array(plateCapacity),
+    riftQualifiedPairs: new Uint8Array(plateCapacity * plateCapacity),
+    eventRng: createRng(deriveSeed(seed, 'events')),
+    diagnostics: createDiagnostics(plateCapacity),
   };
   for (let cell = 0; cell < cellCount; cell += 1) {
     if (state.fields.crustType[cell] === CRUST_CONTINENTAL) {

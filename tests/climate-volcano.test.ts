@@ -287,6 +287,59 @@ describe('volcano process (6.7)', () => {
     );
   });
 
+  it('caps continental volcanic bodies at 2.5 km (M5 stage 0)', () => {
+    const grid = createSphereGrid(3);
+    const centre: [number, number, number] = [
+      grid.positions[0]!,
+      grid.positions[1]!,
+      grid.positions[2]!,
+    ];
+    const continentalInit = makeScenarioInit(grid, {
+      plateOf: () => 0,
+      crustOf: () => CRUST_CONTINENTAL,
+      thicknessOf: () => 35,
+      ageOf: () => 0,
+      omega: [[0, 0, 0]],
+    });
+    const state = createSimState(
+      continentalInit,
+      grid,
+      { dtMyr: 1, hotspots: [{ position: centre, strength: 1.5 }] },
+      1,
+    );
+    expect(state.config.volcanicMaxKmContinental).toBe(2.5);
+    state.samples.volcanic[0] = 2.4;
+    state.fields.volcanic[0] = 2.4;
+    applyVolcano(state);
+    // Hotspot addition 4.0 * 1.5 = 6.0 would reach 8.4 on oceanic
+    // crust (cap 9); on continental crust the total is capped at
+    // 2.5 km, so only 0.1 km is applied, then decay.
+    expect(state.samples.volcanic[0]!).toBeCloseTo(2.5 * Math.exp(-1 / 30), 6);
+    expect(state.fields.volcanic[0]!).toBeCloseTo(2.5 * Math.exp(-1 / 30), 6);
+    expect(state.diagnostics.hotspotVolcanicAddedKm).toBeCloseTo(0.1, 6);
+
+    // An existing continental body above the cap (e.g. an island
+    // arc that just continentalised) is truncated to 2.5 km
+    // before decay, even with no addition this step.
+    const truncated = createSimState(
+      continentalInit,
+      grid,
+      { dtMyr: 1, hotspotCount: 0 },
+      1,
+    );
+    truncated.samples.volcanic[0] = 8;
+    truncated.fields.volcanic[0] = 8;
+    applyVolcano(truncated);
+    expect(truncated.samples.volcanic[0]!).toBeCloseTo(
+      2.5 * Math.exp(-1 / 30),
+      6,
+    );
+    expect(truncated.fields.volcanic[0]!).toBeCloseTo(
+      2.5 * Math.exp(-1 / 30),
+      6,
+    );
+  });
+
   it('is a no-op when volcano is disabled', () => {
     const grid = createSphereGrid(3);
     const state = createSimState(
@@ -382,6 +435,8 @@ describe('volcano process (6.7)', () => {
         dtMyr: 0.5,
         erosionEnabled: false,
         resampleIntervalSteps: 0,
+        // Prescribed plate speed: freeze omega (M5 alpha).
+        motionAlpha: 0,
         hotspots: [{ position: hotspotPosition, strength: 1.5 }],
       },
       1,
@@ -554,6 +609,7 @@ describe('volcano process (6.7)', () => {
           dtMyr: 0.1,
           erosionEnabled: false,
           resampleIntervalSteps: 0,
+          motionAlpha: 0,
           hotspots: [
             {
               position: [

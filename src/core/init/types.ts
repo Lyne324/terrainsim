@@ -1,9 +1,31 @@
+/** Manual continent centre (reference preset, M5 stage (2)). */
+export interface ManualContinentCenter {
+  latDeg: number;
+  lonDeg: number;
+  /** Relative size weight, as in the random centre weights. */
+  size: number;
+}
+
+/** Manual plate seed (reference preset, M5 stage (2)). */
+export interface ManualPlateSeed {
+  latDeg: number;
+  lonDeg: number;
+  /** Relative target-area weight. */
+  weight: number;
+}
+
 export interface CrustGenerationParams {
   landFraction: number;
   continentCount: number;
   sizeVariation: number;
   coastRoughness: number;
   radiusKm: number;
+  /**
+   * When set, continent centres are these manual positions
+   * (count = length) instead of random placement; coast noise,
+   * thickness and age still come from the RNG stream.
+   */
+  manualCenters?: readonly ManualContinentCenter[];
 }
 
 export interface PlateGenerationParams {
@@ -20,6 +42,13 @@ export interface PlateGenerationParams {
    */
   continentIntegrity: number;
   radiusKm: number;
+  /**
+   * When set, plate seeds and target fractions are these
+   * manual positions/weights (count = length) instead of
+   * random placement; boundary warp still comes from the RNG
+   * stream.
+   */
+  manualSeeds?: readonly ManualPlateSeed[];
 }
 
 export interface MotionGenerationParams {
@@ -68,4 +97,12 @@ export interface GeneratedInitialState {
     position: Float64Array;
     strength: Float64Array;
   };
+  // M5 display fields from a running simulation: active
+  // plate slots and per-plate force by type
+  // (plateForceByType layout: plate*9 + type*3 + axis,
+  // types slab pull / ridge push / collision resistance).
+  plateActive?: Uint8Array;
+  plateForceByType?: Float64Array;
+  /** Current sea level, m (stage (7)); display heights are relative. */
+  seaLevelM?: number;
 }

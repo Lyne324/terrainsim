@@ -212,6 +212,32 @@ export interface SimDiagnostics {
   // the search radius, or the thickness cap).
   sedimentAccretedKm: number;
   sedimentAccretionLostKm: number;
+  // Plate-motion counters (M5 stage (1), spec 5.2-5.3), per
+  // step: plates whose omega change was scaled down by the
+  // per-step maximum-surface-speed-change limit, and plates
+  // whose resistance matrix was near-singular (omega_eq = 0).
+  motionVelocityChangeLimitedCount: number;
+  motionSingularResistanceCount: number;
+  /** Plates whose omega_target was scaled by the speed cap. */
+  motionVelocityTargetCappedCount: number;
+  // Discrete-event counters (M5 stage (3), spec 5.4), per step.
+  eventCollisionLockCount: number;
+  eventSlabBreakoffCount: number;
+  eventSmallPlateMergeCount: number;
+  eventSubductionInitiationCount: number;
+  /** Merges skipped by the MIN_PLATE_COUNT guard, per step. */
+  eventMergeGuardSkippedCount: number;
+  /** Guard-skipped merges by type (stage (4) guard fix). */
+  eventCollisionGuardSkippedCount: number;
+  eventSmallPlateGuardSkippedCount: number;
+  eventRiftCount: number;
+  /** Steps where keepLandFraction sea level hit its limit. */
+  seaLevelClampedCount: number;
+  eventRiftCapacitySkippedCount: number;
+  /** Plates created by a split below 0.1% globe area. */
+  eventTinyPlateCreatedCount: number;
+  /** Merges/splits skipped for plate-table capacity. */
+  eventCapacitySkippedCount: number;
 }
 export function createDiagnostics(plateCount: number): SimDiagnostics {
   return {
@@ -290,6 +316,21 @@ export function createDiagnostics(plateCount: number): SimDiagnostics {
     depositionBypassCells: 0,
     sedimentAccretedKm: 0,
     sedimentAccretionLostKm: 0,
+    motionVelocityChangeLimitedCount: 0,
+    motionSingularResistanceCount: 0,
+    motionVelocityTargetCappedCount: 0,
+    eventCollisionLockCount: 0,
+    eventSlabBreakoffCount: 0,
+    eventSmallPlateMergeCount: 0,
+    eventSubductionInitiationCount: 0,
+    eventMergeGuardSkippedCount: 0,
+    eventCollisionGuardSkippedCount: 0,
+    eventSmallPlateGuardSkippedCount: 0,
+    eventRiftCount: 0,
+    seaLevelClampedCount: 0,
+    eventRiftCapacitySkippedCount: 0,
+    eventTinyPlateCreatedCount: 0,
+    eventCapacitySkippedCount: 0,
   };
 }
 
@@ -369,4 +410,18 @@ export function resetDiagnostics(diagnostics: SimDiagnostics): void {
   diagnostics.depositionBypassCells = 0;
   diagnostics.sedimentAccretedKm = 0;
   diagnostics.sedimentAccretionLostKm = 0;
+  diagnostics.motionVelocityChangeLimitedCount = 0;
+  diagnostics.motionSingularResistanceCount = 0;
+  diagnostics.motionVelocityTargetCappedCount = 0;
+  diagnostics.eventCollisionLockCount = 0;
+  diagnostics.eventSlabBreakoffCount = 0;
+  diagnostics.eventSmallPlateMergeCount = 0;
+  diagnostics.eventSubductionInitiationCount = 0;
+  diagnostics.eventMergeGuardSkippedCount = 0;
+  diagnostics.eventCollisionGuardSkippedCount = 0;
+  diagnostics.eventSmallPlateGuardSkippedCount = 0;
+  diagnostics.eventRiftCount = 0;
+  diagnostics.eventRiftCapacitySkippedCount = 0;
+  diagnostics.eventTinyPlateCreatedCount = 0;
+  diagnostics.eventCapacitySkippedCount = 0;
 }

@@ -8,6 +8,7 @@ import {
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import {
+  computeForces,
   createSimState,
   initializeHotspots,
   stepSimulation,
@@ -33,6 +34,16 @@ import {
 } from '../render/map2d.ts';
 
 interface ProcessSettings {
+  // M5: force-balance motion and discrete events. Initial
+  // values come from SIMULATION_PROCESS_DEFAULTS.
+  motionAlpha: number;
+  motionRelaxationTauMyr: number;
+  seaLevelMode: 'fixed' | 'keepLandFraction';
+  eventCollisionLockEnabled: boolean;
+  eventSlabBreakoffEnabled: boolean;
+  eventSmallPlateMergeEnabled: boolean;
+  eventSubductionInitiationEnabled: boolean;
+  eventContinentalRiftEnabled: boolean;
   volcanoEnabled: boolean;
   erosionEnabled: boolean;
   erosionCoefficientK: number;
@@ -66,6 +77,7 @@ type ViewMode = '3d' | '2d';
 const INITIAL_OVERLAYS: MapOverlays = {
   boundaries: true,
   velocity: true,
+  forces: false,
   graticule: false,
   hotspots: true,
 };
@@ -270,6 +282,20 @@ export default function App() {
       INITIAL_CONFIG.initial.plates,
       INITIAL_CONFIG.initial.motion,
       {
+        motionAlpha: SIMULATION_PROCESS_DEFAULTS.motionAlpha,
+        motionRelaxationTauMyr:
+          SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
+        seaLevelMode: SIMULATION_PROCESS_DEFAULTS.seaLevelMode,
+        eventCollisionLockEnabled:
+          SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
+        eventSlabBreakoffEnabled:
+          SIMULATION_PROCESS_DEFAULTS.eventSlabBreakoffEnabled,
+        eventSmallPlateMergeEnabled:
+          SIMULATION_PROCESS_DEFAULTS.eventSmallPlateMergeEnabled,
+        eventSubductionInitiationEnabled:
+          SIMULATION_PROCESS_DEFAULTS.eventSubductionInitiationEnabled,
+        eventContinentalRiftEnabled:
+          SIMULATION_PROCESS_DEFAULTS.eventContinentalRiftEnabled,
         volcanoEnabled: SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
         erosionEnabled: SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
         erosionCoefficientK: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
@@ -278,6 +304,27 @@ export default function App() {
       },
     ),
   );
+  const [motionAlpha, setMotionAlpha] = useState<number>(
+    SIMULATION_PROCESS_DEFAULTS.motionAlpha,
+  );
+  const [motionTau, setMotionTau] = useState<number>(
+    SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
+  );
+  const [seaLevelMode, setSeaLevelMode] = useState<
+    'fixed' | 'keepLandFraction'
+  >(SIMULATION_PROCESS_DEFAULTS.seaLevelMode);
+  const [eventToggles, setEventToggles] = useState({
+    eventCollisionLockEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
+    eventSlabBreakoffEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSlabBreakoffEnabled,
+    eventSmallPlateMergeEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSmallPlateMergeEnabled,
+    eventSubductionInitiationEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSubductionInitiationEnabled,
+    eventContinentalRiftEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventContinentalRiftEnabled,
+  });
   const [volcanoEnabled, setVolcanoEnabled] = useState<boolean>(
     SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
   );
@@ -324,6 +371,17 @@ export default function App() {
         initial,
         grid,
         {
+          motionAlpha: request.process.motionAlpha,
+          seaLevelMode: request.process.seaLevelMode,
+          motionRelaxationTauMyr: request.process.motionRelaxationTauMyr,
+          eventCollisionLockEnabled: request.process.eventCollisionLockEnabled,
+          eventSlabBreakoffEnabled: request.process.eventSlabBreakoffEnabled,
+          eventSmallPlateMergeEnabled:
+            request.process.eventSmallPlateMergeEnabled,
+          eventSubductionInitiationEnabled:
+            request.process.eventSubductionInitiationEnabled,
+          eventContinentalRiftEnabled:
+            request.process.eventContinentalRiftEnabled,
           volcanoEnabled: request.process.volcanoEnabled,
           erosionEnabled: request.process.erosionEnabled,
           erosionCoefficientK: request.process.erosionCoefficientK,
@@ -334,6 +392,7 @@ export default function App() {
       if (request.process.hotspotSeed !== request.seed) {
         initializeHotspots(sim, request.process.hotspotSeed);
       }
+      computeForces(sim);
       const display: GeneratedInitialState = {
         crustType: sim.fields.crustType,
         thickness: sim.fields.thickness,
@@ -348,6 +407,9 @@ export default function App() {
         volcanic: sim.fields.volcanic,
         sediment: sim.fields.sediment,
         hotspots: sim.hotspots,
+        plateActive: sim.plates.active,
+        plateForceByType: sim.work.plateForceByType,
+        seaLevelM: sim.seaLevelM,
       };
       if (active) {
         setIsRunning(false);
@@ -465,6 +527,8 @@ export default function App() {
     if (world === null) return;
     try {
       stepSimulation(world.sim);
+      world.display.plateCount = world.sim.plates.count;
+      world.display.seaLevelM = world.sim.seaLevelM;
       globeRef.current?.updateState(world.display);
       mapRef.current?.updateState(world.display);
       setSimStep(world.sim.step);
@@ -510,6 +574,10 @@ export default function App() {
         },
         { minSpeedCmYr, maxSpeedCmYr },
         {
+          motionAlpha,
+          motionRelaxationTauMyr: motionTau,
+          seaLevelMode,
+          ...eventToggles,
           volcanoEnabled,
           erosionEnabled,
           erosionCoefficientK,
@@ -539,6 +607,30 @@ export default function App() {
   const handleVolcanoEnabled = (value: boolean): void => {
     setVolcanoEnabled(value);
     if (world !== null) world.sim.config.volcanoEnabled = value;
+  };
+  const handleMotionAlpha = (value: number): void => {
+    setMotionAlpha(value);
+    if (world !== null) world.sim.config.motionAlpha = value;
+  };
+  const handleMotionTau = (value: number): void => {
+    setMotionTau(value);
+    if (world !== null) world.sim.config.motionRelaxationTauMyr = value;
+  };
+  const handleSeaLevelMode = (value: 'fixed' | 'keepLandFraction'): void => {
+    setSeaLevelMode(value);
+    if (world !== null) {
+      world.sim.config.seaLevelMode = value;
+      if (value === 'fixed') world.sim.seaLevelM = world.sim.config.seaLevelM;
+      world.display.seaLevelM = world.sim.seaLevelM;
+      refreshRenderers();
+    }
+  };
+  const handleEventToggle = (
+    key: keyof typeof eventToggles,
+    value: boolean,
+  ): void => {
+    setEventToggles((current) => ({ ...current, [key]: value }));
+    if (world !== null) world.sim.config[key] = value;
   };
   const handleErosionEnabled = (value: boolean): void => {
     setErosionEnabled(value);
@@ -572,7 +664,8 @@ export default function App() {
       ? {
           latitude: (world.grid.lat[selectedCell]! * 180) / Math.PI,
           longitude: (world.grid.lon[selectedCell]! * 180) / Math.PI,
-          elevation: world.display.elevationM[selectedCell]!,
+          elevation:
+            world.display.elevationM[selectedCell]! - world.sim.seaLevelM,
           plate: world.display.plateId[selectedCell]!,
           crust: world.display.crustType[selectedCell] === 1 ? '大陸' : '海洋',
           thickness: world.display.thickness[selectedCell]!,
@@ -597,7 +690,7 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M4</span>
+          <span className="eyebrow">TECTOSIM · M5</span>
           <h1>初期生成とプレート運動</h1>
         </div>
 
@@ -842,8 +935,74 @@ export default function App() {
               {isRunning ? '停止' : '連続実行'}
             </button>
           </div>
+          <p className="field-note">再生機能はM6で実装予定です。</p>
+        </section>
+
+        <section
+          className="simulation-section"
+          aria-label="力のつり合い・イベント設定"
+        >
+          <div className="section-heading">
+            <h2>力のつり合い・イベント</h2>
+            <span>M5</span>
+          </div>
+          <Slider
+            label="α（力のつり合いへの追随）"
+            min={0}
+            max={1}
+            step={0.05}
+            value={motionAlpha}
+            onChange={handleMotionAlpha}
+          />
+          <Slider
+            label="τ（緩和時間）"
+            min={1}
+            max={50}
+            step={1}
+            value={motionTau}
+            unit=" Myr"
+            onChange={handleMotionTau}
+          />
+          <div className="overlay-options">
+            {(
+              [
+                ['eventCollisionLockEnabled', '衝突による固着'],
+                ['eventSlabBreakoffEnabled', 'スラブ切断'],
+                ['eventSmallPlateMergeEnabled', '小プレートの統合'],
+                ['eventSubductionInitiationEnabled', '沈み込み開始'],
+                ['eventContinentalRiftEnabled', '大陸リフト'],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key}>
+                <input
+                  type="checkbox"
+                  checked={eventToggles[key]}
+                  onChange={(event) =>
+                    handleEventToggle(key, event.target.checked)
+                  }
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+          <label>
+            海面モード
+            <select
+              value={seaLevelMode}
+              onChange={(event) =>
+                handleSeaLevelMode(
+                  event.target.value as 'fixed' | 'keepLandFraction',
+                )
+              }
+            >
+              <option value="keepLandFraction">
+                陸地割合を維持（自動調整）
+              </option>
+              <option value="fixed">固定（0 m）</option>
+            </select>
+          </label>
           <p className="field-note">
-            ωは固定（自動変化なし）。再生機能はM6で実装予定です。
+            α=0ではωが凍結します。設定は実行中のシミュレーションに即時反映され、次回の初期生成にも引き継がれます。
           </p>
         </section>
 
@@ -993,6 +1152,16 @@ export default function App() {
                 }
               />
               速度矢印
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={overlays.forces}
+                onChange={(event) =>
+                  updateOverlay('forces', event.target.checked)
+                }
+              />
+              力の矢印
             </label>
             <label>
               <input

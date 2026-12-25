@@ -409,6 +409,7 @@ export function createGlobe(
   let overlays: MapOverlays = {
     boundaries: false,
     velocity: false,
+    forces: false,
     graticule: false,
     hotspots: false,
   };
@@ -425,7 +426,7 @@ export function createGlobe(
       arrow.dispose();
     }
     arrows.length = 0;
-    if (!overlays.velocity || state === null) return;
+    if ((!overlays.velocity && !overlays.forces) || state === null) return;
     const centroids = new Float64Array(state.plateCount * 3);
     const areas = new Float64Array(state.plateCount);
     for (let cell = 0; cell < grid.cellCount; cell += 1) {
@@ -441,6 +442,9 @@ export function createGlobe(
       areas[plate] = areas[plate]! + area;
     }
     for (let plate = 0; plate < state.plateCount; plate += 1) {
+      if (state.plateActive !== undefined && state.plateActive[plate] !== 1) {
+        continue;
+      }
       const offset = plate * 3;
       const length = Math.hypot(
         centroids[offset]!,
@@ -451,29 +455,72 @@ export function createGlobe(
       const x = centroids[offset]! / length;
       const y = centroids[offset + 1]! / length;
       const z = centroids[offset + 2]! / length;
-      const omegaOffset = plate * 3;
-      const vx =
-        state.omega0[omegaOffset + 1]! * z - state.omega0[omegaOffset + 2]! * y;
-      const vy =
-        state.omega0[omegaOffset + 2]! * x - state.omega0[omegaOffset]! * z;
-      const vz =
-        state.omega0[omegaOffset]! * y - state.omega0[omegaOffset + 1]! * x;
-      const speed = Math.hypot(vx, vy, vz);
-      if (speed === 0) continue;
-      const direction = new Vector3(vx / speed, vz / speed, -vy / speed);
       const origin = new Vector3(x, z, -y).multiplyScalar(
         INITIAL_GENERATION_DEFAULTS.map.globeArrowLift,
       );
-      const arrow = new ArrowHelper(
-        direction,
-        origin,
-        INITIAL_GENERATION_DEFAULTS.map.globeArrowLength,
-        '#fff3a8',
-        INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadLength,
-        INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadWidth,
-      );
-      arrows.push(arrow);
-      overlayGroup.add(arrow);
+      const addArrow = (
+        vx: number,
+        vy: number,
+        vz: number,
+        arrowLength: number,
+        color: string,
+      ): void => {
+        const speed = Math.hypot(vx, vy, vz);
+        if (speed === 0) return;
+        const direction = new Vector3(vx / speed, vz / speed, -vy / speed);
+        const arrow = new ArrowHelper(
+          direction,
+          origin,
+          arrowLength,
+          color,
+          INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadLength,
+          INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadWidth,
+        );
+        arrows.push(arrow);
+        overlayGroup.add(arrow);
+      };
+      if (overlays.velocity) {
+        const vx =
+          state.omega0[offset + 1]! * z - state.omega0[offset + 2]! * y;
+        const vy = state.omega0[offset + 2]! * x - state.omega0[offset]! * z;
+        const vz = state.omega0[offset]! * y - state.omega0[offset + 1]! * x;
+        addArrow(
+          vx,
+          vy,
+          vz,
+          INITIAL_GENERATION_DEFAULTS.map.globeArrowLength,
+          '#fff3a8',
+        );
+      }
+      if (overlays.forces && state.plateForceByType !== undefined) {
+        // Net driving force (slab pull + ridge push +
+        // collision resistance), tangential component at
+        // the plate centroid (M5 stage (5)).
+        let fx = 0;
+        let fy = 0;
+        let fz = 0;
+        for (let type = 0; type < 3; type += 1) {
+          const forceOffset = plate * 9 + type * 3;
+          fx += state.plateForceByType[forceOffset]!;
+          fy += state.plateForceByType[forceOffset + 1]!;
+          fz += state.plateForceByType[forceOffset + 2]!;
+        }
+        const radial = fx * x + fy * y + fz * z;
+        const tx = fx - radial * x;
+        const ty = fy - radial * y;
+        const tz = fz - radial * z;
+        const magnitude = Math.hypot(tx, ty, tz);
+        const mapDefaults = INITIAL_GENERATION_DEFAULTS.map;
+        const scaled =
+          mapDefaults.globeForceArrowMinLength +
+          (mapDefaults.globeForceArrowMaxLength -
+            mapDefaults.globeForceArrowMinLength) *
+            Math.min(
+              1,
+              Math.log10(1 + magnitude / mapDefaults.forceArrowReference) / 2,
+            );
+        addArrow(tx, ty, tz, scaled, mapDefaults.forceArrowColor);
+      }
     }
   };
   const updateHotspotMarkers = (): void => {
@@ -516,7 +563,7 @@ export function createGlobe(
       positions[sourceOffset + 1] = grid.positions[sourceOffset + 2]! * scale;
       positions[sourceOffset + 2] = -grid.positions[sourceOffset + 1]! * scale;
       writeColor(
-        elevation,
+        elevation - (state?.seaLevelM ?? 0),
         state,
         layer,
         cell,

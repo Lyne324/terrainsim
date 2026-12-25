@@ -64,6 +64,10 @@ import { fillGaps, thinRiftMargins } from './gaps.ts';
 import { resample } from './resample.ts';
 import { rotatePlates, updateRotationMatrices } from './rotate.ts';
 import { applyErosion } from './erosion.ts';
+import { updateSeaLevel } from './sea.ts';
+import { initializeSubductionFlags } from './forces.ts';
+import { updatePlateMotion } from './motion.ts';
+import { anyEventEnabled, applyDiscreteEvents } from './events.ts';
 import { applyVolcano, initializeHotspots } from './volcano.ts';
 import {
   type SimInitInput,
@@ -93,6 +97,7 @@ export {
   DEFAULT_SIMULATION_CONFIG,
 } from './state.ts';
 export type {
+  EventLog,
   SimulationProcessConfig,
   SimInitInput,
   PlateTable,
@@ -106,7 +111,38 @@ export type {
 export type { SimDiagnostics } from './diagnostics.ts';
 export { crustDiffusionAlpha, diffuseContinentalCrust } from './fields.ts';
 export { applyVolcano, initializeHotspots } from './volcano.ts';
+export {
+  FORCE_COLLISION_RESISTANCE,
+  FORCE_RIDGE_PUSH,
+  FORCE_SLAB_PULL,
+  computeForces,
+  initializeSubductionFlags,
+  solveSymmetric3x3,
+} from './forces.ts';
+export { updatePlateMotion } from './motion.ts';
+export {
+  EVENT_COLLISION_LOCK,
+  EVENT_CONTINENTAL_RIFT,
+  EVENT_SLAB_BREAKOFF,
+  EVENT_SMALL_PLATE_MERGE,
+  EVENT_SUBDUCTION_INITIATION,
+  anyEventEnabled,
+  applyDiscreteEvents,
+  effectivePlateCount,
+  mergePlatesCollision,
+  mergeSmallPlate,
+  splitPlateContinentalRift,
+  type RiftSplitResult,
+} from './events.ts';
+export { smoothedSegmentNormal } from './boundary.ts';
 export { applyErosion, buildErosionFlowTree } from './erosion.ts';
+export {
+  heightAboveSeaLevel,
+  isLand,
+  landAreaFraction,
+  updateSeaLevel,
+  type SeaLevelMode,
+} from './sea.ts';
 export {
   UniformClimate,
   createClimateProvider,
@@ -124,6 +160,7 @@ export function createSimState(
   initializeHotspots(state, seed);
   updateRotationMatrices(state);
   classifyBoundary(state);
+  initializeSubductionFlags(state);
   // The initial classification is display state, not a simulated
   // step, so it must not count toward cumulative opening.
   buildConvergenceDistance(state);
@@ -133,55 +170,64 @@ export function createSimState(
 
 /**
  * Advances the simulation by one step (config.dtMyr), mutating state
- * in place. Omega is fixed (no automatic change in M3). Sections are
- * profiled as rotate / assign / filter / boundary / diverge /
+ * in place. The force balance updates omega first (M5 stage (1),
+ * spec 5.2-5.3; alpha = 0 freezes omega). Sections are
+ * profiled as forces / rotate / assign / filter / boundary / diverge /
  * converge / volcano / age / resample / diffuse / isostasy /
  * erosion / elevationAfterErosion (the last two only when
  * erosion is enabled).
  */
 export function stepSimulation(state: SimState): void {
   const { profiler, config, diagnostics } = state;
+  const endSection = (section: string): void => {
+    profiler.end(section);
+    state.sectionObserver?.(state, section);
+  };
   resetDiagnostics(diagnostics);
   state.step += 1;
   state.timeMyr += config.dtMyr;
 
+  profiler.begin('forces');
+  updatePlateMotion(state);
+  endSection('forces');
+
   profiler.begin('rotate');
   rotatePlates(state);
-  profiler.end('rotate');
+  endSection('rotate');
 
   profiler.begin('assign');
   updateSampleCells(state);
   buildBuckets(state);
   assignCells(state);
-  profiler.end('assign');
+  endSection('assign');
 
   profiler.begin('filter');
   if (config.majorityFilterEnabled) {
     majorityFilter(state);
   }
-  profiler.end('filter');
+  endSection('filter');
 
   profiler.begin('boundary');
   classifyBoundary(state);
   deleteOverlapLosers(state);
-  profiler.end('boundary');
+  endSection('boundary');
 
   profiler.begin('diverge');
   thinRiftMargins(state);
   fillGaps(state);
-  profiler.end('diverge');
+  endSection('diverge');
 
   profiler.begin('converge');
   converge(state);
-  profiler.end('converge');
+  endSection('converge');
 
   profiler.begin('volcano');
   applyVolcano(state);
-  profiler.end('volcano');
+  endSection('volcano');
 
   profiler.begin('age');
   ageCrust(state);
-  profiler.end('age');
+  endSection('age');
 
   profiler.begin('resample');
   if (
@@ -190,20 +236,24 @@ export function stepSimulation(state: SimState): void {
   ) {
     resample(state);
   }
-  profiler.end('resample');
+  endSection('resample');
 
   profiler.begin('diffuse');
   diffuseContinentalCrust(state);
-  profiler.end('diffuse');
+  endSection('diffuse');
 
   profiler.begin('isostasy');
   computeElevation(state);
-  profiler.end('isostasy');
+  endSection('isostasy');
+
+  // Sea level (stage (7)): adjusted before erosion so erosion,
+  // deposition and lithification use this step's sea level.
+  updateSeaLevel(state);
 
   if (config.erosionEnabled) {
     profiler.begin('erosion');
     applyErosion(state);
-    profiler.end('erosion');
+    endSection('erosion');
 
     // Erosion changed thickness/volcanic/sediment fields, so
     // elevation is recomputed in full. The cost is profiled
@@ -211,6 +261,27 @@ export function stepSimulation(state: SimState): void {
     // whether a changed-cells-only recomputation is needed.
     profiler.begin('elevationAfterErosion');
     computeElevation(state);
-    profiler.end('elevationAfterErosion');
+    endSection('elevationAfterErosion');
+  }
+
+  // Discrete events (M5 stage (3), spec 5.4): judged at the
+  // end of the step, after boundary reclassification. When
+  // every event is off this section is skipped entirely, so
+  // alpha = 0 + events off reproduces the M4 golden hashes.
+  if (anyEventEnabled(state)) {
+    profiler.begin('events');
+    classifyBoundary(state);
+    const slotsBefore = state.plates.count;
+    const activeBefore = state.plates.activeCount;
+    applyDiscreteEvents(state);
+    if (
+      state.plates.count !== slotsBefore ||
+      state.plates.activeCount !== activeBefore
+    ) {
+      // Plate ids changed: refresh segments so the next
+      // step's force balance sees the merged plates.
+      classifyBoundary(state);
+    }
+    endSection('events');
   }
 }

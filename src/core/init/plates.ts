@@ -6,6 +6,7 @@ import { createNoise } from '../noise.ts';
 import { findNearestCell } from '../grid.ts';
 import type { Rng } from '../rng.ts';
 import type { SphereGrid } from '../grid.ts';
+import { latLonToUnitVector } from './geo.ts';
 import type { PlateGenerationParams } from './types.ts';
 
 const PLATE_DEFAULTS = INITIAL_GENERATION_DEFAULTS.platesAlgorithm;
@@ -611,7 +612,7 @@ const CRUST_CONTINENTAL_CELL = 1;
 // aggressive correction disconnected plates and the connectivity
 // merge then wrecked the areas). Phases prefer taking from the
 // most oversized plates first.
-function rebalancePlateAreasOceanic(
+export function rebalancePlateAreasOceanic(
   grid: SphereGrid,
   plateId: Uint16Array,
   plateCount: number,
@@ -1038,20 +1039,45 @@ export function generatePlates(
   targetFractions: Float32Array;
 } {
   assertParams(params);
+  const manual = params.manualSeeds;
   const plateCount =
+    manual?.length ??
     params.plateCountMin +
-    rng.nextInt(params.plateCountMax - params.plateCountMin + 1);
-  if (plateCount >= PLATE_DEFAULTS.unassignedPlateId) {
+      rng.nextInt(params.plateCountMax - params.plateCountMin + 1);
+  if (plateCount < 1 || plateCount >= PLATE_DEFAULTS.unassignedPlateId) {
     throw new RangeError('Plate count exceeds Uint16 capacity');
   }
-  const targetFractions = createTargetFractions(
-    plateCount,
-    params.sizeVariation,
-    params.minFraction,
-    params.maxFraction,
-    rng,
-  );
-  const seedPositions = placeSeeds(plateCount, rng);
+  let targetFractions: Float32Array;
+  let seedPositions: Float32Array;
+  if (manual === undefined) {
+    targetFractions = createTargetFractions(
+      plateCount,
+      params.sizeVariation,
+      params.minFraction,
+      params.maxFraction,
+      rng,
+    );
+    seedPositions = placeSeeds(plateCount, rng);
+  } else {
+    const totalWeight = manual.reduce((sum, seed) => sum + seed.weight, 0);
+    if (!Number.isFinite(totalWeight) || totalWeight <= 0) {
+      throw new RangeError(
+        'Manual plate weights must sum to a positive value',
+      );
+    }
+    targetFractions = new Float32Array(plateCount);
+    seedPositions = new Float32Array(plateCount * 3);
+    manual.forEach((seed, plate) => {
+      if (!Number.isFinite(seed.weight) || seed.weight <= 0) {
+        throw new RangeError('Manual plate weight must be positive');
+      }
+      targetFractions[plate] = seed.weight / totalWeight;
+      seedPositions.set(
+        latLonToUnitVector(seed.latDeg, seed.lonDeg),
+        plate * 3,
+      );
+    });
+  }
   const warpedPositions = createWarpedPositions(grid, params.radiusKm, rng);
   const weights = new Float64Array(plateCount);
   const inverseWeightsSquared = new Float64Array(plateCount);

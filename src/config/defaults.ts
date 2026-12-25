@@ -81,6 +81,27 @@ export const SEDIMENT_ELEVATION_M_PER_KM = 300;
 export const SEDIMENT_MAX_KM = 6;
 export const SEDIMENT_BYPASS_RADIUS_KM = 1000;
 
+// Volcanic bodies on continental crust (M5 stage (0), spec
+// appendix C.5 handoff): capped at 2.5 km in total, whichever
+// process built them. The effective cap in applyVolcano is the
+// smaller of the process cap (hotspot 9 km, arc 3 km) and this
+// value, and an existing body above it (e.g. an island arc that
+// just continentalised) is truncated to it. Oceanic crust keeps
+// the process caps unchanged, so saturated hotspot islands
+// still reach ~8.7 km while continental volcanoes no longer
+// set the maximum elevation.
+export const VOLCANIC_MAX_KM_CONTINENTAL = 2.5;
+
+// Physical plate-speed cap, cm/yr (M5 stage (2)): applied to
+// omega_target in the motion update; see velocityMaxCmYr below.
+export const VELOCITY_MAX_CM_YR = 15;
+
+// Plate-count guard (M5 stage (3), provisional): merges
+// (collision locking, small-plate merging) are skipped while
+// the active plate count is at or below this, so events
+// cannot collapse the world to one or two plates.
+export const MIN_PLATE_COUNT = 4;
+
 // M3 plate-motion / crust-process provisional values (spec 5.1, 5.3a,
 // 6.2-6.5, 10.2). All process coefficients live here, not in src/core.
 export const SIMULATION_PROCESS_DEFAULTS = {
@@ -331,6 +352,9 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   arcVolcanicRateKmPerMyr: 0.1,
   arcVolcanicReferenceVnCmYr: 5,
   arcVolcanicMaxKm: 3,
+  // Continental-crust ceiling on the total volcanic body
+  // (M5 stage (0)); see VOLCANIC_MAX_KM_CONTINENTAL above.
+  volcanicMaxKmContinental: VOLCANIC_MAX_KM_CONTINENTAL,
   // Volcanic decay time constant tau_v, Myr (spec 6.7):
   // volcanic *= exp(-dt / tau_v) each step.
   volcanicDecayTauMyr: 30,
@@ -372,6 +396,141 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   sedimentElevationMPerKm: SEDIMENT_ELEVATION_M_PER_KM,
   sedimentMaxKm: SEDIMENT_MAX_KM,
   sedimentBypassRadiusKm: SEDIMENT_BYPASS_RADIUS_KM,
+  // Plate-motion automatic change (M5 stage (1), spec 5.2-5.3).
+  // alpha = 0 disables the automatic change entirely (omega
+  // frozen); alpha = 1 targets the force-balance equilibrium
+  // omega_eq. tau is the relaxation time. One step may change a
+  // plate's maximum surface speed by at most 0.5 cm/yr.
+  motionAlpha: 1.0,
+  motionRelaxationTauMyr: 8,
+  // Scales the spin component (about the plate centroid) of
+  // omega_eq. Stage (6) diagnostics: 0.2 nearly eliminates
+  // spin edge speed; adopted as default in stage (7).
+  motionSpinFactor: 0.2,
+  // Sea level (M5 stage (7)): keepLandFraction moves sea
+  // level so the land area fraction stays at its step-0
+  // value; fixed keeps it at PLANET_DEFAULTS.seaLevelM.
+  seaLevelMode: 'keepLandFraction',
+  seaLevelMaxStepM: 50,
+  seaLevelLimitM: 500,
+  seaLevelHistogramBinM: 10,
+  seaLevelHistogramMinM: -8000,
+  seaLevelHistogramBins: 1600,
+  motionMaxSurfaceSpeedChangeCmYr: 0.5,
+  // Physical speed cap (M5 stage (2)): omega_target is scaled
+  // down so its maximum surface speed never exceeds this. A
+  // small plate with little basal drag can otherwise be pulled
+  // far past any terrestrial plate speed (stage (1) diagnosis:
+  // a 0.10%-area plate reached 20.64 cm/yr).
+  velocityMaxCmYr: VELOCITY_MAX_CM_YR,
+  // Explicit initial subduction pairs [subducting, upper]; null
+  // = flag the oceanic side of every initial convergent
+  // boundary (stage (1) behaviour). The reference preset sets
+  // its five pairs (stage (2)).
+  initialSubductionPairs: null,
+  // Driving-force coefficients per unit boundary length (5.3b):
+  // slab pull C_sp * min(age, 100) / 100 toward the boundary on
+  // the subducting plate, ridge push C_rp away from divergent
+  // boundaries on both plates, collision resistance
+  // C_cr * max(v_n, 0) * (thickness / 35) against convergence
+  // on both plates of a continental-continental boundary.
+  // C_rp/C_cr were 0.2/0.5 in stages (1)-(2); the stage (2b)
+  // search (C_rp x C_cr x mu slope, kappa optimised per
+  // combination against terrestrial target speed ranges,
+  // top 3 re-scored after 50 steps) adopted 0.8/0.1 with
+  // mu slope 1 and kappa 5.737688 (bench/calibrate.ts).
+  slabPullCoefficient: 1.0,
+  ridgePushCoefficient: 0.8,
+  collisionResistanceCoefficient: 0.1,
+  slabPullAgeReferenceMyr: 100,
+  collisionReferenceThicknessKm: 35,
+  // Basal-drag resistance mu (5.3d): oceanic 1.0, continental
+  // 1 + 1 * (thickness - 7) / 28 (2.0 at 35 km). The slope
+  // was 2.0 in stage (1); stage (2) calibration swept 1..6 on
+  // the reference configuration and the score (continent-
+  // carrying equilibrium speeds vs 1-3 cm/yr) improved
+  // monotonically toward 1, so 1.0 is adopted (bench/calibrate.ts).
+  resistanceMuOceanic: 1.0,
+  resistanceMuContinentalBase: 1.0,
+  resistanceMuContinentalThicknessCoefficient: 1.0,
+  resistanceMuContinentalThicknessOffsetKm: 7,
+  resistanceMuContinentalThicknessScaleKm: 28,
+  // Calibration factor kappa in omega_eq = kappa * M^-1 *
+  // tau_drive (5.3e); absorbs the unit mismatch between the
+  // dimensionless forces, km lengths and the R^3 resistance.
+  // Stage (2) calibrated kappa = 18.48 (fastest plate Nazca
+  // at 10 cm/yr), but that reference layout split continents
+  // across plates and created false continental-continental
+  // convergence. After the stage (2b) continent snap, the
+  // coefficient search adopted kappa = 5.737688 with C_rp = 0.8,
+  // C_cr = 0.1, mu slope 1: at step 100 the maximum speed is
+  // 9.71 cm/yr and 2 of 8 plates are inside their terrestrial
+  // target ranges (stage (2): 1 plate); see the stage (2b)
+  // report.
+  forceBalanceKappa: 5.737688,
+  // A resistance matrix whose |det| is at most this fraction of
+  // (largest entry)^3 is treated as singular: omega_eq = 0.
+  forceSingularRelativeEpsilon: 1e-12,
+  // Fixed plate-table capacity (M5): plate ids increase and are
+  // never reused, so splits/merges consume slots; a split that
+  // would exceed the capacity is skipped and recorded in
+  // diagnostics (stage (3) events).
+  plateCapacity: 128,
+  // Discrete events (M5 stage (3), spec 5.4). Each event can
+  // be switched off individually; alpha = 0 with all events
+  // off reproduces the M4 golden hashes.
+  minPlateCount: MIN_PLATE_COUNT,
+  eventCollisionLockEnabled: true,
+  // Continental-continental convergence slower than this
+  // (mean v_n over the pair's segments) for the duration
+  // below locks the two plates into one (new id).
+  collisionLockVnMaxCmYr: 1,
+  collisionLockDurationMyr: 15,
+  eventSlabBreakoffEnabled: true,
+  // This long after continental collision begins for a pair,
+  // its subduction flags are cleared (slab pull becomes 0).
+  slabBreakoffDelayMyr: 30,
+  eventSmallPlateMergeEnabled: true,
+  // Plates below this fraction of the globe area, or thin
+  // slivers (the diagnostics definition: at least
+  // thinSliverMinCells cells, every cell within
+  // thinSliverMaxDistanceCells steps of another plate, at
+  // least thinSliverBorderFraction of cells bordering
+  // another plate), merge into their longest-contact
+  // neighbour.
+  smallPlateAreaFraction: 0.001,
+  thinSliverMinCells: 20,
+  thinSliverBorderFraction: 0.5,
+  thinSliverMaxDistanceCells: 2,
+  eventSubductionInitiationEnabled: true,
+  // Oceanic crust older than this at a convergent boundary
+  // starts subducting with this probability per Myr per
+  // boundary cell.
+  subductionInitiationAgeMyr: 120,
+  subductionInitiationProbabilityPerMyr: 0.02,
+  // Fixed-capacity event log (time, type, position, plates).
+  eventLogCapacity: 1024,
+  // Continental rifting (M5 stage (4), spec 5.4): a plate
+  // whose continental area fraction exceeds the minimum and
+  // whose maximum surface speed stays below the maximum for
+  // the stagnation duration splits with this probability
+  // per Myr. The split line is a noise-distorted great
+  // circle through near the continent centre, at least the
+  // minimum length; the two new plates separate at the
+  // separation speed each, perpendicular to the line.
+  eventContinentalRiftEnabled: true,
+  riftContinentalAreaFractionMin: 0.4,
+  riftMaxSpeedCmYr: 1,
+  riftStagnationDurationMyr: 100,
+  riftProbabilityPerMyr: 0.01,
+  riftSeparationSpeedCmYr: 2,
+  riftMinSplitLengthKm: 2000,
+  // Split-line noise amplitude, in signed-distance units
+  // (dot product with the split plane normal).
+  riftSplitNoiseAmplitude: 0.05,
+  // Each side of a split must keep at least this fraction
+  // of the globe area, else another line is tried.
+  riftMinSideAreaFraction: 0.01,
 } as const;
 
 // Performance budget from spec 10.2 (provisional, reference machine).
@@ -388,6 +547,8 @@ export const PERFORMANCE_BUDGET = {
     // the M4 prompt sets a separate 5 ms goal for volcano).
     volcano: 5,
     erosion: 60,
+    // M5 prompt target: force/torque computation at n=7.
+    forces: 5,
   },
   totalTargetMsBySubdivision: {
     6: 50,
@@ -533,6 +694,13 @@ export const INITIAL_GENERATION_DEFAULTS = {
     globeArrowLength: 0.12,
     globeArrowHeadLength: 0.04,
     globeArrowHeadWidth: 0.025,
+    // Force arrows (M5 stage (5)): length scales with
+    // log10(1 + |F| / reference) between min and max.
+    forceArrowColor: '#ff8a5c',
+    forceArrowReference: 1000,
+    globeForceArrowMinLength: 0.04,
+    globeForceArrowMaxLength: 0.2,
+    forceArrowAngleRad: 0.09,
     // Hotspot overlay markers (M4): 2D circle radius in px
     // (scaled by strength) and 3D sphere radius / lift.
     hotspotMarkerRadiusPx: 6,

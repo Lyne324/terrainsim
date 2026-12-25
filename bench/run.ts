@@ -154,6 +154,7 @@ const targetBySection: Record<string, number | null> = {
   diffuse: null,
   isostasy: targets.isostasy,
   erosion: targets.erosion,
+  forces: targets.forces,
   elevationAfterErosion: null,
 };
 const sections = state.profiler.report().map((entry) => {

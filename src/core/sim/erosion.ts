@@ -146,7 +146,7 @@ function heapPop(
 export function buildErosionFlowTree(state: SimState): void {
   const { grid, fields, work, config, diagnostics } = state;
   const cellCount = grid.cellCount;
-  const seaLevelM = config.seaLevelM;
+  const seaLevelM = state.seaLevelM;
   const elevation = fields.elevation;
   const receiver = work.flowReceiver;
   const order = work.flowOrder;
@@ -374,7 +374,7 @@ export function applyErosion(state: SimState): void {
   }
   buildErosionFlowTree(state);
   const cellCount = grid.cellCount;
-  const seaLevelM = config.seaLevelM;
+  const seaLevelM = state.seaLevelM;
   const radiusSq = config.radiusKm * config.radiusKm;
   const elevation = fields.elevation;
   const receiver = work.flowReceiver;
