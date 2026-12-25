@@ -46,8 +46,9 @@ export function anyEventEnabled(state: SimState): boolean {
  * them up is never blocked by the guard.
  */
 export function effectivePlateCount(state: SimState): number {
-  const { grid, fields, plates, config } = state;
-  const areas = new Float64Array(plates.capacity);
+  const { grid, fields, plates, config, work } = state;
+  const areas = work.eventPlateArea;
+  areas.fill(0);
   let totalArea = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     areas[fields.plateId[cell]!] =
@@ -130,14 +131,18 @@ function absorbPlates(
 ): void {
   const { grid, fields, samples, plates } = state;
   const capacity = plates.capacity;
+  const fromA = from[0]!;
+  const fromB = from.length > 1 ? from[1]! : -1;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    if (from.includes(fields.plateId[cell]!)) {
+    const plate = fields.plateId[cell]!;
+    if (plate === fromA || plate === fromB) {
       fields.plateId[cell] = to;
     }
   }
   for (let index = 0; index < samples.aliveCount; index += 1) {
     const sample = samples.aliveList[index]!;
-    if (from.includes(samples.plate[sample]!)) {
+    const plate = samples.plate[sample]!;
+    if (plate === fromA || plate === fromB) {
       samples.plate[sample] = to;
     }
   }
@@ -422,111 +427,174 @@ function subductionInitiation(state: SimState): void {
  * Finds small / thin-sliver plates and merges each into its
  * longest-contact neighbour. One pass per step; plates that
  * became inactive during the pass are skipped.
+ *
+ * M5.5 performance: when the segment list still describes the
+ * current fields (no collision merge earlier in this events
+ * section), contact counts and border cells come from the
+ * segments, which are exactly the inter-plate edges, instead
+ * of a neighbour scan over every cell. The thin-sliver test
+ * only needs to know whether every cell of a plate lies
+ * within thinSliverMaxDistanceCells steps of a border cell,
+ * so the distance BFS is capped at that depth and counts
+ * reached cells per plate instead of labelling the whole
+ * sphere. Both give the same judgement as the full scans:
+ * a plate with a border cell has every cell reachable from
+ * its border cells, and a plate without one covers the
+ * sphere (maximum distance 0 in the old labelling).
  */
-function smallPlateMerges(state: SimState): void {
+function smallPlateMerges(state: SimState, segmentsCurrent: boolean): void {
   const { grid, fields, plates, config, work } = state;
   const capacity = plates.capacity;
-  work.eventPlateArea.fill(0);
-  work.eventPlateCellCount.fill(0);
-  work.eventPlateBorderCount.fill(0);
-  work.eventContactCount.fill(0);
+  const plateId = fields.plateId;
+  const areas = grid.areas;
+  const plateArea = work.eventPlateArea;
+  const plateCellCount = work.eventPlateCellCount;
+  const plateBorderCount = work.eventPlateBorderCount;
+  const contactCount = work.eventContactCount;
+  const reachedCount = work.eventPlateReachedCount;
+  plateArea.fill(0);
+  plateCellCount.fill(0);
+  plateBorderCount.fill(0);
+  contactCount.fill(0);
+  reachedCount.fill(0);
   let totalArea = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    const plate = fields.plateId[cell]!;
-    work.eventPlateArea[plate] =
-      work.eventPlateArea[plate]! + grid.areas[cell]!;
-    work.eventPlateCellCount[plate] = work.eventPlateCellCount[plate]! + 1;
-    totalArea += grid.areas[cell]!;
-    let borders = false;
-    for (
-      let edge = grid.neighborOffsets[cell]!;
-      edge < grid.neighborOffsets[cell + 1]!;
-      edge += 1
-    ) {
-      const neighbour = grid.neighborIndices[edge]!;
-      const neighbourPlate = fields.plateId[neighbour]!;
-      if (neighbourPlate !== plate) {
-        borders = true;
-        if (neighbour > cell) {
-          const contact = plate * capacity + neighbourPlate;
-          work.eventContactCount[contact] =
-            work.eventContactCount[contact]! + 1;
-          const reverse = neighbourPlate * capacity + plate;
-          work.eventContactCount[reverse] =
-            work.eventContactCount[reverse]! + 1;
-        }
+    const plate = plateId[cell]!;
+    plateArea[plate] = plateArea[plate]! + areas[cell]!;
+    plateCellCount[plate] = plateCellCount[plate]! + 1;
+    totalArea += areas[cell]!;
+  }
+
+  // Border cells are collected into bfsQueue (the BFS seed
+  // list below), each once, via the generation stamp.
+  work.bfsGeneration += 1;
+  if (work.bfsGeneration >= 0x7fff_ffff) {
+    work.bfsVisitedStamp.fill(0);
+    work.bfsGeneration = 1;
+  }
+  const generation = work.bfsGeneration;
+  const stamp = work.bfsVisitedStamp;
+  const queue = work.bfsQueue;
+  let tail = 0;
+  if (segmentsCurrent) {
+    const segmentPlateI = work.segmentPlateI;
+    const segmentPlateJ = work.segmentPlateJ;
+    const segmentCellI = work.segmentCellI;
+    const segmentCellJ = work.segmentCellJ;
+    for (let segment = 0; segment < work.segmentCount; segment += 1) {
+      const plateI = segmentPlateI[segment]!;
+      const plateJ = segmentPlateJ[segment]!;
+      const contact = plateI * capacity + plateJ;
+      contactCount[contact] = contactCount[contact]! + 1;
+      const reverse = plateJ * capacity + plateI;
+      contactCount[reverse] = contactCount[reverse]! + 1;
+      const cellI = segmentCellI[segment]!;
+      if (stamp[cellI] !== generation) {
+        stamp[cellI] = generation;
+        plateBorderCount[plateI] = plateBorderCount[plateI]! + 1;
+        queue[tail] = cellI;
+        tail += 1;
+      }
+      const cellJ = segmentCellJ[segment]!;
+      if (stamp[cellJ] !== generation) {
+        stamp[cellJ] = generation;
+        plateBorderCount[plateJ] = plateBorderCount[plateJ]! + 1;
+        queue[tail] = cellJ;
+        tail += 1;
       }
     }
-    if (borders) {
-      work.eventPlateBorderCount[plate] =
-        work.eventPlateBorderCount[plate]! + 1;
+  } else {
+    // Segments are stale (a collision merge changed plate ids
+    // earlier in this section): scan the fields directly.
+    const neighborOffsets = grid.neighborOffsets;
+    const neighborIndices = grid.neighborIndices;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const plate = plateId[cell]!;
+      let borders = false;
+      for (
+        let edge = neighborOffsets[cell]!;
+        edge < neighborOffsets[cell + 1]!;
+        edge += 1
+      ) {
+        const neighbour = neighborIndices[edge]!;
+        const neighbourPlate = plateId[neighbour]!;
+        if (neighbourPlate !== plate) {
+          borders = true;
+          if (neighbour > cell) {
+            const contact = plate * capacity + neighbourPlate;
+            contactCount[contact] = contactCount[contact]! + 1;
+            const reverse = neighbourPlate * capacity + plate;
+            contactCount[reverse] = contactCount[reverse]! + 1;
+          }
+        }
+      }
+      if (borders) {
+        stamp[cell] = generation;
+        plateBorderCount[plate] = plateBorderCount[plate]! + 1;
+        queue[tail] = cell;
+        tail += 1;
+      }
     }
   }
 
-  // Distance (in cell steps) to the nearest foreign-plate
-  // cell, for the thin-sliver test. Multi-source BFS from
-  // border cells (distance 1 = borders another plate).
+  // Capped multi-source BFS from the border cells (distance 1
+  // = borders another plate), counting per plate the cells
+  // reached within the thin-sliver distance cap.
+  const maxDistance = config.thinSliverMaxDistanceCells;
   const distance = work.bfsDistance;
-  distance.fill(-1);
+  const neighborOffsets = grid.neighborOffsets;
+  const neighborIndices = grid.neighborIndices;
+  for (let index = 0; index < tail; index += 1) {
+    const cell = queue[index]!;
+    distance[cell] = 1;
+    const plate = plateId[cell]!;
+    reachedCount[plate] = reachedCount[plate]! + 1;
+  }
   let head = 0;
-  let tail = 0;
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    const plate = fields.plateId[cell]!;
-    for (
-      let edge = grid.neighborOffsets[cell]!;
-      edge < grid.neighborOffsets[cell + 1]!;
-      edge += 1
-    ) {
-      if (fields.plateId[grid.neighborIndices[edge]!] !== plate) {
-        distance[cell] = 1;
-        work.bfsQueue[tail] = cell;
-        tail += 1;
-        break;
-      }
-    }
-  }
   while (head < tail) {
-    const cell = work.bfsQueue[head]!;
+    const cell = queue[head]!;
     head += 1;
-    const plate = fields.plateId[cell]!;
+    const cellDistance = distance[cell]!;
+    if (cellDistance >= maxDistance) {
+      continue;
+    }
+    const plate = plateId[cell]!;
     for (
-      let edge = grid.neighborOffsets[cell]!;
-      edge < grid.neighborOffsets[cell + 1]!;
+      let edge = neighborOffsets[cell]!;
+      edge < neighborOffsets[cell + 1]!;
       edge += 1
     ) {
-      const neighbour = grid.neighborIndices[edge]!;
-      if (distance[neighbour] === -1 && fields.plateId[neighbour] === plate) {
-        distance[neighbour] = distance[cell]! + 1;
-        work.bfsQueue[tail] = neighbour;
+      const neighbour = neighborIndices[edge]!;
+      if (stamp[neighbour] !== generation && plateId[neighbour] === plate) {
+        stamp[neighbour] = generation;
+        distance[neighbour] = cellDistance + 1;
+        reachedCount[plate] = reachedCount[plate]! + 1;
+        queue[tail] = neighbour;
         tail += 1;
       }
-    }
-  }
-  const maxDistanceByPlate = new Int32Array(capacity);
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    const plate = fields.plateId[cell]!;
-    if (distance[cell]! > maxDistanceByPlate[plate]!) {
-      maxDistanceByPlate[plate] = distance[cell]!;
     }
   }
 
   for (let plate = 0; plate < plates.count; plate += 1) {
     if (plates.active[plate] !== 1) continue;
-    const cells = work.eventPlateCellCount[plate]!;
+    const cells = plateCellCount[plate]!;
     if (cells === 0) continue;
-    const areaFraction = work.eventPlateArea[plate]! / totalArea;
+    const areaFraction = plateArea[plate]! / totalArea;
     const isSmall = areaFraction < config.smallPlateAreaFraction;
+    const withinDistance =
+      plateBorderCount[plate] === 0
+        ? maxDistance >= 0
+        : maxDistance >= 1 && reachedCount[plate] === cells;
     const isThinSliver =
       cells >= config.thinSliverMinCells &&
-      maxDistanceByPlate[plate]! <= config.thinSliverMaxDistanceCells &&
-      work.eventPlateBorderCount[plate]! / cells >=
-        config.thinSliverBorderFraction;
+      withinDistance &&
+      plateBorderCount[plate]! / cells >= config.thinSliverBorderFraction;
     if (!isSmall && !isThinSliver) continue;
     let neighbour = -1;
     let longest = 0;
     for (let other = 0; other < plates.count; other += 1) {
       if (other === plate || plates.active[other] !== 1) continue;
-      const contact = work.eventContactCount[plate * capacity + other]!;
+      const contact = contactCount[plate * capacity + other]!;
       if (contact > longest) {
         longest = contact;
         neighbour = other;
@@ -792,7 +860,8 @@ export function splitPlateContinentalRift(
 function continentalRifting(state: SimState): void {
   const { grid, fields, plates, config, work } = state;
   work.eventPlateArea.fill(0);
-  const continentalArea = new Float64Array(plates.capacity);
+  const continentalArea = work.eventPlateContinentalArea;
+  continentalArea.fill(0);
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     const plate = fields.plateId[cell]!;
     work.eventPlateArea[plate] =
@@ -842,17 +911,20 @@ function continentalRifting(state: SimState): void {
  */
 export function applyDiscreteEvents(state: SimState): void {
   const { config } = state;
+  let segmentsCurrent = true;
   if (config.eventCollisionLockEnabled || config.eventSlabBreakoffEnabled) {
     const readyToLock = updateCollisionTimers(state);
     for (const [a, b] of readyToLock) {
       if (state.plates.active[a] !== 1 || state.plates.active[b] !== 1) {
         continue;
       }
-      mergePlatesCollision(state, a, b);
+      if (mergePlatesCollision(state, a, b) >= 0) {
+        segmentsCurrent = false;
+      }
     }
   }
   if (config.eventSmallPlateMergeEnabled) {
-    smallPlateMerges(state);
+    smallPlateMerges(state, segmentsCurrent);
   }
   if (config.eventSubductionInitiationEnabled) {
     subductionInitiation(state);

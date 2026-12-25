@@ -317,6 +317,7 @@ export function buildConvergenceDistance(state: SimState): void {
   const maxDistanceKm = Math.max(arcReachKm, config.trenchWidthKm);
   let head = 0;
   let tail = 0;
+  let stampedCellCount = 0;
   for (let segment = 0; segment < work.segmentCount; segment += 1) {
     if (work.segmentKind[segment] === CONVERGENCE_NONE) {
       continue;
@@ -326,6 +327,8 @@ export function buildConvergenceDistance(state: SimState): void {
         side === 0 ? work.segmentCellI[segment]! : work.segmentCellJ[segment]!;
       if (work.convergenceStamp[cell] !== generation) {
         work.convergenceStamp[cell] = generation;
+        work.convergenceCells[stampedCellCount] = cell;
+        stampedCellCount += 1;
         work.boundaryDistanceKm[cell] = 0;
         work.convergenceParent[cell] = -1;
         work.nearestConvergentSegment[cell] = segment;
@@ -354,6 +357,10 @@ export function buildConvergenceDistance(state: SimState): void {
         work.convergenceStamp[neighbor] !== generation ||
         nextDistance < work.boundaryDistanceKm[neighbor]!
       ) {
+        if (work.convergenceStamp[neighbor] !== generation) {
+          work.convergenceCells[stampedCellCount] = neighbor;
+          stampedCellCount += 1;
+        }
         work.convergenceStamp[neighbor] = generation;
         work.boundaryDistanceKm[neighbor] = nextDistance;
         work.convergenceParent[neighbor] = cell;
@@ -365,6 +372,16 @@ export function buildConvergenceDistance(state: SimState): void {
     }
   }
 
+  // convergenceCells holds every stamped cell once, in
+  // first-stamp order (collected during seeding/discovery
+  // below). The BFS queue itself contains duplicate entries
+  // (the Float32 stored hop distance rounds up, so same-hop
+  // rediscovery passes the strict-less requeue test) and can
+  // overflow its cellCount capacity, dropping late entries;
+  // buildMultiSegmentArcDelta has always consumed that queue
+  // as-is, so stamped cells missing from it keep stale delta
+  // values, which the field loop and arc delta must still see.
+  work.convergenceStampedCount = stampedCellCount;
   // Per-cell arc delta. Unstamped cells keep stale values and are
   // never read (converge checks the stamp).
   if (config.convergenceKernelMode === 2) {
@@ -418,7 +435,16 @@ export function buildMultiSegmentArcDelta(
   const { grid, work, config } = state;
   const candidates = work.convergenceCandidates;
   const candidateDistSq = work.convergenceCandidateDistSq;
-  candidates.fill(-1);
+  // Only stamped cells' candidate slots are ever read (the
+  // parent chain stays within the stamped set), so clear
+  // those instead of the whole cellCount * 4 buffer (M5.5).
+  for (let index = 0; index < stampedCount; index += 1) {
+    const base = work.bfsQueue[index]! * 4;
+    candidates[base] = -1;
+    candidates[base + 1] = -1;
+    candidates[base + 2] = -1;
+    candidates[base + 3] = -1;
+  }
   const arcReachKm =
     (config.arcInnerKm + config.arcOuterKm) / 2 +
     config.arcKernelHalfWidthKm +
@@ -590,59 +616,70 @@ export function buildMultiSegmentArcDelta(
 // (oceanic-oceanic, upper plate); oceanic crust on the upper plate
 // of an oceanic-continental boundary stays 7 km (M3 finishing).
 export function converge(state: SimState): void {
-  const { grid, samples, fields, work, config } = state;
+  const { samples, fields, work, config } = state;
   buildConvergenceDistance(state);
 
+  const convergenceStamp = work.convergenceStamp;
+  const convergenceGeneration = work.convergenceGeneration;
+  const convergenceDeltaKm = work.convergenceDeltaKm;
+  const convergenceDeltaKind = work.convergenceDeltaKind;
+  const convergenceDeltaUpperPlate = work.convergenceDeltaUpperPlate;
+  const aliveList = samples.aliveList;
+  const sampleCell = samples.cell;
+  const samplePlate = samples.plate;
+  const sampleCrustType = samples.crustType;
+  const sampleThickness = samples.thickness;
+  const sampleAge = samples.age;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
-    const cell = samples.cell[sample]!;
-    if (work.convergenceStamp[cell] !== work.convergenceGeneration) {
+    const sample = aliveList[index]!;
+    const cell = sampleCell[sample]!;
+    if (convergenceStamp[cell] !== convergenceGeneration) {
       continue;
     }
-    const delta = work.convergenceDeltaKm[cell]!;
+    const delta = convergenceDeltaKm[cell]!;
     if (delta <= 0) {
       continue;
     }
-    const kind = work.convergenceDeltaKind[cell]!;
-    if (samples.plate[sample] !== work.convergenceDeltaUpperPlate[cell]!) {
+    const kind = convergenceDeltaKind[cell]!;
+    if (samplePlate[sample] !== convergenceDeltaUpperPlate[cell]!) {
       continue;
     }
     if (
-      samples.crustType[sample] === CRUST_OCEANIC &&
+      sampleCrustType[sample] === CRUST_OCEANIC &&
       kind !== CONVERGENCE_OCEANIC_OCEANIC
     ) {
       continue;
     }
-    const thicknessBefore = samples.thickness[sample]!;
-    samples.thickness[sample] = Math.min(
+    const thicknessBefore = sampleThickness[sample]!;
+    sampleThickness[sample] = Math.min(
       config.maxThicknessKm,
       thicknessBefore + delta,
     );
-    if (samples.crustType[sample] === CRUST_CONTINENTAL) {
-      const applied = samples.thickness[sample]! - thicknessBefore;
+    if (sampleCrustType[sample] === CRUST_CONTINENTAL) {
+      const applied = sampleThickness[sample]! - thicknessBefore;
       state.diagnostics.arcThickeningContinentalKm += applied;
       state.diagnostics.continentalThicknessCapTruncationKm += delta - applied;
     }
     if (
       kind === CONVERGENCE_OCEANIC_OCEANIC &&
-      samples.crustType[sample] === CRUST_OCEANIC &&
-      samples.thickness[sample]! > config.islandArcContinentalThresholdKm
+      sampleCrustType[sample] === CRUST_OCEANIC &&
+      sampleThickness[sample]! > config.islandArcContinentalThresholdKm
     ) {
-      samples.crustType[sample] = CRUST_CONTINENTAL;
-      samples.age[sample] = 0;
+      sampleCrustType[sample] = CRUST_CONTINENTAL;
+      sampleAge[sample] = 0;
       state.diagnostics.islandArcContinentalizedSamples += 1;
       state.diagnostics.islandArcContinentalizedThicknessKm +=
-        samples.thickness[sample]!;
+        sampleThickness[sample]!;
     }
   }
 
   if (!config.fieldConvergenceThickeningEnabled) {
     return;
   }
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    if (work.convergenceStamp[cell] !== work.convergenceGeneration) {
-      continue;
-    }
+  // Stamped cells only; each cell's update is independent,
+  // so BFS order gives the same fields as the cell scan.
+  for (let index = 0; index < work.convergenceStampedCount; index += 1) {
+    const cell = work.convergenceCells[index]!;
     const delta = work.convergenceDeltaKm[cell]!;
     if (delta <= 0) {
       continue;

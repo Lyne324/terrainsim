@@ -40,6 +40,7 @@ export function initializeHotspots(state: SimState, seed: number): void {
       hotspots.position[index * 3 + 2] = z * inverseLength;
       hotspots.strength[index] = input.strength;
     }
+    precomputeHotspotField(state);
     return;
   }
   const rng = createRng(deriveSeed(seed, 'hotspots'));
@@ -57,6 +58,70 @@ export function initializeHotspots(state: SimState, seed: number): void {
       config.hotspotStrengthMax,
     );
   }
+  precomputeHotspotField(state);
+}
+
+/**
+ * Precomputes the per-cell hotspot addition for the field
+ * loop and flags cells near a hotspot (M5.5). Hotspots are
+ * fixed in the mantle frame and the grid is static, so the
+ * field addition is the same every step; the values use the
+ * exact expressions and hotspot order the field loop used
+ * inline. A sample whose cell is not flagged cannot be
+ * within hotspot reach: its distance to its cell centre is
+ * at most the grid covering radius, so by the triangle
+ * inequality the centre is within radius + covering radius
+ * of the hotspot (one spacing of margin covers float
+ * rounding). Recomputed whenever hotspots are
+ * re-initialised; hotspot config parameters must not change
+ * without re-initialising, as with the positions themselves.
+ */
+function precomputeHotspotField(state: SimState): void {
+  const { grid, hotspots, work, config } = state;
+  const addition = work.hotspotFieldAdditionKm;
+  const nearCell = work.hotspotNearCell;
+  addition.fill(0);
+  nearCell.fill(0);
+  if (hotspots.count === 0) {
+    return;
+  }
+  const reachChord = config.hotspotRadiusKm / config.radiusKm;
+  const dotMinimum = 1 - (reachChord * reachChord) / 2;
+  const hotspotRate = config.hotspotVolcanicRateKmPerMyr * config.dtMyr;
+  const sigmaKm = config.hotspotGaussianSigmaKm;
+  const nearDistanceKm =
+    config.hotspotRadiusKm +
+    grid.coveringRadiusChord * config.radiusKm +
+    grid.meanSpacing * config.radiusKm;
+  const positions = grid.positions;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const offset = cell * 3;
+    const x = positions[offset]!;
+    const y = positions[offset + 1]!;
+    const z = positions[offset + 2]!;
+    let sum = 0;
+    let near = 0;
+    for (let hotspot = 0; hotspot < hotspots.count; hotspot += 1) {
+      const hotspotOffset = hotspot * 3;
+      const dot =
+        x * hotspots.position[hotspotOffset]! +
+        y * hotspots.position[hotspotOffset + 1]! +
+        z * hotspots.position[hotspotOffset + 2]!;
+      const distanceKm =
+        config.radiusKm * Math.sqrt(Math.max(0, 2 - 2 * dot));
+      if (distanceKm <= nearDistanceKm) {
+        near = 1;
+      }
+      if (dot < dotMinimum) {
+        continue;
+      }
+      const scaled = distanceKm / sigmaKm;
+      sum +=
+        hotspotRate * hotspots.strength[hotspot]! * Math.exp(-scaled * scaled);
+    }
+    addition[cell] = sum;
+    nearCell[cell] = near;
+  }
 }
 
 // Precomputes the arc-volcano addition per cell into
@@ -67,18 +132,17 @@ export function initializeHotspots(state: SimState, seed: number): void {
 // outside the band get delta 0. Sample/field loops then only
 // check the delta and that their plate is the upper plate.
 function buildArcVolcanicDelta(state: SimState): void {
-  const { grid, work, config } = state;
+  const { work, config } = state;
   const delta = work.arcVolcanicDeltaKm;
   const upperPlate = work.arcVolcanicUpperPlate;
   const rate =
     (config.arcVolcanicRateKmPerMyr * config.dtMyr) /
     config.arcVolcanicReferenceVnCmYr;
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    delta[cell] = 0;
-    upperPlate[cell] = -1;
-    if (work.convergenceStamp[cell] !== work.convergenceGeneration) {
-      continue;
-    }
+  delta.fill(0);
+  upperPlate.fill(-1);
+  const stampedCount = work.convergenceStampedCount;
+  for (let index = 0; index < stampedCount; index += 1) {
+    const cell = work.convergenceCells[index]!;
     const distanceKm = work.boundaryDistanceKm[cell]!;
     if (distanceKm < config.arcInnerKm || distanceKm > config.arcOuterKm) {
       continue;
@@ -150,7 +214,8 @@ export function applyVolcano(state: SimState): void {
     const arcCapKm = continental
       ? Math.min(config.arcVolcanicMaxKm, config.volcanicMaxKmContinental)
       : config.arcVolcanicMaxKm;
-    if (hotspots.count > 0) {
+    const sampleCell = samples.cell[sample]!;
+    if (hotspots.count > 0 && work.hotspotNearCell[sampleCell] === 1) {
       const offset = sample * 3;
       const x = samples.world[offset]!;
       const y = samples.world[offset + 1]!;
@@ -180,7 +245,6 @@ export function applyVolcano(state: SimState): void {
         diagnostics.hotspotVolcanicAddedKm += applied;
       }
     }
-    const sampleCell = samples.cell[sample]!;
     const arcAddition =
       arcUpperPlate[sampleCell] === samples.plate[sample]!
         ? arcDelta[sampleCell]!
@@ -216,28 +280,7 @@ export function applyVolcano(state: SimState): void {
       ? Math.min(config.arcVolcanicMaxKm, config.volcanicMaxKmContinental)
       : config.arcVolcanicMaxKm;
     if (hotspots.count > 0) {
-      const offset = cell * 3;
-      const x = grid.positions[offset]!;
-      const y = grid.positions[offset + 1]!;
-      const z = grid.positions[offset + 2]!;
-      let addition = 0;
-      for (let hotspot = 0; hotspot < hotspots.count; hotspot += 1) {
-        const hotspotOffset = hotspot * 3;
-        const dot =
-          x * hotspots.position[hotspotOffset]! +
-          y * hotspots.position[hotspotOffset + 1]! +
-          z * hotspots.position[hotspotOffset + 2]!;
-        if (dot < dotMinimum) {
-          continue;
-        }
-        const distanceKm =
-          config.radiusKm * Math.sqrt(Math.max(0, 2 - 2 * dot));
-        const scaled = distanceKm / sigmaKm;
-        addition +=
-          hotspotRate *
-          hotspots.strength[hotspot]! *
-          Math.exp(-scaled * scaled);
-      }
+      const addition = work.hotspotFieldAdditionKm[cell]!;
       if (addition > 0) {
         volcanic = Math.max(
           volcanic,

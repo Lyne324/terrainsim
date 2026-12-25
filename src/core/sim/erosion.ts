@@ -28,6 +28,7 @@
 // keeps the M3 golden hashes exact with volcano+erosion off.
 
 import { INITIAL_GENERATION_DEFAULTS } from '../../config/defaults.ts';
+import { UniformClimate } from '../climate.ts';
 import { computeBaseElevation } from '../isostasy.ts';
 import {
   CONVERGENCE_OCEANIC_CONTINENTAL,
@@ -214,7 +215,10 @@ export function buildErosionFlowTree(state: SimState): void {
   }
 
   const epsilonM = config.erosionFloodEpsilonM;
-  const positions = grid.positions;
+  const neighborChordLength = grid.neighborChordLength;
+  const neighborOffsets = grid.neighborOffsets;
+  const neighborIndices = grid.neighborIndices;
+  const flowDistanceKm = work.flowDistanceKm;
   while (heapSize > 0) {
     const cell = heapPop(heap, filled, heapSize);
     heapSize -= 1;
@@ -222,11 +226,10 @@ export function buildErosionFlowTree(state: SimState): void {
       order[work.flowOrderCount] = cell;
       work.flowOrderCount += 1;
     }
-    const cellOffset = cell * 3;
-    const start = grid.neighborOffsets[cell]!;
-    const end = grid.neighborOffsets[cell + 1]!;
+    const start = neighborOffsets[cell]!;
+    const end = neighborOffsets[cell + 1]!;
     for (let edge = start; edge < end; edge += 1) {
-      const neighbor = grid.neighborIndices[edge]!;
+      const neighbor = neighborIndices[edge]!;
       if (visited[neighbor] === generation) {
         continue;
       }
@@ -241,12 +244,7 @@ export function buildErosionFlowTree(state: SimState): void {
         elevation[neighbor]! > spillElevation
           ? elevation[neighbor]!
           : spillElevation;
-      const neighborOffset = neighbor * 3;
-      const dx = positions[neighborOffset]! - positions[cellOffset]!;
-      const dy = positions[neighborOffset + 1]! - positions[cellOffset + 1]!;
-      const dz = positions[neighborOffset + 2]! - positions[cellOffset + 2]!;
-      work.flowDistanceKm[neighbor] =
-        Math.sqrt(dx * dx + dy * dy + dz * dz) * config.radiusKm;
+      flowDistanceKm[neighbor] = neighborChordLength[edge]! * config.radiusKm;
       heapPush(heap, filled, heapSize, neighbor);
       heapSize += 1;
     }
@@ -256,11 +254,11 @@ export function buildErosionFlowTree(state: SimState): void {
   // upstream to downstream, i.e. flowOrder in reverse. A land
   // cell whose receiver is sea keeps its total as the river
   // mouth accumulation consumed by deposition in M4 step (3).
-  const radiusSq = config.radiusKm * config.radiusKm;
   const drainage = work.drainageAreaKm2;
+  const cellAreaKm2 = work.cellAreaKm2;
   for (let index = 0; index < work.flowOrderCount; index += 1) {
     const cell = order[index]!;
-    drainage[cell] = grid.areas[cell]! * radiusSq;
+    drainage[cell] = cellAreaKm2[cell]!;
   }
   let maxDrainageAreaKm2 = 0;
   for (let index = work.flowOrderCount - 1; index >= 0; index -= 1) {
@@ -394,35 +392,49 @@ export function applyErosion(state: SimState): void {
   // Implicit solver, downstream first.
   const coefficientK = config.erosionCoefficientK;
   const precipitationReference = config.precipitationReference;
+  // The uniform provider returns one value for every cell;
+  // hoist it out of the per-cell solver loop (M5.5). Other
+  // providers still answer per cell.
+  const uniformPrecipitation =
+    state.climate instanceof UniformClimate
+      ? state.climate.precipitation(0, state.timeMyr)
+      : null;
+  const drainageAreaKm2 = work.drainageAreaKm2;
+  const flowDistanceKm = work.flowDistanceKm;
+  const crustType = fields.crustType;
+  const thickness = fields.thickness;
+  const volcanic = fields.volcanic;
+  const sediment = fields.sediment;
   let erodedVolumeKm3 = 0;
   let maxDepthM = 0;
   for (let index = 0; index < orderCount; index += 1) {
     const cell = order[index]!;
     const parent = receiver[cell]!;
     const heightM = filled[cell]!;
-    const distanceKm = work.flowDistanceKm[cell]!;
+    const distanceKm = flowDistanceKm[cell]!;
     let solvedM = heightM;
     let appliedM = 0;
     if (parent >= 0 && distanceKm > 0 && coefficientK > 0) {
       const receiverStarM =
         elevation[parent]! > seaLevelM ? elevationStar[parent]! : seaLevelM;
-      const precipitation = state.climate.precipitation(cell, state.timeMyr);
+      const precipitation =
+        uniformPrecipitation ??
+        state.climate.precipitation(cell, state.timeMyr);
       const effectiveK =
         coefficientK * (precipitation / precipitationReference);
       const factor =
-        (effectiveK * Math.sqrt(work.drainageAreaKm2[cell]!) * config.dtMyr) /
+        (effectiveK * Math.sqrt(drainageAreaKm2[cell]!) * config.dtMyr) /
         (config.metersPerKilometer * distanceKm);
       solvedM = (heightM + factor * receiverStarM) / (1 + factor);
       const depth = heightM - solvedM;
       if (depth > 0) {
         const baseAvailableM =
-          fields.crustType[cell] === CRUST_CONTINENTAL
-            ? (fields.thickness[cell]! -
-                config.erosionContinentalMinThicknessKm) *
+          crustType[cell] === CRUST_CONTINENTAL
+            ? (thickness[cell]! - config.erosionContinentalMinThicknessKm) *
               config.metersPerKilometer
-            : fields.volcanic[cell]! * config.metersPerKilometer;
+            : volcanic[cell]! * config.metersPerKilometer;
         const availableM =
-          fields.sediment[cell]! * config.metersPerKilometer +
+          sediment[cell]! * config.metersPerKilometer +
           Math.max(0, baseAvailableM);
         appliedM = Math.min(depth, Math.max(0, availableM));
       }
@@ -468,11 +480,12 @@ export function applyErosion(state: SimState): void {
   }
 
   // Deposition BFS per distinct source.
-  const positions = grid.positions;
+  const neighborChordLength = grid.neighborChordLength;
   const queue = work.depositionQueue;
   const visited = work.depositionVisitedStamp;
   const distance = work.depositionDistanceKm;
   const weight = work.depositionWeight;
+  const depositionCapacityKm = work.depositionCapacityKm;
   // Sediment thickness a cell can still accept: up to sea
   // level and up to the sedimentMaxKm cap, given this step's
   // deposition so far. Computed from the unsmoothed elevation
@@ -527,7 +540,6 @@ export function applyErosion(state: SimState): void {
       if (cellDistanceKm >= config.depositionRadiusKm) {
         continue;
       }
-      const cellOffset = cell * 3;
       const start = grid.neighborOffsets[cell]!;
       const end = grid.neighborOffsets[cell + 1]!;
       for (let edge = start; edge < end; edge += 1) {
@@ -540,13 +552,8 @@ export function applyErosion(state: SimState): void {
         if (elevation[neighbor]! > seaLevelM) {
           continue;
         }
-        const neighborOffset = neighbor * 3;
-        const dx = positions[neighborOffset]! - positions[cellOffset]!;
-        const dy = positions[neighborOffset + 1]! - positions[cellOffset + 1]!;
-        const dz = positions[neighborOffset + 2]! - positions[cellOffset + 2]!;
         const nextDistanceKm =
-          cellDistanceKm +
-          Math.sqrt(dx * dx + dy * dy + dz * dz) * config.radiusKm;
+          cellDistanceKm + neighborChordLength[edge]! * config.radiusKm;
         if (nextDistanceKm > config.depositionRadiusKm) {
           continue;
         }
@@ -564,10 +571,15 @@ export function applyErosion(state: SimState): void {
     // their share back to the rest.
     let remainingKm3 = volumeKm3;
     while (remainingKm3 > 0) {
+      // Capacity is cached for this iteration: a cell's own
+      // delta is the only thing that changes its capacity, and
+      // it is written once below, after the cache is read.
       let weightSum = 0;
       for (let index = 0; index < tail; index += 1) {
         const cell = queue[index]!;
-        if (sedimentCapacityKm(cell) > 0) {
+        const capacityKm = sedimentCapacityKm(cell);
+        depositionCapacityKm[cell] = capacityKm;
+        if (capacityKm > 0) {
           weightSum += weight[cell]!;
         }
       }
@@ -577,12 +589,12 @@ export function applyErosion(state: SimState): void {
       let distributedKm3 = 0;
       for (let index = 0; index < tail; index += 1) {
         const cell = queue[index]!;
-        const capacityKm = sedimentCapacityKm(cell);
+        const capacityKm = depositionCapacityKm[cell]!;
         if (capacityKm <= 0) {
           continue;
         }
         const cellWeight = weight[cell]! / weightSum;
-        const cellAreaKm2 = grid.areas[cell]! * radiusSq;
+        const cellAreaKm2 = work.cellAreaKm2[cell]!;
         const deltaKm = Math.min(
           capacityKm,
           (remainingKm3 * cellWeight) / cellAreaKm2,
@@ -649,7 +661,6 @@ export function applyErosion(state: SimState): void {
       if (cellDistanceKm >= config.sedimentBypassRadiusKm) {
         continue;
       }
-      const cellOffset = cell * 3;
       const start = grid.neighborOffsets[cell]!;
       const end = grid.neighborOffsets[cell + 1]!;
       for (let edge = start; edge < end; edge += 1) {
@@ -660,13 +671,8 @@ export function applyErosion(state: SimState): void {
         if (elevation[neighbor]! > seaLevelM) {
           continue;
         }
-        const neighborOffset = neighbor * 3;
-        const dx = positions[neighborOffset]! - positions[cellOffset]!;
-        const dy = positions[neighborOffset + 1]! - positions[cellOffset + 1]!;
-        const dz = positions[neighborOffset + 2]! - positions[cellOffset + 2]!;
         const nextDistanceKm =
-          cellDistanceKm +
-          Math.sqrt(dx * dx + dy * dy + dz * dz) * config.radiusKm;
+          cellDistanceKm + neighborChordLength[edge]! * config.radiusKm;
         if (nextDistanceKm > config.sedimentBypassRadiusKm) {
           continue;
         }
@@ -692,7 +698,7 @@ export function applyErosion(state: SimState): void {
         if (capacityKm <= 0) {
           continue;
         }
-        const cellAreaKm2 = grid.areas[cell]! * radiusSq;
+        const cellAreaKm2 = work.cellAreaKm2[cell]!;
         const deltaKm =
           (bypassKm3 * (capacityKm * cellAreaKm2)) /
           totalCapacityKm3 /
@@ -760,28 +766,54 @@ export function applyErosion(state: SimState): void {
     fields.age,
     work.elevationBase,
   );
+  // Composed elevations are cached for this pass (M5.5): the
+  // same cell is judged as itself and as a smoothing
+  // neighbour of several transition cells. The cached value
+  // is the exact expression below; entries are invalidated
+  // wherever the pass mutates sediment/thickness/elevationBase.
+  work.composedElevationGeneration += 1;
+  if (work.composedElevationGeneration >= 0x7fff_ffff) {
+    work.composedElevationStamp.fill(0);
+    work.composedElevationGeneration = 1;
+  }
+  const composedGeneration = work.composedElevationGeneration;
+  const composedCache = work.composedElevationCache;
+  const composedStamp = work.composedElevationStamp;
+  const elevationBase = work.elevationBase;
+  const convergenceStamp = work.convergenceStamp;
+  const convergenceGeneration = work.convergenceGeneration;
+  const nearestConvergentSegment = work.nearestConvergentSegment;
+  const segmentKind = work.segmentKind;
+  const segmentSubductingPlate = work.segmentSubductingPlate;
+  const boundaryDistanceKm = work.boundaryDistanceKm;
+  const fieldPlateId = fields.plateId;
   const composedElevationM = (cell: number): number => {
+    if (composedStamp[cell] === composedGeneration) {
+      return composedCache[cell]!;
+    }
     let composed =
-      work.elevationBase[cell]! +
-      config.metersPerKilometer * fields.volcanic[cell]! +
-      sedimentElevationMPerKm * fields.sediment[cell]!;
+      elevationBase[cell]! +
+      config.metersPerKilometer * volcanic[cell]! +
+      sedimentElevationMPerKm * sediment[cell]!;
     const segment =
-      work.convergenceStamp[cell] === work.convergenceGeneration
-        ? work.nearestConvergentSegment[cell]!
+      convergenceStamp[cell] === convergenceGeneration
+        ? nearestConvergentSegment[cell]!
         : -1;
     if (
       segment >= 0 &&
-      (work.segmentKind[segment] === CONVERGENCE_OCEANIC_CONTINENTAL ||
-        work.segmentKind[segment] === CONVERGENCE_OCEANIC_OCEANIC) &&
-      fields.plateId[cell] === work.segmentSubductingPlate[segment]! &&
-      fields.crustType[cell] !== CRUST_CONTINENTAL &&
-      work.boundaryDistanceKm[cell]! < config.trenchWidthKm
+      (segmentKind[segment] === CONVERGENCE_OCEANIC_CONTINENTAL ||
+        segmentKind[segment] === CONVERGENCE_OCEANIC_OCEANIC) &&
+      fieldPlateId[cell] === segmentSubductingPlate[segment]! &&
+      crustType[cell] !== CRUST_CONTINENTAL &&
+      boundaryDistanceKm[cell]! < config.trenchWidthKm
     ) {
       composed -=
         config.trenchDepthKm *
         config.metersPerKilometer *
-        (1 - work.boundaryDistanceKm[cell]! / config.trenchWidthKm);
+        (1 - boundaryDistanceKm[cell]! / config.trenchWidthKm);
     }
+    composedCache[cell] = composed;
+    composedStamp[cell] = composedGeneration;
     return composed;
   };
   const finalElevationM = (cell: number): number => {
@@ -789,10 +821,7 @@ export function applyErosion(state: SimState): void {
     const end = grid.neighborOffsets[cell + 1]!;
     let transition = false;
     for (let edge = start; edge < end; edge += 1) {
-      if (
-        fields.crustType[grid.neighborIndices[edge]!] !==
-        fields.crustType[cell]
-      ) {
+      if (crustType[grid.neighborIndices[edge]!] !== crustType[cell]) {
         transition = true;
         break;
       }
@@ -814,10 +843,7 @@ export function applyErosion(state: SimState): void {
     const end = grid.neighborOffsets[cell + 1]!;
     let transition = false;
     for (let edge = start; edge < end; edge += 1) {
-      if (
-        fields.crustType[grid.neighborIndices[edge]!] !==
-        fields.crustType[cell]
-      ) {
+      if (crustType[grid.neighborIndices[edge]!] !== crustType[cell]) {
         transition = true;
         break;
       }
@@ -829,7 +855,7 @@ export function applyErosion(state: SimState): void {
         (seaLevelM - composedElevationM(cell)) / sedimentElevationMPerKm,
         ((seaLevelM - finalElevationM(cell)) / sedimentElevationMPerKm) *
           smoothingFactor,
-        config.sedimentMaxKm - fields.sediment[cell]!,
+        config.sedimentMaxKm - sediment[cell]!,
       ),
     );
   };
@@ -844,7 +870,7 @@ export function applyErosion(state: SimState): void {
     if (sedimentKm <= 0 || finalElevationM(cell) <= seaLevelM) {
       continue;
     }
-    const cellAreaKm2 = grid.areas[cell]! * radiusSq;
+    const cellAreaKm2 = work.cellAreaKm2[cell]!;
     let removedKm: number;
     let thicknessKm: number;
     if (fields.crustType[cell] === CRUST_CONTINENTAL) {
@@ -881,13 +907,14 @@ export function applyErosion(state: SimState): void {
             if (capacityKm <= 0) {
               continue;
             }
-            const neighborAreaKm2 = grid.areas[neighbor]! * radiusSq;
+            const neighborAreaKm2 = work.cellAreaKm2[neighbor]!;
             const deltaKm =
               (transferKm3 * (capacityKm * neighborAreaKm2)) /
               totalCapacityKm3 /
               neighborAreaKm2;
             fields.sediment[neighbor] =
               fields.sediment[neighbor]! + deltaKm;
+            composedStamp[neighbor] = 0;
             work.consolidationTransferKm[neighbor] =
               work.consolidationTransferKm[neighbor]! + deltaKm;
             consolidationTransferredVolumeKm3 += deltaKm * neighborAreaKm2;
@@ -917,6 +944,7 @@ export function applyErosion(state: SimState): void {
     }
     fields.sediment[cell] = sedimentKm - removedKm;
     fields.thickness[cell] = fields.thickness[cell]! + thicknessKm;
+    composedStamp[cell] = 0;
     if (
       fields.crustType[cell] === CRUST_CONTINENTAL &&
       thicknessKm > 0
@@ -938,11 +966,26 @@ export function applyErosion(state: SimState): void {
       consolidatedCells += 1;
     }
   }
+  // One scan for the sediment maximum and the write-back
+  // flag: cells with no erosion/deposition/consolidation
+  // delta need no per-sample delta handling below (M5.5).
+  const writebackNeeded = work.writebackNeeded;
+  const consolidationRemoved = work.consolidationRemovedKm;
+  const consolidationThickness = work.consolidationThicknessKm;
+  const consolidationTransfer = work.consolidationTransferKm;
   let maxSedimentKm = 0;
   for (let cell = 0; cell < cellCount; cell += 1) {
-    if (fields.sediment[cell]! > maxSedimentKm) {
-      maxSedimentKm = fields.sediment[cell]!;
+    if (sediment[cell]! > maxSedimentKm) {
+      maxSedimentKm = sediment[cell]!;
     }
+    writebackNeeded[cell] =
+      depthM[cell]! > 0 ||
+      depositionDeltaKm[cell]! > 0 ||
+      consolidationRemoved[cell]! > 0 ||
+      consolidationThickness[cell]! > 0 ||
+      consolidationTransfer[cell]! > 0
+        ? 1
+        : 0;
   }
 
   // Sample write-back: same delta to owning-plate samples in
@@ -962,88 +1005,97 @@ export function applyErosion(state: SimState): void {
     work.depositionGeneration = 1;
   }
   const ownerGeneration = work.depositionGeneration;
+  const writebackOwnerCount = work.writebackOwnerCount;
+  const writebackErodedDeltaSumKm = work.writebackErodedDeltaSumKm;
+  const writebackDepositedDeltaSumKm = work.writebackDepositedDeltaSumKm;
+  const sampleAliveList = samples.aliveList;
+  const sampleCell = samples.cell;
+  const samplePlate = samples.plate;
+  const sampleCrustType = samples.crustType;
+  const sampleThickness = samples.thickness;
+  const sampleVolcanic = samples.volcanic;
+  const sampleSediment = samples.sediment;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
-    const cell = samples.cell[sample]!;
-    if (samples.plate[sample] !== fields.plateId[cell]!) {
+    const sample = sampleAliveList[index]!;
+    const cell = sampleCell[sample]!;
+    if (samplePlate[sample] !== fieldPlateId[cell]!) {
       continue;
     }
     visited[cell] = ownerGeneration;
-    work.writebackOwnerCount[cell] =
-      work.writebackOwnerCount[cell]! + 1;
-    const cellAreaKm2 = grid.areas[cell]! * radiusSq;
+    writebackOwnerCount[cell] = writebackOwnerCount[cell]! + 1;
+    if (writebackNeeded[cell] === 0) {
+      continue;
+    }
+    const cellAreaKm2 = work.cellAreaKm2[cell]!;
     const appliedKm = depthM[cell]! / config.metersPerKilometer;
     if (appliedKm > 0) {
       let remainingKm = appliedKm;
-      const sedimentTakenKm = Math.min(samples.sediment[sample]!, remainingKm);
-      samples.sediment[sample] = samples.sediment[sample]! - sedimentTakenKm;
+      const sedimentTakenKm = Math.min(sampleSediment[sample]!, remainingKm);
+      sampleSediment[sample] = sampleSediment[sample]! - sedimentTakenKm;
       remainingKm -= sedimentTakenKm;
       let baseTakenKm = 0;
       if (
-        remainingKm > 0 &&
-        samples.crustType[sample] === fields.crustType[cell]!
+        remainingKm > 0 && sampleCrustType[sample] === crustType[cell]!
       ) {
-        if (samples.crustType[sample] === CRUST_CONTINENTAL) {
-          const beforeKm = samples.thickness[sample]!;
-          samples.thickness[sample] = Math.max(
+        if (sampleCrustType[sample] === CRUST_CONTINENTAL) {
+          const beforeKm = sampleThickness[sample]!;
+          sampleThickness[sample] = Math.max(
             config.erosionContinentalMinThicknessKm,
             beforeKm - remainingKm,
           );
-          baseTakenKm = beforeKm - samples.thickness[sample]!;
+          baseTakenKm = beforeKm - sampleThickness[sample]!;
         } else {
-          const beforeKm = samples.volcanic[sample]!;
-          samples.volcanic[sample] = Math.max(0, beforeKm - remainingKm);
-          baseTakenKm = beforeKm - samples.volcanic[sample]!;
+          const beforeKm = sampleVolcanic[sample]!;
+          sampleVolcanic[sample] = Math.max(0, beforeKm - remainingKm);
+          baseTakenKm = beforeKm - sampleVolcanic[sample]!;
         }
       }
       sampleErodedVolumeKm3 +=
         (sedimentTakenKm + baseTakenKm) * cellAreaKm2;
-      work.writebackErodedDeltaSumKm[cell] =
-        work.writebackErodedDeltaSumKm[cell]! +
-        sedimentTakenKm +
-        baseTakenKm;
+      writebackErodedDeltaSumKm[cell] =
+        writebackErodedDeltaSumKm[cell]! + sedimentTakenKm + baseTakenKm;
     }
     const deltaKm = depositionDeltaKm[cell]!;
     if (deltaKm > 0) {
       // Sample sediment obeys the same thickness cap as the
       // field (a sample already over the cap keeps its excess;
       // it only ever decreases from there).
-      const beforeKm = samples.sediment[sample]!;
+      const beforeKm = sampleSediment[sample]!;
       const appliedKm =
         beforeKm >= config.sedimentMaxKm
           ? 0
           : Math.min(deltaKm, config.sedimentMaxKm - beforeKm);
-      samples.sediment[sample] = beforeKm + appliedKm;
+      sampleSediment[sample] = beforeKm + appliedKm;
       sampleDepositedVolumeKm3 += appliedKm * cellAreaKm2;
-      work.writebackDepositedDeltaSumKm[cell] =
-        work.writebackDepositedDeltaSumKm[cell]! + appliedKm;
+      writebackDepositedDeltaSumKm[cell] =
+        writebackDepositedDeltaSumKm[cell]! + appliedKm;
     }
     // Consolidation write-back: remove the consolidated /
     // transferred-away sediment from owning samples, add the
     // thickness to samples of the field crust type, and add
     // transferred-in sediment under the cap.
-    const consolidationRemovedKm = work.consolidationRemovedKm[cell]!;
+    const consolidationRemovedKm = consolidationRemoved[cell]!;
     if (consolidationRemovedKm > 0) {
-      samples.sediment[sample] = Math.max(
+      sampleSediment[sample] = Math.max(
         0,
-        samples.sediment[sample]! - consolidationRemovedKm,
+        sampleSediment[sample]! - consolidationRemovedKm,
       );
     }
-    const consolidationThicknessKm = work.consolidationThicknessKm[cell]!;
+    const consolidationThicknessKm = consolidationThickness[cell]!;
     if (
       consolidationThicknessKm > 0 &&
-      samples.crustType[sample] === fields.crustType[cell]!
+      sampleCrustType[sample] === crustType[cell]!
     ) {
-      samples.thickness[sample] = Math.min(
+      sampleThickness[sample] = Math.min(
         config.maxThicknessKm,
-        samples.thickness[sample]! + consolidationThicknessKm,
+        sampleThickness[sample]! + consolidationThicknessKm,
       );
     }
-    const consolidationTransferKm = work.consolidationTransferKm[cell]!;
+    const consolidationTransferKm = consolidationTransfer[cell]!;
     if (consolidationTransferKm > 0) {
-      const beforeKm = samples.sediment[sample]!;
+      const beforeKm = sampleSediment[sample]!;
       if (beforeKm < config.sedimentMaxKm) {
-        samples.sediment[sample] =
+        sampleSediment[sample] =
           beforeKm +
           Math.min(
             consolidationTransferKm,
@@ -1054,25 +1106,23 @@ export function applyErosion(state: SimState): void {
   }
   let sampleMeanErodedVolumeKm3 = 0;
   let sampleMeanDepositedVolumeKm3 = 0;
-  for (let cell = 0; cell < cellCount; cell += 1) {
-    const owners = work.writebackOwnerCount[cell]!;
-    if (owners <= 0) continue;
-    const cellAreaKm2 = grid.areas[cell]! * radiusSq;
-    sampleMeanErodedVolumeKm3 +=
-      (work.writebackErodedDeltaSumKm[cell]! / owners) * cellAreaKm2;
-    sampleMeanDepositedVolumeKm3 +=
-      (work.writebackDepositedDeltaSumKm[cell]! / owners) * cellAreaKm2;
-  }
   let noOwnerErodedVolumeKm3 = 0;
   let noOwnerDepositedVolumeKm3 = 0;
   for (let cell = 0; cell < cellCount; cell += 1) {
-    if (visited[cell] === ownerGeneration) {
-      continue;
+    const owners = writebackOwnerCount[cell]!;
+    if (owners > 0) {
+      const cellAreaKm2 = work.cellAreaKm2[cell]!;
+      sampleMeanErodedVolumeKm3 +=
+        (writebackErodedDeltaSumKm[cell]! / owners) * cellAreaKm2;
+      sampleMeanDepositedVolumeKm3 +=
+        (writebackDepositedDeltaSumKm[cell]! / owners) * cellAreaKm2;
     }
-    const cellAreaKm2 = grid.areas[cell]! * radiusSq;
-    noOwnerErodedVolumeKm3 +=
-      (depthM[cell]! / config.metersPerKilometer) * cellAreaKm2;
-    noOwnerDepositedVolumeKm3 += depositionDeltaKm[cell]! * cellAreaKm2;
+    if (visited[cell] !== ownerGeneration) {
+      const cellAreaKm2 = work.cellAreaKm2[cell]!;
+      noOwnerErodedVolumeKm3 +=
+        (depthM[cell]! / config.metersPerKilometer) * cellAreaKm2;
+      noOwnerDepositedVolumeKm3 += depositionDeltaKm[cell]! * cellAreaKm2;
+    }
   }
   diagnostics.erosionErodedVolumeKm3 = erodedVolumeKm3;
   diagnostics.erosionDepositedGrossVolumeKm3 = depositedVolumeKm3;

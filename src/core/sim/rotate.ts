@@ -66,19 +66,23 @@ export function rotatePlates(state: SimState): void {
   updateRotationMatrices(state);
 
   const matrix = plates.rotationMatrix;
+  const aliveList = samples.aliveList;
+  const samplePlate = samples.plate;
+  const local = samples.local;
+  const world = samples.world;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
-    const m = samples.plate[sample]! * 9;
+    const sample = aliveList[index]!;
+    const m = samplePlate[sample]! * 9;
     const offset = sample * 3;
-    const lx = samples.local[offset]!;
-    const ly = samples.local[offset + 1]!;
-    const lz = samples.local[offset + 2]!;
+    const lx = local[offset]!;
+    const ly = local[offset + 1]!;
+    const lz = local[offset + 2]!;
     const wx = matrix[m]! * lx + matrix[m + 1]! * ly + matrix[m + 2]! * lz;
     const wy = matrix[m + 3]! * lx + matrix[m + 4]! * ly + matrix[m + 5]! * lz;
     const wz = matrix[m + 6]! * lx + matrix[m + 7]! * ly + matrix[m + 8]! * lz;
     const inverse = 1 / Math.sqrt(wx * wx + wy * wy + wz * wz);
-    samples.world[offset] = wx * inverse;
-    samples.world[offset + 1] = wy * inverse;
-    samples.world[offset + 2] = wz * inverse;
+    world[offset] = wx * inverse;
+    world[offset + 1] = wy * inverse;
+    world[offset + 2] = wz * inverse;
   }
 }

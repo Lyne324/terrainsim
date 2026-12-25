@@ -9,6 +9,29 @@ export interface SphereGrid {
   areas: Float32Array;
   triangles: Uint32Array;
   meanSpacing: number;
+  /**
+   * Undirected edges in (cell ascending, neighbour order,
+   * neighbour > cell) order: the iteration order the boundary
+   * classification and diffusion scans have always used, so
+   * walking this list reproduces their segment/delta order
+   * exactly while visiting each edge once (M5.5).
+   */
+  edgeCellI: Uint32Array;
+  edgeCellJ: Uint32Array;
+  /** sqrt(areas[i] * areas[j]) per undirected edge (diffusion). */
+  edgeSqrtAreaProduct: Float64Array;
+  /**
+   * Chord length per directed neighbour edge (neighborIndices
+   * order), computed from positions with the same expression
+   * the erosion BFS used inline, so distances are identical.
+   */
+  neighborChordLength: Float64Array;
+  /**
+   * Largest triangle circumradius as a chord length: an upper
+   * bound on the distance from any point on the sphere to the
+   * nearest cell centre (the grid covering radius).
+   */
+  coveringRadiusChord: number;
 }
 
 const GOLDEN_RATIO = (1 + Math.sqrt(5)) / 2;
@@ -282,6 +305,85 @@ export function createSphereGrid(n: number): SphereGrid {
   }
 
   const adjacency = buildAdjacency(triangles, vertexCount);
+  const areas = buildAreas(vertices, triangles, vertexCount);
+
+  // Precomputed edge tables (M5.5 performance; values are the
+  // exact expressions the step code used to recompute).
+  const directedEdgeCount = adjacency.indices.length;
+  const neighborChordLength = new Float64Array(directedEdgeCount);
+  for (let cell = 0; cell < vertexCount; cell += 1) {
+    const cellOffset = cell * 3;
+    const cx = positions[cellOffset]!;
+    const cy = positions[cellOffset + 1]!;
+    const cz = positions[cellOffset + 2]!;
+    for (
+      let edge = adjacency.offsets[cell]!;
+      edge < adjacency.offsets[cell + 1]!;
+      edge += 1
+    ) {
+      const neighborOffset = adjacency.indices[edge]! * 3;
+      const dx = positions[neighborOffset]! - cx;
+      const dy = positions[neighborOffset + 1]! - cy;
+      const dz = positions[neighborOffset + 2]! - cz;
+      neighborChordLength[edge] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+  }
+  const undirectedEdgeCount = directedEdgeCount / 2;
+  const edgeCellI = new Uint32Array(undirectedEdgeCount);
+  const edgeCellJ = new Uint32Array(undirectedEdgeCount);
+  const edgeSqrtAreaProduct = new Float64Array(undirectedEdgeCount);
+  let edgeIndex = 0;
+  for (let cell = 0; cell < vertexCount; cell += 1) {
+    for (
+      let edge = adjacency.offsets[cell]!;
+      edge < adjacency.offsets[cell + 1]!;
+      edge += 1
+    ) {
+      const neighbor = adjacency.indices[edge]!;
+      if (neighbor <= cell) {
+        continue;
+      }
+      edgeCellI[edgeIndex] = cell;
+      edgeCellJ[edgeIndex] = neighbor;
+      edgeSqrtAreaProduct[edgeIndex] = Math.sqrt(areas[cell]! * areas[neighbor]!);
+      edgeIndex += 1;
+    }
+  }
+
+  // Covering radius: the farthest point of a spherical
+  // triangle from its vertices is its circumcentre.
+  let coveringRadiusChord = 0;
+  for (let offset = 0; offset < triangles.length; offset += 3) {
+    const a = triangles[offset]! * 3;
+    const b = triangles[offset + 1]! * 3;
+    const c = triangles[offset + 2]! * 3;
+    const abx = vertices[b]! - vertices[a]!;
+    const aby = vertices[b + 1]! - vertices[a + 1]!;
+    const abz = vertices[b + 2]! - vertices[a + 2]!;
+    const acx = vertices[c]! - vertices[a]!;
+    const acy = vertices[c + 1]! - vertices[a + 1]!;
+    const acz = vertices[c + 2]! - vertices[a + 2]!;
+    let nx = aby * acz - abz * acy;
+    let ny = abz * acx - abx * acz;
+    let nz = abx * acy - aby * acx;
+    const inverseLength = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+    nx *= inverseLength;
+    ny *= inverseLength;
+    nz *= inverseLength;
+    if (nx * vertices[a]! + ny * vertices[a + 1]! + nz * vertices[a + 2]! < 0) {
+      nx = -nx;
+      ny = -ny;
+      nz = -nz;
+    }
+    const dx = vertices[a]! - nx;
+    const dy = vertices[a + 1]! - ny;
+    const dz = vertices[a + 2]! - nz;
+    const chord = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (chord > coveringRadiusChord) {
+      coveringRadiusChord = chord;
+    }
+  }
+
   return {
     n,
     cellCount: vertexCount,
@@ -290,9 +392,14 @@ export function createSphereGrid(n: number): SphereGrid {
     lon,
     neighborOffsets: adjacency.offsets,
     neighborIndices: adjacency.indices,
-    areas: buildAreas(vertices, triangles, vertexCount),
+    areas,
     triangles,
     meanSpacing: Math.sqrt((4 * Math.PI) / vertexCount),
+    edgeCellI,
+    edgeCellJ,
+    edgeSqrtAreaProduct,
+    neighborChordLength,
+    coveringRadiusChord,
   };
 }
 
