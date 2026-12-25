@@ -44,22 +44,28 @@ export function majorityFilter(state: SimState): void {
   const neighborIndices = grid.neighborIndices;
   const plateId = fields.plateId;
   const componentId = work.componentId;
+  const cellKind = work.cellKind;
+  const bfsQueue = work.bfsQueue;
+  const componentSizes = work.componentSizes;
+  const componentPlates = work.componentPlates;
+  const plateLargestComponent = work.plateLargestComponent;
+  const plateMainComponent = work.plateMainComponent;
   componentId.fill(-1);
-  work.plateLargestComponent.fill(0);
-  work.plateMainComponent.fill(-1);
+  plateLargestComponent.fill(0);
+  plateMainComponent.fill(-1);
   let componentCount = 0;
   for (let start = 0; start < cellCount; start += 1) {
-    if (componentId[start] !== -1 || work.cellKind[start] === CELL_GAP) {
+    if (componentId[start] !== -1 || cellKind[start] === CELL_GAP) {
       continue;
     }
     const plate = plateId[start]!;
     let head = 0;
     let tail = 0;
-    work.bfsQueue[tail] = start;
+    bfsQueue[tail] = start;
     tail += 1;
     componentId[start] = componentCount;
     while (head < tail) {
-      const cell = work.bfsQueue[head]!;
+      const cell = bfsQueue[head]!;
       head += 1;
       const edgeStart = neighborOffsets[cell]!;
       const edgeEnd = neighborOffsets[cell + 1]!;
@@ -67,34 +73,34 @@ export function majorityFilter(state: SimState): void {
         const neighbor = neighborIndices[edge]!;
         if (
           componentId[neighbor] === -1 &&
-          work.cellKind[neighbor] !== CELL_GAP &&
+          cellKind[neighbor] !== CELL_GAP &&
           plateId[neighbor] === plate
         ) {
           componentId[neighbor] = componentCount;
-          work.bfsQueue[tail] = neighbor;
+          bfsQueue[tail] = neighbor;
           tail += 1;
         }
       }
     }
-    work.componentSizes[componentCount] = tail;
-    work.componentPlates[componentCount] = plate;
-    if (tail > work.plateLargestComponent[plate]!) {
-      work.plateLargestComponent[plate] = tail;
-      work.plateMainComponent[plate] = componentCount;
+    componentSizes[componentCount] = tail;
+    componentPlates[componentCount] = plate;
+    if (tail > plateLargestComponent[plate]!) {
+      plateLargestComponent[plate] = tail;
+      plateMainComponent[plate] = componentCount;
     }
     componentCount += 1;
   }
 
   let flipCount = 0;
   for (let cell = 0; cell < cellCount; cell += 1) {
-    if (work.cellKind[cell] === CELL_GAP) {
+    if (cellKind[cell] === CELL_GAP) {
       continue;
     }
     const component = componentId[cell]!;
     const plate = plateId[cell]!;
     if (
-      component === work.plateMainComponent[plate] ||
-      work.componentSizes[component]! >= maxFragmentCells
+      component === plateMainComponent[plate] ||
+      componentSizes[component]! >= maxFragmentCells
     ) {
       continue;
     }
@@ -107,7 +113,7 @@ export function majorityFilter(state: SimState): void {
     let majoritySource = -1;
     for (let edge = edgeStart; edge < edgeEnd; edge += 1) {
       const neighbor = neighborIndices[edge]!;
-      if (work.cellKind[neighbor] === CELL_GAP) {
+      if (cellKind[neighbor] === CELL_GAP) {
         continue;
       }
       assignedNeighbors += 1;
@@ -121,10 +127,7 @@ export function majorityFilter(state: SimState): void {
       let count = 0;
       for (let inner = edgeStart; inner < edgeEnd; inner += 1) {
         const other = neighborIndices[inner]!;
-        if (
-          work.cellKind[other] !== CELL_GAP &&
-          plateId[other] === neighborPlate
-        ) {
+        if (cellKind[other] !== CELL_GAP && plateId[other] === neighborPlate) {
           count += 1;
         }
       }
@@ -251,40 +254,40 @@ export function recordBoundaryEdge(
   cellJ: number,
 ): void {
   const { grid, fields, plates, work, config } = state;
+  const positions = grid.positions;
   const plateI = fields.plateId[cellI]!;
   const plateJ = fields.plateId[cellJ]!;
   const offsetI = cellI * 3;
   const offsetJ = cellJ * 3;
-  let mx = grid.positions[offsetI]! + grid.positions[offsetJ]!;
-  let my = grid.positions[offsetI + 1]! + grid.positions[offsetJ + 1]!;
-  let mz = grid.positions[offsetI + 2]! + grid.positions[offsetJ + 2]!;
+  let mx = positions[offsetI]! + positions[offsetJ]!;
+  let my = positions[offsetI + 1]! + positions[offsetJ + 1]!;
+  let mz = positions[offsetI + 2]! + positions[offsetJ + 2]!;
   const inverseMid = 1 / Math.sqrt(mx * mx + my * my + mz * mz);
   mx *= inverseMid;
   my *= inverseMid;
   mz *= inverseMid;
   const dotJ =
-    grid.positions[offsetJ]! * mx +
-    grid.positions[offsetJ + 1]! * my +
-    grid.positions[offsetJ + 2]! * mz;
-  let nx = grid.positions[offsetJ]! - dotJ * mx;
-  let ny = grid.positions[offsetJ + 1]! - dotJ * my;
-  let nz = grid.positions[offsetJ + 2]! - dotJ * mz;
+    positions[offsetJ]! * mx +
+    positions[offsetJ + 1]! * my +
+    positions[offsetJ + 2]! * mz;
+  let nx = positions[offsetJ]! - dotJ * mx;
+  let ny = positions[offsetJ + 1]! - dotJ * my;
+  let nz = positions[offsetJ + 2]! - dotJ * mz;
   const inverseNormal = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
   nx *= inverseNormal;
   ny *= inverseNormal;
   nz *= inverseNormal;
   // v = omega x (R * x), km/Myr.
   const radius = config.radiusKm;
+  const omega = plates.omega;
   const oi = plateI * 3;
   const oj = plateJ * 3;
-  const vix =
-    (plates.omega[oi + 1]! * mz - plates.omega[oi + 2]! * my) * radius;
-  const viy = (plates.omega[oi + 2]! * mx - plates.omega[oi]! * mz) * radius;
-  const viz = (plates.omega[oi]! * my - plates.omega[oi + 1]! * mx) * radius;
-  const vjx =
-    (plates.omega[oj + 1]! * mz - plates.omega[oj + 2]! * my) * radius;
-  const vjy = (plates.omega[oj + 2]! * mx - plates.omega[oj]! * mz) * radius;
-  const vjz = (plates.omega[oj]! * my - plates.omega[oj + 1]! * mx) * radius;
+  const vix = (omega[oi + 1]! * mz - omega[oi + 2]! * my) * radius;
+  const viy = (omega[oi + 2]! * mx - omega[oi]! * mz) * radius;
+  const viz = (omega[oi]! * my - omega[oi + 1]! * mx) * radius;
+  const vjx = (omega[oj + 1]! * mz - omega[oj + 2]! * my) * radius;
+  const vjy = (omega[oj + 2]! * mx - omega[oj]! * mz) * radius;
+  const vjz = (omega[oj]! * my - omega[oj + 1]! * mx) * radius;
   const vnCmYr =
     ((vix - vjx) * nx + (viy - vjy) * ny + (viz - vjz) * nz) /
     config.kmPerMyrPerCmYr;
@@ -322,6 +325,13 @@ export function recordBoundaryEdge(
 // therefore used for classification and for the
 // divergence/convergence processes. Requires the segment CSR built
 // in finalizeBoundarySegments.
+// PCA weights 1 / (1 + depth) for the smoothing BFS depths,
+// precomputed with the same expression (identical values).
+const SMOOTHING_DEPTH_WEIGHTS = new Float64Array(65);
+for (let depth = 0; depth < SMOOTHING_DEPTH_WEIGHTS.length; depth += 1) {
+  SMOOTHING_DEPTH_WEIGHTS[depth] = 1 / (1 + depth);
+}
+
 /**
  * PCA-smoothed segment normal; returns false (and writes the
  * raw normal) when smoothing is off or degenerate, matching
@@ -334,21 +344,19 @@ export function smoothedSegmentNormal(
   outOffset: number,
 ): boolean {
   const { work, config } = state;
-  const segmentOffset0 = segment * 3;
-  const writeRaw = (): void => {
-    out[outOffset] = work.segmentNormal[segmentOffset0]!;
-    out[outOffset + 1] = work.segmentNormal[segmentOffset0 + 1]!;
-    out[outOffset + 2] = work.segmentNormal[segmentOffset0 + 2]!;
-  };
+  const segmentNormal = work.segmentNormal;
+  const segmentMidpoint = work.segmentMidpoint;
+  const segmentOffset = segment * 3;
   const depthLimit = config.boundaryNormalSmoothingDepth;
   if (depthLimit === 0) {
-    writeRaw();
+    out[outOffset] = segmentNormal[segmentOffset]!;
+    out[outOffset + 1] = segmentNormal[segmentOffset + 1]!;
+    out[outOffset + 2] = segmentNormal[segmentOffset + 2]!;
     return false;
   }
-  const segmentOffset = segment * 3;
-  const mx = work.segmentMidpoint[segmentOffset]!;
-  const my = work.segmentMidpoint[segmentOffset + 1]!;
-  const mz = work.segmentMidpoint[segmentOffset + 2]!;
+  const mx = segmentMidpoint[segmentOffset]!;
+  const my = segmentMidpoint[segmentOffset + 1]!;
+  const mz = segmentMidpoint[segmentOffset + 2]!;
   // Tangent-plane basis (u, v) at the segment midpoint.
   let ux: number;
   let uy: number;
@@ -376,46 +384,39 @@ export function smoothedSegmentNormal(
     work.segmentBfsGeneration = 1;
   }
   const generation = work.segmentBfsGeneration;
-  let head = 0;
-  let tail = 0;
-  work.segmentQueue[tail] = segment;
-  tail += 1;
-  work.segmentVisitedStamp[segment] = generation;
-  work.segmentDistance[segment] = 0;
-  while (head < tail) {
-    const current = work.segmentQueue[head]!;
-    head += 1;
-    const depth = work.segmentDistance[current]!;
-    if (depth >= depthLimit) {
-      continue;
-    }
-    const adjacencyOffset = current * 10;
-    const adjacencyCount = work.segmentAdjacencyCount[current]!;
-    for (let a = 0; a < adjacencyCount; a += 1) {
-      const other = work.segmentAdjacency[adjacencyOffset + a]!;
-      if (work.segmentVisitedStamp[other] === generation) {
-        continue;
-      }
-      work.segmentVisitedStamp[other] = generation;
-      work.segmentDistance[other] = depth + 1;
-      work.segmentQueue[tail] = other;
-      tail += 1;
-    }
-  }
+  const segmentQueue = work.segmentQueue;
+  const segmentVisitedStamp = work.segmentVisitedStamp;
+  const segmentDistance = work.segmentDistance;
+  const segmentAdjacency = work.segmentAdjacency;
+  const segmentAdjacencyCount = work.segmentAdjacencyCount;
+  // BFS over the segment adjacency, accumulating the PCA
+  // sums at discovery time: discovery order is the queue
+  // order the old second pass iterated, so every sum adds
+  // the same terms in the same order (M5.5).
   let weightSum = 0;
   let meanA = 0;
   let meanB = 0;
   let covAA = 0;
   let covAB = 0;
   let covBB = 0;
-  for (let index = 0; index < tail; index += 1) {
-    const current = work.segmentQueue[index]!;
-    const depth = work.segmentDistance[current]!;
-    const weight = 1 / (1 + depth);
+  let head = 0;
+  let tail = 0;
+  segmentQueue[tail] = segment;
+  tail += 1;
+  segmentVisitedStamp[segment] = generation;
+  segmentDistance[segment] = 0;
+  while (head < tail) {
+    const current = segmentQueue[head]!;
+    head += 1;
+    const depth = segmentDistance[current]!;
+    const weight =
+      depth < SMOOTHING_DEPTH_WEIGHTS.length
+        ? SMOOTHING_DEPTH_WEIGHTS[depth]!
+        : 1 / (1 + depth);
     const offset = current * 3;
-    const px = work.segmentMidpoint[offset]!;
-    const py = work.segmentMidpoint[offset + 1]!;
-    const pz = work.segmentMidpoint[offset + 2]!;
+    const px = segmentMidpoint[offset]!;
+    const py = segmentMidpoint[offset + 1]!;
+    const pz = segmentMidpoint[offset + 2]!;
     const radial = px * mx + py * my + pz * mz;
     const qx = px - radial * mx;
     const qy = py - radial * my;
@@ -428,9 +429,26 @@ export function smoothedSegmentNormal(
     covAA += weight * a * a;
     covAB += weight * a * b;
     covBB += weight * b * b;
+    if (depth >= depthLimit) {
+      continue;
+    }
+    const adjacencyOffset = current * 10;
+    const adjacencyCount = segmentAdjacencyCount[current]!;
+    for (let aIndex = 0; aIndex < adjacencyCount; aIndex += 1) {
+      const other = segmentAdjacency[adjacencyOffset + aIndex]!;
+      if (segmentVisitedStamp[other] === generation) {
+        continue;
+      }
+      segmentVisitedStamp[other] = generation;
+      segmentDistance[other] = depth + 1;
+      segmentQueue[tail] = other;
+      tail += 1;
+    }
   }
   if (weightSum === 0) {
-    writeRaw();
+    out[outOffset] = segmentNormal[segmentOffset]!;
+    out[outOffset + 1] = segmentNormal[segmentOffset + 1]!;
+    out[outOffset + 2] = segmentNormal[segmentOffset + 2]!;
     return false;
   }
   meanA /= weightSum;
@@ -439,7 +457,9 @@ export function smoothedSegmentNormal(
   covAB = covAB / weightSum - meanA * meanB;
   covBB = covBB / weightSum - meanB * meanB;
   if (covAA + covBB === 0) {
-    writeRaw();
+    out[outOffset] = segmentNormal[segmentOffset]!;
+    out[outOffset + 1] = segmentNormal[segmentOffset + 1]!;
+    out[outOffset + 2] = segmentNormal[segmentOffset + 2]!;
     return false;
   }
   // Principal eigenvector of the 2x2 covariance, without trig.
@@ -458,7 +478,9 @@ export function smoothedSegmentNormal(
     directionA * directionA + directionB * directionB,
   );
   if (directionLength === 0) {
-    writeRaw();
+    out[outOffset] = segmentNormal[segmentOffset]!;
+    out[outOffset + 1] = segmentNormal[segmentOffset + 1]!;
+    out[outOffset + 2] = segmentNormal[segmentOffset + 2]!;
     return false;
   }
   directionA /= directionLength;
@@ -471,9 +493,9 @@ export function smoothedSegmentNormal(
   let ny = mz * tx - mx * tz;
   let nz = mx * ty - my * tx;
   const rawDot =
-    nx * work.segmentNormal[segmentOffset]! +
-    ny * work.segmentNormal[segmentOffset + 1]! +
-    nz * work.segmentNormal[segmentOffset + 2]!;
+    nx * segmentNormal[segmentOffset]! +
+    ny * segmentNormal[segmentOffset + 1]! +
+    nz * segmentNormal[segmentOffset + 2]!;
   if (rawDot < 0) {
     nx = -nx;
     ny = -ny;
@@ -529,49 +551,59 @@ export function finalizeBoundarySegments(
     finalizeSegmentRange(state, fromSegment);
     return;
   }
-  work.segmentBucketCounts.fill(0);
-  for (let segment = 0; segment < work.segmentCount; segment += 1) {
-    const cellI = work.segmentCellI[segment]!;
-    const cellJ = work.segmentCellJ[segment]!;
-    work.segmentBucketCounts[cellI] = work.segmentBucketCounts[cellI]! + 1;
-    work.segmentBucketCounts[cellJ] = work.segmentBucketCounts[cellJ]! + 1;
+  const segmentCellI = work.segmentCellI;
+  const segmentCellJ = work.segmentCellJ;
+  const segmentPlateI = work.segmentPlateI;
+  const segmentPlateJ = work.segmentPlateJ;
+  const bucketCounts = work.segmentBucketCounts;
+  const bucketOffsets = work.segmentBucketOffsets;
+  const bucketCursor = work.segmentBucketCursor;
+  const bucketEntries = work.segmentBucketEntries;
+  const segmentAdjacency = work.segmentAdjacency;
+  const segmentCount = work.segmentCount;
+  bucketCounts.fill(0);
+  for (let segment = 0; segment < segmentCount; segment += 1) {
+    const cellI = segmentCellI[segment]!;
+    const cellJ = segmentCellJ[segment]!;
+    bucketCounts[cellI] = bucketCounts[cellI]! + 1;
+    bucketCounts[cellJ] = bucketCounts[cellJ]! + 1;
   }
   let running = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    work.segmentBucketOffsets[cell] = running;
-    work.segmentBucketCursor[cell] = running;
-    running += work.segmentBucketCounts[cell]!;
+    bucketOffsets[cell] = running;
+    bucketCursor[cell] = running;
+    running += bucketCounts[cell]!;
   }
-  work.segmentBucketOffsets[grid.cellCount] = running;
-  for (let segment = 0; segment < work.segmentCount; segment += 1) {
-    for (let side = 0; side < 2; side += 1) {
-      const cell =
-        side === 0 ? work.segmentCellI[segment]! : work.segmentCellJ[segment]!;
-      const slot = work.segmentBucketCursor[cell]!;
-      work.segmentBucketEntries[slot] = segment;
-      work.segmentBucketCursor[cell] = slot + 1;
-    }
+  bucketOffsets[grid.cellCount] = running;
+  for (let segment = 0; segment < segmentCount; segment += 1) {
+    const cellI = segmentCellI[segment]!;
+    const slotI = bucketCursor[cellI]!;
+    bucketEntries[slotI] = segment;
+    bucketCursor[cellI] = slotI + 1;
+    const cellJ = segmentCellJ[segment]!;
+    const slotJ = bucketCursor[cellJ]!;
+    bucketEntries[slotJ] = segment;
+    bucketCursor[cellJ] = slotJ + 1;
   }
 
   // Same-pair segment adjacency (sharing an endpoint cell), fixed
   // stride 10, for the smoothed-normal BFS.
-  for (let segment = 0; segment < work.segmentCount; segment += 1) {
-    const plateI = work.segmentPlateI[segment]!;
-    const plateJ = work.segmentPlateJ[segment]!;
+  for (let segment = 0; segment < segmentCount; segment += 1) {
+    const plateI = segmentPlateI[segment]!;
+    const plateJ = segmentPlateJ[segment]!;
     const adjacencyOffset = segment * 10;
     let count = 0;
     for (let side = 0; side < 2; side += 1) {
-      const cell =
-        side === 0 ? work.segmentCellI[segment]! : work.segmentCellJ[segment]!;
-      const start = work.segmentBucketOffsets[cell]!;
-      const end = work.segmentBucketOffsets[cell + 1]!;
+      const cell = side === 0 ? segmentCellI[segment]! : segmentCellJ[segment]!;
+      const start = bucketOffsets[cell]!;
+      const end = bucketOffsets[cell + 1]!;
       for (let slot = start; slot < end; slot += 1) {
-        const other = work.segmentBucketEntries[slot]!;
+        const other = bucketEntries[slot]!;
         if (other === segment) {
           continue;
         }
-        const otherPlateI = work.segmentPlateI[other]!;
-        const otherPlateJ = work.segmentPlateJ[other]!;
+        const otherPlateI = segmentPlateI[other]!;
+        const otherPlateJ = segmentPlateJ[other]!;
         if (!(
           (otherPlateI === plateI && otherPlateJ === plateJ) ||
           (otherPlateI === plateJ && otherPlateJ === plateI)
@@ -580,13 +612,13 @@ export function finalizeBoundarySegments(
         }
         let duplicate = false;
         for (let a = 0; a < count; a += 1) {
-          if (work.segmentAdjacency[adjacencyOffset + a] === other) {
+          if (segmentAdjacency[adjacencyOffset + a] === other) {
             duplicate = true;
             break;
           }
         }
         if (!duplicate && count < 10) {
-          work.segmentAdjacency[adjacencyOffset + count] = other;
+          segmentAdjacency[adjacencyOffset + count] = other;
           count += 1;
         }
       }
@@ -605,38 +637,43 @@ export function finalizeBoundarySegments(
 // long, so isolated-fragment boundary rings cannot rift a continent.
 export function labelDivergentComponents(state: SimState): void {
   const { work } = state;
-  work.segmentComponentSize.fill(0);
+  const segmentType = work.segmentType;
+  const segmentComponentSize = work.segmentComponentSize;
+  const segmentQueue = work.segmentQueue;
+  const segmentAdjacency = work.segmentAdjacency;
+  const segmentAdjacencyCount = work.segmentAdjacencyCount;
+  segmentComponentSize.fill(0);
   for (let segment = 0; segment < work.segmentCount; segment += 1) {
     if (
-      work.segmentType[segment] !== BOUNDARY_DIVERGENT ||
-      work.segmentComponentSize[segment] !== 0
+      segmentType[segment] !== BOUNDARY_DIVERGENT ||
+      segmentComponentSize[segment] !== 0
     ) {
       continue;
     }
     let head = 0;
     let tail = 0;
-    work.segmentQueue[tail] = segment;
+    segmentQueue[tail] = segment;
     tail += 1;
-    work.segmentComponentSize[segment] = -1;
+    segmentComponentSize[segment] = -1;
     while (head < tail) {
-      const current = work.segmentQueue[head]!;
+      const current = segmentQueue[head]!;
       head += 1;
       const adjacencyOffset = current * 10;
-      const adjacencyCount = work.segmentAdjacencyCount[current]!;
+      const adjacencyCount = segmentAdjacencyCount[current]!;
       for (let a = 0; a < adjacencyCount; a += 1) {
-        const other = work.segmentAdjacency[adjacencyOffset + a]!;
+        const other = segmentAdjacency[adjacencyOffset + a]!;
         if (
-          work.segmentType[other] === BOUNDARY_DIVERGENT &&
-          work.segmentComponentSize[other] === 0
+          segmentType[other] === BOUNDARY_DIVERGENT &&
+          segmentComponentSize[other] === 0
         ) {
-          work.segmentComponentSize[other] = -1;
-          work.segmentQueue[tail] = other;
+          segmentComponentSize[other] = -1;
+          segmentQueue[tail] = other;
           tail += 1;
         }
       }
     }
     for (let index = 0; index < tail; index += 1) {
-      work.segmentComponentSize[work.segmentQueue[index]!] = tail;
+      segmentComponentSize[segmentQueue[index]!] = tail;
     }
   }
 }
@@ -647,9 +684,28 @@ export function finalizeSegmentRange(
 ): void {
   const { fields, work, config } = state;
   const epsilon = config.boundaryEpsilonCmYr;
+  const segmentPlateI = work.segmentPlateI;
+  const segmentPlateJ = work.segmentPlateJ;
+  const segmentCellI = work.segmentCellI;
+  const segmentCellJ = work.segmentCellJ;
+  const segmentSmoothedNormal = work.segmentSmoothedNormal;
+  const segmentVelocityDiff = work.segmentVelocityDiff;
+  const segmentRawVnCmYr = work.segmentRawVnCmYr;
+  const segmentVnCmYr = work.segmentVnCmYr;
+  const segmentType = work.segmentType;
+  const segmentKind = work.segmentKind;
+  const segmentSubductingPlate = work.segmentSubductingPlate;
+  const segmentUpperPlate = work.segmentUpperPlate;
+  const boundaryType = fields.boundaryType;
+  const crustType = fields.crustType;
+  const age = fields.age;
+  const cellConvergentPlateA1 = work.cellConvergentPlateA1;
+  const cellConvergentPlateB1 = work.cellConvergentPlateB1;
+  const cellConvergentPlateA2 = work.cellConvergentPlateA2;
+  const cellConvergentPlateB2 = work.cellConvergentPlateB2;
   for (let segment = fromSegment; segment < work.segmentCount; segment += 1) {
-    const plateI = work.segmentPlateI[segment]!;
-    const plateJ = work.segmentPlateJ[segment]!;
+    const plateI = segmentPlateI[segment]!;
+    const plateJ = segmentPlateJ[segment]!;
     // Compute in Float64 (v_n must match the pre-stage-(2)
     // values exactly for the alpha = 0 golden hashes), then
     // store the Float32 copy the force calculation reads.
@@ -660,45 +716,42 @@ export function finalizeSegmentRange(
       0,
     );
     const segmentOffset = segment * 3;
-    work.segmentSmoothedNormal[segmentOffset] = smoothedNormalScratch[0]!;
-    work.segmentSmoothedNormal[segmentOffset + 1] =
-      smoothedNormalScratch[1]!;
-    work.segmentSmoothedNormal[segmentOffset + 2] =
-      smoothedNormalScratch[2]!;
+    segmentSmoothedNormal[segmentOffset] = smoothedNormalScratch[0]!;
+    segmentSmoothedNormal[segmentOffset + 1] = smoothedNormalScratch[1]!;
+    segmentSmoothedNormal[segmentOffset + 2] = smoothedNormalScratch[2]!;
     const vnCmYr = smoothed
-      ? (work.segmentVelocityDiff[segmentOffset]! *
-          smoothedNormalScratch[0]! +
-          work.segmentVelocityDiff[segmentOffset + 1]! *
+      ? (segmentVelocityDiff[segmentOffset]! * smoothedNormalScratch[0]! +
+          segmentVelocityDiff[segmentOffset + 1]! *
             smoothedNormalScratch[1]! +
-          work.segmentVelocityDiff[segmentOffset + 2]! *
+          segmentVelocityDiff[segmentOffset + 2]! *
             smoothedNormalScratch[2]!) /
         config.kmPerMyrPerCmYr
-      : work.segmentRawVnCmYr[segment]!;
-    work.segmentVnCmYr[segment] = vnCmYr;
+      : segmentRawVnCmYr[segment]!;
+    segmentVnCmYr[segment] = vnCmYr;
     const type =
       vnCmYr > epsilon
         ? BOUNDARY_CONVERGENT
         : vnCmYr < -epsilon
           ? BOUNDARY_DIVERGENT
           : BOUNDARY_TRANSFORM;
-    work.segmentType[segment] = type;
+    segmentType[segment] = type;
 
-    const cellI = work.segmentCellI[segment]!;
-    const cellJ = work.segmentCellJ[segment]!;
+    const cellI = segmentCellI[segment]!;
+    const cellJ = segmentCellJ[segment]!;
     let kind = CONVERGENCE_NONE;
     let subductingPlate = -1;
     let upperPlate = -1;
     if (type === BOUNDARY_CONVERGENT) {
-      const crustI = fields.crustType[cellI]!;
-      const crustJ = fields.crustType[cellJ]!;
+      const crustI = crustType[cellI]!;
+      const crustJ = crustType[cellJ]!;
       if (crustI === CRUST_CONTINENTAL && crustJ === CRUST_CONTINENTAL) {
         kind = CONVERGENCE_CONTINENTAL_CONTINENTAL;
       } else if (crustI === CRUST_OCEANIC && crustJ === CRUST_OCEANIC) {
         kind = CONVERGENCE_OCEANIC_OCEANIC;
         // Older side subducts; age tie -> larger plateId (the overlap
         // winner rule keeps the younger / smaller-plateId side on top).
-        const ageI = fields.age[cellI]!;
-        const ageJ = fields.age[cellJ]!;
+        const ageI = age[cellI]!;
+        const ageJ = age[cellJ]!;
         if (ageI > ageJ || (ageI === ageJ && plateI > plateJ)) {
           subductingPlate = plateI;
           upperPlate = plateJ;
@@ -717,15 +770,39 @@ export function finalizeSegmentRange(
         }
       }
     }
-    work.segmentKind[segment] = kind;
-    work.segmentSubductingPlate[segment] = subductingPlate;
-    work.segmentUpperPlate[segment] = upperPlate;
+    segmentKind[segment] = kind;
+    segmentSubductingPlate[segment] = subductingPlate;
+    segmentUpperPlate[segment] = upperPlate;
 
-    mergeBoundaryType(state, cellI, type);
-    mergeBoundaryType(state, cellJ, type);
+    // mergeBoundaryType inlined (priority convergent >
+    // divergent > transform > interior; same comparisons).
+    const typePriority = boundaryPriority(type);
+    if (typePriority > boundaryPriority(boundaryType[cellI]!)) {
+      boundaryType[cellI] = type;
+    }
+    if (typePriority > boundaryPriority(boundaryType[cellJ]!)) {
+      boundaryType[cellJ] = type;
+    }
     if (type === BOUNDARY_CONVERGENT) {
-      markConvergentPair(state, cellI, plateI, plateJ);
-      markConvergentPair(state, cellJ, plateI, plateJ);
+      // markConvergentPair inlined for both endpoint cells.
+      for (let side = 0; side < 2; side += 1) {
+        const cell = side === 0 ? cellI : cellJ;
+        if (
+          cellConvergentPlateA1[cell] === -1 ||
+          (cellConvergentPlateA1[cell] === plateI &&
+            cellConvergentPlateB1[cell] === plateJ)
+        ) {
+          cellConvergentPlateA1[cell] = plateI;
+          cellConvergentPlateB1[cell] = plateJ;
+        } else if (
+          cellConvergentPlateA2[cell] === -1 ||
+          (cellConvergentPlateA2[cell] === plateI &&
+            cellConvergentPlateB2[cell] === plateJ)
+        ) {
+          cellConvergentPlateA2[cell] = plateI;
+          cellConvergentPlateB2[cell] = plateJ;
+        }
+      }
     }
   }
 }
@@ -736,22 +813,22 @@ export function finalizeSegmentRange(
 export function classifyBoundary(state: SimState): void {
   const { grid, fields, work } = state;
   work.segmentCount = 0;
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    if (work.cellKind[cell] === CELL_GAP) {
+  // The grid edge list is in the same (cell, neighbour) order
+  // this scan has always recorded segments in (M5.5).
+  const edgeCellI = grid.edgeCellI;
+  const edgeCellJ = grid.edgeCellJ;
+  const cellKind = work.cellKind;
+  const plateId = fields.plateId;
+  for (let edge = 0; edge < edgeCellI.length; edge += 1) {
+    const cell = edgeCellI[edge]!;
+    const neighbor = edgeCellJ[edge]!;
+    if (cellKind[cell] === CELL_GAP || cellKind[neighbor] === CELL_GAP) {
       continue;
     }
-    const start = grid.neighborOffsets[cell]!;
-    const end = grid.neighborOffsets[cell + 1]!;
-    for (let edge = start; edge < end; edge += 1) {
-      const neighbor = grid.neighborIndices[edge]!;
-      if (neighbor <= cell || work.cellKind[neighbor] === CELL_GAP) {
-        continue;
-      }
-      if (fields.plateId[neighbor] === fields.plateId[cell]) {
-        continue;
-      }
-      recordBoundaryEdge(state, cell, neighbor);
+    if (plateId[neighbor] === plateId[cell]) {
+      continue;
     }
+    recordBoundaryEdge(state, cell, neighbor);
   }
   finalizeBoundarySegments(state);
 }

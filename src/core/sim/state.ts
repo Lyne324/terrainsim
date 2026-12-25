@@ -339,6 +339,8 @@ export interface SimWorkBuffers {
   cellConvergentPlateB2: Int32Array;
   candidateIndices: Int32Array;
   candidateDistSq: Float32Array;
+  /** IDW weight 1 / (distSq + epsilon) per assign candidate. */
+  candidateWeights: Float64Array;
   candidatePlates: Int32Array;
   candidateBestSample: Int32Array;
   candidateBestDistSq: Float64Array;
@@ -460,12 +462,22 @@ export interface SimWorkBuffers {
   depositionQueue: Int32Array;
   depositionDistanceKm: Float64Array;
   depositionWeight: Float64Array;
+  /** Per-cell deposition capacity cache within one distribution pass. */
+  depositionCapacityKm: Float64Array;
+  /** areas[cell] * radiusKm^2, precomputed (identical product). */
+  cellAreaKm2: Float64Array;
   depositionVisitedStamp: Int32Array;
   depositionGeneration: number;
   // Write-back accounting scratch (diagnostic only): per-cell
   // sums of owning-sample erosion/deposition deltas and owner
   // counts, for the mean-per-cell write-back volumes.
   writebackErodedDeltaSumKm: Float64Array;
+  /** Cells with any erosion/deposition/consolidation delta. */
+  writebackNeeded: Uint8Array;
+  /** Composed-elevation cache for the consolidation pass. */
+  composedElevationCache: Float64Array;
+  composedElevationStamp: Int32Array;
+  composedElevationGeneration: number;
   writebackDepositedDeltaSumKm: Float64Array;
   writebackOwnerCount: Int32Array;
   // Sediment consolidation scratch (M4 final fix): per-cell
@@ -486,6 +498,14 @@ export interface SimWorkBuffers {
   // convergence distance field so sample/field loops are lookups.
   arcVolcanicDeltaKm: Float32Array;
   arcVolcanicUpperPlate: Int32Array;
+  /** Hotspot addition per cell, precomputed in initializeHotspots. */
+  hotspotFieldAdditionKm: Float64Array;
+  /** Cells close enough to a hotspot that a sample in them may be in reach. */
+  hotspotNearCell: Uint8Array;
+  /** Cells stamped by the latest buildConvergenceDistance. */
+  convergenceStampedCount: number;
+  /** Unique stamped cells, first-occurrence order (the BFS queue has duplicates). */
+  convergenceCells: Int32Array;
   // Force balance (M5 stage (1), spec 5.3), per plate slot
   // (capacity-sized): driving torque tau_drive (3), resistance
   // matrix M row-major (9), equilibrium omega_eq (3), and the
@@ -507,6 +527,10 @@ export interface SimWorkBuffers {
   eventPlateCellCount: Int32Array;
   eventPlateBorderCount: Int32Array;
   eventContactCount: Int32Array;
+  /** Cells within thinSliverMaxDistanceCells of a border, per plate. */
+  eventPlateReachedCount: Int32Array;
+  /** Continental area per plate for the rifting judgement. */
+  eventPlateContinentalArea: Float64Array;
   seaLevelHistogram: Float64Array;
 }
 
@@ -985,6 +1009,13 @@ export function createSimState(
   const edgeCount = grid.neighborIndices.length / 2;
 
   const plateCapacity = resolved.plateCapacity;
+  const cellAreaKm2 = new Float64Array(cellCount);
+  {
+    const radiusSq = resolved.radiusKm * resolved.radiusKm;
+    for (let cell = 0; cell < cellCount; cell += 1) {
+      cellAreaKm2[cell] = grid.areas[cell]! * radiusSq;
+    }
+  }
   if (plateCapacity < plateCount) {
     throw new RangeError(
       'plateCapacity must be at least the initial plate count',
@@ -1112,6 +1143,7 @@ export function createSimState(
       cellConvergentPlateB2: new Int32Array(cellCount),
       candidateIndices: new Int32Array(capacity),
       candidateDistSq: new Float32Array(capacity),
+      candidateWeights: new Float64Array(capacity),
       candidatePlates: new Int32Array(plateCapacity),
       candidateBestSample: new Int32Array(plateCapacity),
       candidateBestDistSq: new Float64Array(plateCapacity),
@@ -1207,9 +1239,15 @@ export function createSimState(
       depositionQueue: new Int32Array(cellCount),
       depositionDistanceKm: new Float64Array(cellCount),
       depositionWeight: new Float64Array(cellCount),
+      depositionCapacityKm: new Float64Array(cellCount),
+      cellAreaKm2,
       depositionVisitedStamp: new Int32Array(cellCount),
       depositionGeneration: 0,
       writebackErodedDeltaSumKm: new Float64Array(cellCount),
+      writebackNeeded: new Uint8Array(cellCount),
+      composedElevationCache: new Float64Array(cellCount),
+      composedElevationStamp: new Int32Array(cellCount),
+      composedElevationGeneration: 0,
       writebackDepositedDeltaSumKm: new Float64Array(cellCount),
       writebackOwnerCount: new Int32Array(cellCount),
       consolidationRemovedKm: new Float64Array(cellCount),
@@ -1219,6 +1257,10 @@ export function createSimState(
       depositionOverflowVolumeKm3: new Float64Array(cellCount),
       arcVolcanicDeltaKm: new Float32Array(cellCount),
       arcVolcanicUpperPlate: new Int32Array(cellCount),
+      hotspotFieldAdditionKm: new Float64Array(cellCount),
+      hotspotNearCell: new Uint8Array(cellCount),
+      convergenceStampedCount: 0,
+      convergenceCells: new Int32Array(cellCount),
       plateTorqueDrive: new Float64Array(plateCapacity * 3),
       plateResistance: new Float64Array(plateCapacity * 9),
       plateOmegaEq: new Float64Array(plateCapacity * 3),
@@ -1231,6 +1273,8 @@ export function createSimState(
       eventPlateCellCount: new Int32Array(plateCapacity),
       eventPlateBorderCount: new Int32Array(plateCapacity),
       eventContactCount: new Int32Array(plateCapacity * plateCapacity),
+      eventPlateReachedCount: new Int32Array(plateCapacity),
+      eventPlateContinentalArea: new Float64Array(plateCapacity),
       seaLevelHistogram: new Float64Array(resolved.seaLevelHistogramBins),
     },
     subductionFlags: new Uint8Array(plateCapacity * plateCapacity),

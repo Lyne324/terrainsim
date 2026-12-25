@@ -18,20 +18,23 @@ export function updateSampleCells(state: SimState): void {
   const positions = grid.positions;
   const neighborOffsets = grid.neighborOffsets;
   const neighborIndices = grid.neighborIndices;
+  const aliveList = samples.aliveList;
+  const world = samples.world;
+  const sampleCell = samples.cell;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
+    const sample = aliveList[index]!;
     const offset = sample * 3;
-    const x = samples.world[offset]!;
-    const y = samples.world[offset + 1]!;
-    const z = samples.world[offset + 2]!;
-    let cell = samples.cell[sample]!;
+    const x = world[offset]!;
+    const y = world[offset + 1]!;
+    const z = world[offset + 2]!;
+    let cell = sampleCell[sample]!;
+    const cellOffset = cell * 3;
+    let bestDot =
+      positions[cellOffset]! * x +
+      positions[cellOffset + 1]! * y +
+      positions[cellOffset + 2]! * z;
     for (;;) {
-      const cellOffset = cell * 3;
       let bestCell = cell;
-      let bestDot =
-        positions[cellOffset]! * x +
-        positions[cellOffset + 1]! * y +
-        positions[cellOffset + 2]! * z;
       const start = neighborOffsets[cell]!;
       const end = neighborOffsets[cell + 1]!;
       for (let edge = start; edge < end; edge += 1) {
@@ -51,35 +54,56 @@ export function updateSampleCells(state: SimState): void {
       }
       cell = bestCell;
     }
-    samples.cell[sample] = cell;
+    sampleCell[sample] = cell;
   }
 }
 
 // (c) Cell -> samples CSR by counting sort, buffers reused.
 export function buildBuckets(state: SimState): void {
   const { grid, samples, work } = state;
-  work.bucketCounts.fill(0);
+  const bucketCounts = work.bucketCounts;
+  const bucketOffsets = work.bucketOffsets;
+  const bucketCursor = work.bucketCursor;
+  const bucketEntries = work.bucketEntries;
+  const aliveList = samples.aliveList;
+  const sampleCell = samples.cell;
+  bucketCounts.fill(0);
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const cell = samples.cell[samples.aliveList[index]!]!;
-    work.bucketCounts[cell] = work.bucketCounts[cell]! + 1;
+    const cell = sampleCell[aliveList[index]!]!;
+    bucketCounts[cell] = bucketCounts[cell]! + 1;
   }
   let running = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    work.bucketOffsets[cell] = running;
-    work.bucketCursor[cell] = running;
-    running += work.bucketCounts[cell]!;
+    bucketOffsets[cell] = running;
+    bucketCursor[cell] = running;
+    running += bucketCounts[cell]!;
   }
-  work.bucketOffsets[grid.cellCount] = running;
+  bucketOffsets[grid.cellCount] = running;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
-    const cell = samples.cell[sample]!;
-    const slot = work.bucketCursor[cell]!;
-    work.bucketEntries[slot] = sample;
-    work.bucketCursor[cell] = slot + 1;
+    const sample = aliveList[index]!;
+    const cell = sampleCell[sample]!;
+    const slot = bucketCursor[cell]!;
+    bucketEntries[slot] = sample;
+    bucketCursor[cell] = slot + 1;
   }
 }
 
 // (d) Per-cell judgement from self + neighbour buckets within r_s.
+//
+// M5.5 performance: the IDW weight is computed once per
+// candidate during the bucket scan and reused by the
+// ownership and attribute sums (the ownership term is the
+// same division when the continental factor is 1 or the
+// sample is oceanic). Only the attribute sums the cell's
+// branch actually reads are accumulated; every kept sum adds
+// the same terms in candidate order as before, so results
+// are bit-identical. The branch is known before the sums:
+// a continental sample in the cell implies a positive
+// continental weight sum, and the assigned sample's crust
+// decides the rest (its own candidate makes the matching
+// assigned-crust weight sum positive, so the old zero-sum
+// fallbacks were unreachable). Single-plate cells (the vast
+// majority) accumulate ownership and attributes in one pass.
 export function assignCells(state: SimState): void {
   const { grid, samples, fields, work, config, diagnostics } = state;
   const searchRadius = config.searchRadiusFactor * grid.meanSpacing;
@@ -102,6 +126,11 @@ export function assignCells(state: SimState): void {
   const sampleWorld = samples.world;
   const sampleAlive = samples.alive;
   const samplePlate = samples.plate;
+  const sampleCrustType = samples.crustType;
+  const sampleThickness = samples.thickness;
+  const sampleAge = samples.age;
+  const sampleVolcanic = samples.volcanic;
+  const sampleSediment = samples.sediment;
   const plateCandidateStamp = work.plateCandidateStamp;
   const plateCandidateSlot = work.plateCandidateSlot;
   const candidatePlates = work.candidatePlates;
@@ -109,6 +138,19 @@ export function assignCells(state: SimState): void {
   const candidateBestDistSq = work.candidateBestDistSq;
   const candidateIndices = work.candidateIndices;
   const candidateDistSq = work.candidateDistSq;
+  const candidateWeights = work.candidateWeights;
+  const candidateWeightSum = work.candidateWeightSum;
+  const cellKind = work.cellKind;
+  const cellSample = work.cellSample;
+  const gapCells = work.gapCells;
+  const overlapCells = work.overlapCells;
+  const fieldPlateId = fields.plateId;
+  const fieldCrustType = fields.crustType;
+  const fieldThickness = fields.thickness;
+  const fieldAge = fields.age;
+  const fieldVolcanic = fields.volcanic;
+  const fieldSediment = fields.sediment;
+  const continentalFactor = config.continentalOwnershipWeightFactor;
 
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     const cellOffset = cell * 3;
@@ -122,6 +164,8 @@ export function assignCells(state: SimState): void {
     // crust continental (6.4 winner for crust type, not for plate
     // ownership; see ownership comment below).
     let hasContinentalInCell = false;
+    let lastPlate = -1;
+    let lastFound = -1;
     const neighborStart = neighborOffsets[cell]!;
     const neighborEnd = neighborOffsets[cell + 1]!;
     // k = -1 scans the cell's own bucket, then each neighbour bucket.
@@ -144,17 +188,23 @@ export function assignCells(state: SimState): void {
         }
         candidateIndices[candidateCount] = sample;
         candidateDistSq[candidateCount] = distSq;
+        // Read back the Float32-rounded distance: the sums have
+        // always divided by that stored value, not the Float64
+        // distance computed here.
+        candidateWeights[candidateCount] =
+          1 / (candidateDistSq[candidateCount]! + idwEpsilon);
         candidateCount += 1;
-        if (
-          bucketCell === cell &&
-          samples.crustType[sample] === CRUST_CONTINENTAL
-        ) {
+        if (k < 0 && sampleCrustType[sample] === CRUST_CONTINENTAL) {
           hasContinentalInCell = true;
         }
         const plate = samplePlate[sample]!;
         let found: number;
-        if (plateCandidateStamp[plate] === stamp) {
+        if (plate === lastPlate) {
+          found = lastFound;
+        } else if (plateCandidateStamp[plate] === stamp) {
           found = plateCandidateSlot[plate]!;
+          lastPlate = plate;
+          lastFound = found;
         } else {
           found = distinctCount;
           distinctCount += 1;
@@ -163,6 +213,8 @@ export function assignCells(state: SimState): void {
           candidatePlates[found] = plate;
           candidateBestSample[found] = sample;
           candidateBestDistSq[found] = distSq;
+          lastPlate = plate;
+          lastFound = found;
         }
         if (
           distSq < candidateBestDistSq[found]! ||
@@ -176,9 +228,9 @@ export function assignCells(state: SimState): void {
     }
 
     if (distinctCount === 0) {
-      work.cellKind[cell] = CELL_GAP;
-      work.cellSample[cell] = -1;
-      work.gapCells[work.gapCellCount] = cell;
+      cellKind[cell] = CELL_GAP;
+      cellSample[cell] = -1;
+      gapCells[work.gapCellCount] = cell;
       work.gapCellCount += 1;
       diagnostics.gapCells += 1;
       continue;
@@ -202,47 +254,7 @@ export function assignCells(state: SimState): void {
     // weight of oceanic ones (buoyancy, 6.4), calibrated so the
     // front advances over subducting oceanic crust without the
     // runaway growth of the absolute winner rule.
-    for (let d = 0; d < distinctCount; d += 1) {
-      work.candidateWeightSum[d] = 0;
-    }
-    for (let c = 0; c < candidateCount; c += 1) {
-      const sample = candidateIndices[c]!;
-      const slot = plateCandidateSlot[samplePlate[sample]!]!;
-      const crustFactor =
-        samples.crustType[sample] === CRUST_CONTINENTAL
-          ? config.continentalOwnershipWeightFactor
-          : 1;
-      work.candidateWeightSum[slot] =
-        work.candidateWeightSum[slot]! +
-        crustFactor / (candidateDistSq[c]! + idwEpsilon);
-    }
-    let assigned = 0;
-    for (let d = 1; d < distinctCount; d += 1) {
-      if (
-        work.candidateWeightSum[d]! > work.candidateWeightSum[assigned]! ||
-        (work.candidateWeightSum[d]! === work.candidateWeightSum[assigned]! &&
-          candidatePlates[d]! < candidatePlates[assigned]!)
-      ) {
-        assigned = d;
-      }
-    }
-    const assignedPlate = candidatePlates[assigned]!;
-    const assignedSample = candidateBestSample[assigned]!;
-
-    if (distinctCount >= 2) {
-      work.cellKind[cell] = CELL_OVERLAP;
-      diagnostics.overlapCells += 1;
-      // Loser deletion is deferred until after boundary
-      // classification (see deleteOverlapLosers): deleting here
-      // unconditionally would erode crust at divergent and transform
-      // boundaries too, contradicting 6.4 (transform: no crust
-      // gain/loss). Assumption in the report.
-      work.overlapCells[work.overlapCellCount] = cell;
-      work.overlapCellCount += 1;
-    } else {
-      work.cellKind[cell] = CELL_ASSIGNED;
-    }
-
+    //
     // Continuous attributes: inverse-distance weighting over the
     // assigned plate's samples within r_s. plateId: kernel-weighted
     // majority. crustType: continental when a continental sample
@@ -251,96 +263,195 @@ export function assignCells(state: SimState): void {
     // Without this, protected continental samples advancing over
     // oceanic crust did not register as continental area until
     // ownership flipped, and continental area fell 25-47% over
-    // 300 steps at n=6 in diagnosis.
+    // 300 steps at n=6 in diagnosis. Volcanic/sediment IDW is
+    // crust-matched (M4 final fix): only the field crust type's
+    // samples contribute. Diagnosis showed thick sediment on
+    // continental field cells was dominated by same-plate oceanic
+    // samples carrying sea-floor sediment into the continental
+    // cell's IDW (and symmetrically continental sediment could
+    // lift oceanic cells); thickness and age were already
+    // crust-specific for the same reason. Oceanic field thickness
+    // comes from oceanic samples only: mixing continental
+    // thickness into the IDW made oceanic cells up to ~44 km
+    // thick in diagnosis (e.g. an age-163 Myr cell at 8.0 km).
+    // Island-arc oceanic samples above 7 km are the one
+    // legitimate exception and still contribute there.
+    let assigned = 0;
     let weightSum = 0;
     let thicknessSum = 0;
-    let ageSum = 0;
-    // Volcanic/sediment IDW is crust-matched (M4 final fix):
-    // sums are kept per crust type and only the field crust
-    // type's samples contribute. Diagnosis showed thick
-    // sediment on continental field cells was dominated by
-    // same-plate oceanic samples carrying sea-floor sediment
-    // into the continental cell's IDW (and symmetrically
-    // continental sediment could lift oceanic cells); thickness
-    // and age were already crust-specific for the same reason.
+    let assignedContinentalWeightSum = 0;
     let continentalVolcanicSum = 0;
     let continentalSedimentSum = 0;
-    let oceanicVolcanicSum = 0;
-    let oceanicSedimentSum = 0;
-    let assignedContinentalWeightSum = 0;
     let continentalWeightSum = 0;
     let continentalThicknessSum = 0;
     let oceanicWeightSum = 0;
     let oceanicAgeSum = 0;
     let oceanicThicknessSum = 0;
-    for (let c = 0; c < candidateCount; c += 1) {
-      const sample = candidateIndices[c]!;
-      const weight = 1 / (candidateDistSq[c]! + idwEpsilon);
-      if (samples.crustType[sample] === CRUST_CONTINENTAL) {
-        continentalWeightSum += weight;
-        continentalThicknessSum += weight * samples.thickness[sample]!;
+    let oceanicVolcanicSum = 0;
+    let oceanicSedimentSum = 0;
+
+    if (distinctCount === 1) {
+      const assignedPlate = candidatePlates[0]!;
+      const mode = hasContinentalInCell
+        ? 0
+        : sampleCrustType[candidateBestSample[0]!] === CRUST_CONTINENTAL
+          ? 2
+          : 1;
+      let ownershipSum = 0;
+      for (let c = 0; c < candidateCount; c += 1) {
+        const sample = candidateIndices[c]!;
+        const weight = candidateWeights[c]!;
+        const crust = sampleCrustType[sample]!;
+        ownershipSum +=
+          continentalFactor === 1 || crust !== CRUST_CONTINENTAL
+            ? weight
+            : continentalFactor / (candidateDistSq[c]! + idwEpsilon);
+        if (mode === 0) {
+          if (crust === CRUST_CONTINENTAL) {
+            continentalWeightSum += weight;
+            continentalThicknessSum += weight * sampleThickness[sample]!;
+            if (samplePlate[sample] === assignedPlate) {
+              assignedContinentalWeightSum += weight;
+              continentalVolcanicSum += weight * sampleVolcanic[sample]!;
+              continentalSedimentSum += weight * sampleSediment[sample]!;
+            }
+          }
+        } else if (mode === 1) {
+          if (
+            samplePlate[sample] === assignedPlate &&
+            crust === CRUST_OCEANIC
+          ) {
+            oceanicWeightSum += weight;
+            oceanicAgeSum += weight * sampleAge[sample]!;
+            oceanicThicknessSum += weight * sampleThickness[sample]!;
+            oceanicVolcanicSum += weight * sampleVolcanic[sample]!;
+            oceanicSedimentSum += weight * sampleSediment[sample]!;
+          }
+        } else if (samplePlate[sample] === assignedPlate) {
+          weightSum += weight;
+          thicknessSum += weight * sampleThickness[sample]!;
+          if (crust === CRUST_CONTINENTAL) {
+            assignedContinentalWeightSum += weight;
+            continentalVolcanicSum += weight * sampleVolcanic[sample]!;
+            continentalSedimentSum += weight * sampleSediment[sample]!;
+          }
+        }
       }
-      if (samplePlate[sample] !== assignedPlate) {
-        continue;
-      }
-      weightSum += weight;
-      thicknessSum += weight * samples.thickness[sample]!;
-      ageSum += weight * samples.age[sample]!;
-      if (samples.crustType[sample] === CRUST_OCEANIC) {
-        oceanicWeightSum += weight;
-        oceanicAgeSum += weight * samples.age[sample]!;
-        oceanicThicknessSum += weight * samples.thickness[sample]!;
-      }
-      if (samples.crustType[sample] === CRUST_CONTINENTAL) {
-        assignedContinentalWeightSum += weight;
-        continentalVolcanicSum += weight * samples.volcanic[sample]!;
-        continentalSedimentSum += weight * samples.sediment[sample]!;
-      } else {
-        oceanicVolcanicSum += weight * samples.volcanic[sample]!;
-        oceanicSedimentSum += weight * samples.sediment[sample]!;
-      }
-    }
-    fields.plateId[cell] = assignedPlate;
-    if (hasContinentalInCell && continentalWeightSum > 0) {
-      fields.crustType[cell] = CRUST_CONTINENTAL;
-      fields.thickness[cell] = continentalThicknessSum / continentalWeightSum;
-      // Continental age is always 0; oceanic age never mixes in.
-      fields.age[cell] = 0;
+      candidateWeightSum[0] = ownershipSum;
     } else {
-      fields.crustType[cell] = samples.crustType[assignedSample]!;
-      // Oceanic field thickness comes from oceanic samples only:
-      // mixing continental thickness into the IDW made oceanic
-      // cells up to ~44 km thick in diagnosis (e.g. an age-163 Myr
-      // cell at 8.0 km). Island-arc oceanic samples above 7 km are
-      // the one legitimate exception and still contribute here.
-      fields.thickness[cell] =
-        fields.crustType[cell] === CRUST_OCEANIC
-          ? oceanicWeightSum > 0
-            ? oceanicThicknessSum / oceanicWeightSum
-            : config.oceanicThicknessKm
-          : thicknessSum / weightSum;
-      fields.age[cell] =
-        fields.crustType[cell] === CRUST_CONTINENTAL
-          ? 0
-          : oceanicWeightSum > 0
-            ? oceanicAgeSum / oceanicWeightSum
-            : ageSum / weightSum;
+      for (let d = 0; d < distinctCount; d += 1) {
+        candidateWeightSum[d] = 0;
+      }
+      for (let c = 0; c < candidateCount; c += 1) {
+        const sample = candidateIndices[c]!;
+        const slot = plateCandidateSlot[samplePlate[sample]!]!;
+        const weight = candidateWeights[c]!;
+        candidateWeightSum[slot] =
+          candidateWeightSum[slot]! +
+          (continentalFactor === 1 ||
+          sampleCrustType[sample] !== CRUST_CONTINENTAL
+            ? weight
+            : continentalFactor / (candidateDistSq[c]! + idwEpsilon));
+      }
+      for (let d = 1; d < distinctCount; d += 1) {
+        if (
+          candidateWeightSum[d]! > candidateWeightSum[assigned]! ||
+          (candidateWeightSum[d]! === candidateWeightSum[assigned]! &&
+            candidatePlates[d]! < candidatePlates[assigned]!)
+        ) {
+          assigned = d;
+        }
+      }
+      const assignedPlate = candidatePlates[assigned]!;
+      const mode = hasContinentalInCell
+        ? 0
+        : sampleCrustType[candidateBestSample[assigned]!] ===
+            CRUST_CONTINENTAL
+          ? 2
+          : 1;
+      for (let c = 0; c < candidateCount; c += 1) {
+        const sample = candidateIndices[c]!;
+        const weight = candidateWeights[c]!;
+        const crust = sampleCrustType[sample]!;
+        if (mode === 0) {
+          if (crust === CRUST_CONTINENTAL) {
+            continentalWeightSum += weight;
+            continentalThicknessSum += weight * sampleThickness[sample]!;
+            if (samplePlate[sample] === assignedPlate) {
+              assignedContinentalWeightSum += weight;
+              continentalVolcanicSum += weight * sampleVolcanic[sample]!;
+              continentalSedimentSum += weight * sampleSediment[sample]!;
+            }
+          }
+        } else if (mode === 1) {
+          if (
+            samplePlate[sample] === assignedPlate &&
+            crust === CRUST_OCEANIC
+          ) {
+            oceanicWeightSum += weight;
+            oceanicAgeSum += weight * sampleAge[sample]!;
+            oceanicThicknessSum += weight * sampleThickness[sample]!;
+            oceanicVolcanicSum += weight * sampleVolcanic[sample]!;
+            oceanicSedimentSum += weight * sampleSediment[sample]!;
+          }
+        } else if (samplePlate[sample] === assignedPlate) {
+          weightSum += weight;
+          thicknessSum += weight * sampleThickness[sample]!;
+          if (crust === CRUST_CONTINENTAL) {
+            assignedContinentalWeightSum += weight;
+            continentalVolcanicSum += weight * sampleVolcanic[sample]!;
+            continentalSedimentSum += weight * sampleSediment[sample]!;
+          }
+        }
+      }
     }
-    if (fields.crustType[cell] === CRUST_CONTINENTAL) {
-      fields.volcanic[cell] =
+    const assignedPlate = candidatePlates[assigned]!;
+    const assignedSample = candidateBestSample[assigned]!;
+
+    if (distinctCount >= 2) {
+      cellKind[cell] = CELL_OVERLAP;
+      diagnostics.overlapCells += 1;
+      // Loser deletion is deferred until after boundary
+      // classification (see deleteOverlapLosers): deleting here
+      // unconditionally would erode crust at divergent and transform
+      // boundaries too, contradicting 6.4 (transform: no crust
+      // gain/loss). Assumption in the report.
+      overlapCells[work.overlapCellCount] = cell;
+      work.overlapCellCount += 1;
+    } else {
+      cellKind[cell] = CELL_ASSIGNED;
+    }
+
+    fieldPlateId[cell] = assignedPlate;
+    if (hasContinentalInCell) {
+      fieldCrustType[cell] = CRUST_CONTINENTAL;
+      fieldThickness[cell] = continentalThicknessSum / continentalWeightSum;
+      // Continental age is always 0; oceanic age never mixes in.
+      fieldAge[cell] = 0;
+    } else {
+      fieldCrustType[cell] = sampleCrustType[assignedSample]!;
+      fieldThickness[cell] =
+        fieldCrustType[cell] === CRUST_OCEANIC
+          ? oceanicThicknessSum / oceanicWeightSum
+          : thicknessSum / weightSum;
+      fieldAge[cell] =
+        fieldCrustType[cell] === CRUST_CONTINENTAL
+          ? 0
+          : oceanicAgeSum / oceanicWeightSum;
+    }
+    if (fieldCrustType[cell] === CRUST_CONTINENTAL) {
+      fieldVolcanic[cell] =
         assignedContinentalWeightSum > 0
           ? continentalVolcanicSum / assignedContinentalWeightSum
           : 0;
-      fields.sediment[cell] =
+      fieldSediment[cell] =
         assignedContinentalWeightSum > 0
           ? continentalSedimentSum / assignedContinentalWeightSum
           : 0;
     } else {
-      fields.volcanic[cell] =
-        oceanicWeightSum > 0 ? oceanicVolcanicSum / oceanicWeightSum : 0;
-      fields.sediment[cell] =
-        oceanicWeightSum > 0 ? oceanicSedimentSum / oceanicWeightSum : 0;
+      fieldVolcanic[cell] = oceanicVolcanicSum / oceanicWeightSum;
+      fieldSediment[cell] = oceanicSedimentSum / oceanicWeightSum;
     }
-    work.cellSample[cell] = assignedSample;
+    cellSample[cell] = assignedSample;
   }
 }

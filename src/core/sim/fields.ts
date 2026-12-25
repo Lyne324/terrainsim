@@ -14,15 +14,21 @@ import {
 // (h) Oceanic ageing, samples and fields in parallel.
 export function ageCrust(state: SimState): void {
   const { grid, samples, fields, config } = state;
+  const aliveList = samples.aliveList;
+  const sampleCrustType = samples.crustType;
+  const sampleAge = samples.age;
+  const dtMyr = config.dtMyr;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
-    if (samples.crustType[sample] === CRUST_OCEANIC) {
-      samples.age[sample] = samples.age[sample]! + config.dtMyr;
+    const sample = aliveList[index]!;
+    if (sampleCrustType[sample] === CRUST_OCEANIC) {
+      sampleAge[sample] = sampleAge[sample]! + dtMyr;
     }
   }
+  const fieldCrustType = fields.crustType;
+  const fieldAge = fields.age;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    if (fields.crustType[cell] === CRUST_OCEANIC) {
-      fields.age[cell] = fields.age[cell]! + config.dtMyr;
+    if (fieldCrustType[cell] === CRUST_OCEANIC) {
+      fieldAge[cell] = fieldAge[cell]! + dtMyr;
     }
   }
 }
@@ -61,47 +67,55 @@ export function diffuseContinentalCrust(state: SimState): void {
   const delta = work.diffusionDeltaKm;
   delta.fill(0);
   const radiusSq = config.radiusKm * config.radiusKm;
+  const crustType = fields.crustType;
+  const plateId = fields.plateId;
+  const thickness = fields.thickness;
+  const areas = grid.areas;
   let volumeBeforeKm3 = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    if (fields.crustType[cell] !== CRUST_CONTINENTAL) continue;
-    volumeBeforeKm3 += fields.thickness[cell]! * grid.areas[cell]! * radiusSq;
-    const plate = fields.plateId[cell]!;
-    const thickness = fields.thickness[cell]!;
-    const area = grid.areas[cell]!;
-    const start = grid.neighborOffsets[cell]!;
-    const end = grid.neighborOffsets[cell + 1]!;
-    for (let edge = start; edge < end; edge += 1) {
-      const neighbor = grid.neighborIndices[edge]!;
-      if (neighbor <= cell) continue;
-      if (
-        fields.crustType[neighbor] !== CRUST_CONTINENTAL ||
-        fields.plateId[neighbor] !== plate
-      ) {
-        continue;
-      }
-      const neighborArea = grid.areas[neighbor]!;
-      const transfer =
-        alpha *
-        Math.sqrt(area * neighborArea) *
-        (fields.thickness[neighbor]! - thickness);
-      delta[cell] = delta[cell]! + transfer / area;
-      delta[neighbor] = delta[neighbor]! - transfer / neighborArea;
+    if (crustType[cell] !== CRUST_CONTINENTAL) continue;
+    volumeBeforeKm3 += thickness[cell]! * areas[cell]! * radiusSq;
+  }
+  // Undirected edge list in the same (cell, neighbour) order
+  // as the old neighbour scan, with sqrt(area_i * area_j)
+  // precomputed: delta accumulation order is unchanged.
+  const edgeCellI = grid.edgeCellI;
+  const edgeCellJ = grid.edgeCellJ;
+  const edgeSqrtAreaProduct = grid.edgeSqrtAreaProduct;
+  for (let edge = 0; edge < edgeCellI.length; edge += 1) {
+    const cell = edgeCellI[edge]!;
+    if (crustType[cell] !== CRUST_CONTINENTAL) continue;
+    const neighbor = edgeCellJ[edge]!;
+    if (
+      crustType[neighbor] !== CRUST_CONTINENTAL ||
+      plateId[neighbor] !== plateId[cell]
+    ) {
+      continue;
     }
+    const transfer =
+      alpha * edgeSqrtAreaProduct[edge]! * (thickness[neighbor]! - thickness[cell]!);
+    delta[cell] = delta[cell]! + transfer / areas[cell]!;
+    delta[neighbor] = delta[neighbor]! - transfer / areas[neighbor]!;
   }
   let volumeAfterKm3 = 0;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    if (fields.crustType[cell] !== CRUST_CONTINENTAL) continue;
-    fields.thickness[cell] = fields.thickness[cell]! + delta[cell]!;
-    volumeAfterKm3 += fields.thickness[cell]! * grid.areas[cell]! * radiusSq;
+    if (crustType[cell] !== CRUST_CONTINENTAL) continue;
+    thickness[cell] = thickness[cell]! + delta[cell]!;
+    volumeAfterKm3 += thickness[cell]! * areas[cell]! * radiusSq;
   }
   diagnostics.diffusionVolumeDeltaKm3 += volumeAfterKm3 - volumeBeforeKm3;
+  const aliveList = samples.aliveList;
+  const sampleCrustType = samples.crustType;
+  const sampleCell = samples.cell;
+  const samplePlate = samples.plate;
+  const sampleThickness = samples.thickness;
   for (let index = 0; index < samples.aliveCount; index += 1) {
-    const sample = samples.aliveList[index]!;
-    if (samples.crustType[sample] !== CRUST_CONTINENTAL) continue;
-    const cell = samples.cell[sample]!;
+    const sample = aliveList[index]!;
+    if (sampleCrustType[sample] !== CRUST_CONTINENTAL) continue;
+    const cell = sampleCell[sample]!;
     if (
-      fields.crustType[cell] === CRUST_CONTINENTAL &&
-      fields.plateId[cell] === samples.plate[sample]
+      crustType[cell] === CRUST_CONTINENTAL &&
+      plateId[cell] === samplePlate[sample]
     ) {
       // Add the diffusion delta and relax toward the diffused
       // field value. Pure setting would erase this step's
@@ -110,12 +124,11 @@ export function diffuseContinentalCrust(state: SimState): void {
       // lets sample outliers persist. See defaults for the
       // calibrated relaxation fraction.
       const relaxed =
-        samples.thickness[sample]! +
+        sampleThickness[sample]! +
         delta[cell]! +
         config.crustDiffusionWritebackRelaxation *
-          (fields.thickness[cell]! -
-            (samples.thickness[sample]! + delta[cell]!));
-      samples.thickness[sample] = relaxed;
+          (thickness[cell]! - (sampleThickness[sample]! + delta[cell]!));
+      sampleThickness[sample] = relaxed;
     }
   }
 }
@@ -134,39 +147,53 @@ export function computeElevation(state: SimState): void {
     fields.age,
     work.elevationBase,
   );
+  const elevationBase = work.elevationBase;
+  const volcanic = fields.volcanic;
+  const sediment = fields.sediment;
+  const elevation = fields.elevation;
+  const convergenceStamp = work.convergenceStamp;
+  const convergenceGeneration = work.convergenceGeneration;
+  const nearestConvergentSegment = work.nearestConvergentSegment;
+  const segmentKind = work.segmentKind;
+  const segmentSubductingPlate = work.segmentSubductingPlate;
+  const boundaryDistanceKm = work.boundaryDistanceKm;
+  const plateId = fields.plateId;
+  const crustType = fields.crustType;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    let elevation =
-      work.elevationBase[cell]! +
-      config.metersPerKilometer * fields.volcanic[cell]! +
-      config.sedimentElevationMPerKm * fields.sediment[cell]!;
+    let composed =
+      elevationBase[cell]! +
+      config.metersPerKilometer * volcanic[cell]! +
+      config.sedimentElevationMPerKm * sediment[cell]!;
     const segment =
-      work.convergenceStamp[cell] === work.convergenceGeneration
-        ? work.nearestConvergentSegment[cell]!
+      convergenceStamp[cell] === convergenceGeneration
+        ? nearestConvergentSegment[cell]!
         : -1;
     if (
       segment >= 0 &&
-      (work.segmentKind[segment] === CONVERGENCE_OCEANIC_CONTINENTAL ||
-        work.segmentKind[segment] === CONVERGENCE_OCEANIC_OCEANIC) &&
-      fields.plateId[cell] === work.segmentSubductingPlate[segment]! &&
-      fields.crustType[cell] === CRUST_OCEANIC &&
-      work.boundaryDistanceKm[cell]! < config.trenchWidthKm
+      (segmentKind[segment] === CONVERGENCE_OCEANIC_CONTINENTAL ||
+        segmentKind[segment] === CONVERGENCE_OCEANIC_OCEANIC) &&
+      plateId[cell] === segmentSubductingPlate[segment]! &&
+      crustType[cell] === CRUST_OCEANIC &&
+      boundaryDistanceKm[cell]! < config.trenchWidthKm
     ) {
-      elevation -=
+      composed -=
         config.trenchDepthKm *
         config.metersPerKilometer *
-        (1 - work.boundaryDistanceKm[cell]! / config.trenchWidthKm);
+        (1 - boundaryDistanceKm[cell]! / config.trenchWidthKm);
     }
-    fields.elevation[cell] = elevation;
+    elevation[cell] = composed;
   }
-  work.elevationSmooth.set(fields.elevation);
+  const elevationSmooth = work.elevationSmooth;
+  elevationSmooth.set(elevation);
+  const neighborOffsets = grid.neighborOffsets;
+  const neighborIndices = grid.neighborIndices;
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    const start = grid.neighborOffsets[cell]!;
-    const end = grid.neighborOffsets[cell + 1]!;
+    const start = neighborOffsets[cell]!;
+    const end = neighborOffsets[cell + 1]!;
+    const cellCrust = crustType[cell]!;
     let transition = false;
     for (let edge = start; edge < end; edge += 1) {
-      if (
-        fields.crustType[grid.neighborIndices[edge]!] !== fields.crustType[cell]
-      ) {
+      if (crustType[neighborIndices[edge]!] !== cellCrust) {
         transition = true;
         break;
       }
@@ -174,10 +201,10 @@ export function computeElevation(state: SimState): void {
     if (!transition) {
       continue;
     }
-    let sum = work.elevationSmooth[cell]!;
+    let sum = elevationSmooth[cell]!;
     for (let edge = start; edge < end; edge += 1) {
-      sum += work.elevationSmooth[grid.neighborIndices[edge]!]!;
+      sum += elevationSmooth[neighborIndices[edge]!]!;
     }
-    fields.elevation[cell] = sum / (1 + (end - start));
+    elevation[cell] = sum / (1 + (end - start));
   }
 }
