@@ -38,7 +38,18 @@
 // Usage:
 //   npx tsx bench/m6-teleport-merge-diagnostics.ts \
 //     --n 6 --seed 1 --steps 320 [--collision-off] \
+//     [--min-contact-km 2000] [--reference] \
 //     [--image-steps 28,126] --out <dir> --label <name>
+// --min-contact-km sets collisionLockMinContactKm (locking
+// timer resets while the continental-continental contact is
+// shorter). --reference runs the M5 reference configuration
+// (generateReferenceInitialState + referenceProcessConfig,
+// seed 1) instead of a generated initial state. The output
+// also carries a metrics series every 20 steps: plate count,
+// land %, sea level, cumulative sea-level clamp steps,
+// area-weighted mean surface speed over continental /
+// oceanic crust cells, and the 5.6a plate-speed maxima
+// (continent-carrying = continental fraction >= 35%).
 // --image-steps forces a before/after map pair at the given
 // steps even when no jump is detected there (used to image
 // the same steps before and after the ownership fix).
@@ -53,6 +64,8 @@ import { createSphereGrid, type SphereGrid } from '../src/core/grid.ts';
 import {
   DEFAULT_INITIAL_GENERATION_CONFIG,
   generateInitialState,
+  generateReferenceInitialState,
+  referenceProcessConfig,
 } from '../src/core/init/index.ts';
 import { classifyBoundary } from '../src/core/sim/boundary.ts';
 import {
@@ -88,6 +101,8 @@ interface Options {
   seed: number;
   steps: number;
   collisionOff: boolean;
+  minContactKm: number;
+  reference: boolean;
   outDir: string;
   label: string;
   selfcheck: boolean;
@@ -100,6 +115,8 @@ function readOptions(args: string[]): Options {
     seed: 1,
     steps: 320,
     collisionOff: false,
+    minContactKm: 0,
+    reference: false,
     outDir: '.',
     label: 'run',
     selfcheck: false,
@@ -109,6 +126,8 @@ function readOptions(args: string[]): Options {
     const key = args[index]!;
     if (key === '--collision-off') {
       options.collisionOff = true;
+    } else if (key === '--reference') {
+      options.reference = true;
     } else if (key === '--selfcheck') {
       options.selfcheck = true;
     } else if (
@@ -117,6 +136,7 @@ function readOptions(args: string[]): Options {
       key === '--steps' ||
       key === '--out' ||
       key === '--label' ||
+      key === '--min-contact-km' ||
       key === '--image-steps'
     ) {
       const value = args[index + 1]!;
@@ -126,6 +146,8 @@ function readOptions(args: string[]): Options {
       else if (key === '--steps') options.steps = Number(value);
       else if (key === '--out') options.outDir = value;
       else if (key === '--label') options.label = value;
+      else if (key === '--min-contact-km')
+        options.minContactKm = Number(value);
       else
         options.imageSteps = value
           .split(',')
@@ -499,18 +521,111 @@ interface EventRecord {
   plateNew: number;
 }
 
+interface MetricsSnapshot {
+  step: number;
+  plates: number;
+  landPct: number;
+  continentalPct: number;
+  seaLevelM: number;
+  clampSteps: number;
+  meanSpeedContinentalCmYr: number;
+  meanSpeedOceanicCmYr: number;
+  continentCarryingMaxCmYr: number;
+  oceanicMaxCmYr: number;
+}
+
+/**
+ * Land/sea-level/speed snapshot. Mean speeds are the
+ * area-weighted surface speed |omega x r| over cells of
+ * each crust type; the maxima follow the 5.6a definition
+ * (continent-carrying plate = continental fraction >= 35%).
+ */
+function snapshotMetrics(state: SimState): MetricsSnapshot {
+  const { grid, fields, plates, config } = state;
+  const plateArea = new Float64Array(plates.capacity);
+  const plateContinental = new Float64Array(plates.capacity);
+  let totalArea = 0;
+  let landArea = 0;
+  let continentalArea = 0;
+  let speedSumContinental = 0;
+  let speedSumOceanic = 0;
+  let areaOceanic = 0;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const area = grid.areas[cell]!;
+    const plate = fields.plateId[cell]!;
+    totalArea += area;
+    plateArea[plate] = plateArea[plate]! + area;
+    if (fields.elevation[cell]! > state.seaLevelM) landArea += area;
+    const offset = plate * 3;
+    const wx = plates.omega[offset]!;
+    const wy = plates.omega[offset + 1]!;
+    const wz = plates.omega[offset + 2]!;
+    const rx = grid.positions[cell * 3]!;
+    const ry = grid.positions[cell * 3 + 1]!;
+    const rz = grid.positions[cell * 3 + 2]!;
+    const vx = wy * rz - wz * ry;
+    const vy = wz * rx - wx * rz;
+    const vz = wx * ry - wy * rx;
+    const speedCmYr =
+      (Math.sqrt(vx * vx + vy * vy + vz * vz) * config.radiusKm) /
+      config.kmPerMyrPerCmYr;
+    if (fields.crustType[cell] === CRUST_CONTINENTAL) {
+      continentalArea += area;
+      plateContinental[plate] = plateContinental[plate]! + area;
+      speedSumContinental += speedCmYr * area;
+    } else {
+      areaOceanic += area;
+      speedSumOceanic += speedCmYr * area;
+    }
+  }
+  let continentCarryingMax = 0;
+  let oceanicMax = 0;
+  for (let plate = 0; plate < plates.count; plate += 1) {
+    if (plates.active[plate] !== 1 || plateArea[plate] === 0) continue;
+    const fraction = plateContinental[plate]! / plateArea[plate]!;
+    const speed = omegaSpeedCmYr(state, plate);
+    if (fraction >= 0.35) {
+      continentCarryingMax = Math.max(continentCarryingMax, speed);
+    } else {
+      oceanicMax = Math.max(oceanicMax, speed);
+    }
+  }
+  return {
+    step: state.step,
+    plates: plates.activeCount,
+    landPct: (landArea / totalArea) * 100,
+    continentalPct: (continentalArea / totalArea) * 100,
+    seaLevelM: state.seaLevelM,
+    clampSteps: state.diagnostics.seaLevelClampedCount,
+    meanSpeedContinentalCmYr:
+      continentalArea > 0 ? speedSumContinental / continentalArea : 0,
+    meanSpeedOceanicCmYr:
+      areaOceanic > 0 ? speedSumOceanic / areaOceanic : 0,
+    continentCarryingMaxCmYr: continentCarryingMax,
+    oceanicMaxCmYr: oceanicMax,
+  };
+}
+
 function runDiagnostic(options: Options): Record<string, unknown> {
   const startedAt = Date.now();
   const grid = createSphereGrid(options.n);
-  const initial = generateInitialState(
-    grid,
-    DEFAULT_INITIAL_GENERATION_CONFIG,
-    options.seed,
-  );
+  const initial = options.reference
+    ? generateReferenceInitialState(grid)
+    : generateInitialState(
+        grid,
+        DEFAULT_INITIAL_GENERATION_CONFIG,
+        options.seed,
+      );
   const state = createSimState(
     initial,
     grid,
-    options.collisionOff ? { eventCollisionLockEnabled: false } : {},
+    {
+      ...(options.reference ? referenceProcessConfig() : {}),
+      ...(options.collisionOff
+        ? { eventCollisionLockEnabled: false }
+        : {}),
+      collisionLockMinContactKm: options.minContactKm,
+    },
     options.seed,
   );
   const { config, samples, plates } = state;
@@ -556,6 +671,7 @@ function runDiagnostic(options: Options): Record<string, unknown> {
   }
 
   const plateSeries: [number, number][] = [[0, plates.activeCount]];
+  const metricsSeries: MetricsSnapshot[] = [snapshotMetrics(state)];
   const events: EventRecord[] = [];
   const jumpSteps: Record<string, unknown>[] = [];
   const topSteps: Record<string, unknown>[] = [];
@@ -841,6 +957,9 @@ function runDiagnostic(options: Options): Record<string, unknown> {
     if (step % 10 === 0 || step === options.steps) {
       plateSeries.push([step, plates.activeCount]);
     }
+    if (step % 20 === 0 || step === options.steps) {
+      metricsSeries.push(snapshotMetrics(state));
+    }
     prevEvents = stepEvents;
     prevMismatch = mismatch;
     prevFields = snapshotFields(state);
@@ -896,6 +1015,8 @@ function runDiagnostic(options: Options): Record<string, unknown> {
     seed: options.seed,
     steps: options.steps,
     collisionLockEnabled: !options.collisionOff,
+    collisionLockMinContactKm: options.minContactKm,
+    reference: options.reference,
     spacingKm,
     dtMyr: config.dtMyr,
     radiusKm: config.radiusKm,
@@ -903,6 +1024,7 @@ function runDiagnostic(options: Options): Record<string, unknown> {
     initialActivePlates: plateSeries[0]![1],
     finalActivePlates: plates.activeCount,
     plateSeries,
+    metricsSeries,
     eventCounts,
     events,
     guardSkipped,
@@ -923,6 +1045,7 @@ function runDiagnostic(options: Options): Record<string, unknown> {
       continentalAreaFraction: continentalArea / totalArea,
       landAreaFraction: landArea / totalArea,
       seaLevelM: state.seaLevelM,
+      seaLevelClampedSteps: state.diagnostics.seaLevelClampedCount,
     },
     elapsedSec: (Date.now() - startedAt) / 1000,
   };

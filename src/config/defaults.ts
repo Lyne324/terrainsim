@@ -516,6 +516,15 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // below locks the two plates into one (new id).
   collisionLockVnMaxCmYr: 1,
   collisionLockDurationMyr: 15,
+  // Minimum continental-continental contact length for the
+  // locking timer to advance, km. Contact length is the
+  // pair's continental-continental convergent segment count
+  // times the grid mean spacing times the radius (the same
+  // definition the M6 merge diagnostics report). While the
+  // contact is shorter than this, the locking timer resets
+  // to 0. 0 (default) reproduces the original behaviour:
+  // any contact length can lock.
+  collisionLockMinContactKm: 0,
   eventSlabBreakoffEnabled: true,
   // This long after continental collision begins for a pair,
   // its subduction flags are cleared (slab pull becomes 0).

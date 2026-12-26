@@ -203,6 +203,7 @@ export interface SimulationProcessConfig {
   eventCollisionLockEnabled: boolean;
   collisionLockVnMaxCmYr: number;
   collisionLockDurationMyr: number;
+  collisionLockMinContactKm: number;
   eventSlabBreakoffEnabled: boolean;
   slabBreakoffDelayMyr: number;
   eventSmallPlateMergeEnabled: boolean;
@@ -850,6 +851,8 @@ function resolveConfig(
     config.collisionLockVnMaxCmYr < 0 ||
     !Number.isFinite(config.collisionLockDurationMyr) ||
     config.collisionLockDurationMyr <= 0 ||
+    !Number.isFinite(config.collisionLockMinContactKm) ||
+    config.collisionLockMinContactKm < 0 ||
     !Number.isFinite(config.slabBreakoffDelayMyr) ||
     config.slabBreakoffDelayMyr <= 0 ||
     !Number.isFinite(config.smallPlateAreaFraction) ||

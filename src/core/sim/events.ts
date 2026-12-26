@@ -361,7 +361,7 @@ export function mergeSmallPlate(
  * pairs whose locking duration reached the threshold.
  */
 function updateCollisionTimers(state: SimState): [number, number][] {
-  const { config, work, plates, diagnostics } = state;
+  const { config, grid, work, plates, diagnostics } = state;
   const capacity = plates.capacity;
   work.eventPairVnSum.fill(0);
   work.eventPairSegmentCount.fill(0);
@@ -393,7 +393,15 @@ function updateCollisionTimers(state: SimState): [number, number][] {
       }
       state.collisionAgeMyr[pair] = state.collisionAgeMyr[pair]! + config.dtMyr;
       const meanVn = work.eventPairVnSum[pair]! / segments;
-      if (meanVn < config.collisionLockVnMaxCmYr) {
+      // Contact length: continental-continental convergent
+      // segment count times mean cell spacing (the M6 merge
+      // diagnostics definition). Below the minimum contact
+      // the locking timer does not advance and resets to 0.
+      const contactKm = segments * grid.meanSpacing * config.radiusKm;
+      if (
+        meanVn < config.collisionLockVnMaxCmYr &&
+        contactKm >= config.collisionLockMinContactKm
+      ) {
         state.collisionLockDurationMyr[pair] =
           state.collisionLockDurationMyr[pair]! + config.dtMyr;
       } else {
