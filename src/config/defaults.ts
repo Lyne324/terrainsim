@@ -62,6 +62,16 @@ export const PLAYBACK_DEFAULTS = {
    */
   historyFrameStorageBudgetBytes: 128_000_000,
   historyCheckpointStorageBudgetBytes: 128_000_000,
+  /**
+   * Total retained history memory cap (M6-C finishing):
+   * active frames (<= frameMemoryBudgetBytes) plus worker
+   * checkpoints (<= checkpointMemoryBudgetBytes) must stay
+   * within this; the main thread keeps no checkpoint copies
+   * and inactive branches live in IndexedDB, so branches do
+   * not add retained memory. Checkpoint export for
+   * branch/save is thinned so the transient copy also fits.
+   */
+  historyMemoryBudgetBytes: 600_000_000,
 } as const;
 
 // Climate provider (spec 6.6): M4 ships only the uniform provider

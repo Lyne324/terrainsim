@@ -137,7 +137,7 @@ describe('worker checkpoints and seek (stage B)', () => {
       0, 50, 100, 120,
     ]);
     for (const event of checkpointEvents) {
-      expect(event.checkpoint.byteLength).toBe(event.byteLength);
+      expect(event.byteLength).toBeGreaterThan(0);
       expect(event.retainedBytes).toBeLessThanOrEqual(
         PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
       );
@@ -183,16 +183,25 @@ describe('worker checkpoints and seek (stage B)', () => {
     harness.engine.handle({ type: 'run', requestId: 1 });
     harness.drain();
     const finalHash = hashSimState(harness.engine.stateForDiagnostics!);
-    const atFifty = harness.events.find(
-      (event) => event.type === 'checkpointReady' && event.step === 50,
-    );
-    expect(atFifty?.type).toBe('checkpointReady');
-    if (atFifty?.type !== 'checkpointReady') return;
+    // Checkpoint buffers are exported on demand (the main
+    // thread retains no copies).
+    harness.engine.handle({
+      type: 'exportCheckpoints',
+      requestId: 1,
+      maxBytes: Number.MAX_SAFE_INTEGER,
+    });
+    const exported = harness.events.flatMap((event) =>
+      event.type === 'checkpointsExported' ? [event.checkpoints] : [],
+    )[0]!;
+    expect(exported.map((checkpoint) => checkpoint.step)).toEqual([
+      0, 50, 100, 120,
+    ]);
+    const atFifty = exported.find((checkpoint) => checkpoint.step === 50)!;
 
     harness.engine.handle({
       type: 'loadCheckpoint',
       requestId: 1,
-      checkpoint: atFifty.checkpoint,
+      checkpoint: atFifty.buffer,
     });
     const state = harness.engine.stateForDiagnostics!;
     expect(state.step).toBe(50);

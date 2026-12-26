@@ -98,6 +98,32 @@ export function chooseCheckpointIntervalSteps(
   return interval;
 }
 
+/** Thins a series (every second entry dropped, first and
+ * latest kept) until it fits a byte budget. Used for
+ * checkpoint export and IndexedDB storage; thinning only
+ * widens spacing, it never changes results. Stops at two
+ * entries even if they alone exceed the budget. */
+export function thinSeriesToBudget<T>(
+  items: readonly T[],
+  byteLength: (item: T) => number,
+  budgetBytes: number,
+): { items: T[]; thinned: boolean } {
+  let kept = [...items];
+  let thinned = false;
+  const total = () => kept.reduce((sum, item) => sum + byteLength(item), 0);
+  while (kept.length > 2 && total() > budgetBytes) {
+    const next: T[] = [];
+    for (let index = 0; index < kept.length; index += 2) {
+      next.push(kept[index]!);
+    }
+    const latest = kept[kept.length - 1]!;
+    if (next[next.length - 1] !== latest) next.push(latest);
+    kept = next;
+    thinned = true;
+  }
+  return { items: kept, thinned };
+}
+
 export interface CheckpointStoreAddResult {
   /** True when retained checkpoints were thinned to fit. */
   thinned: boolean;
@@ -149,6 +175,11 @@ export class CheckpointStore {
 
   get latest(): CheckpointData | null {
     return this.checkpoints[this.checkpoints.length - 1] ?? null;
+  }
+
+  /** Retained checkpoints, ascending by step (copy). */
+  entries(): CheckpointData[] {
+    return [...this.checkpoints];
   }
 
   /** Steps of the retained checkpoints, ascending. */

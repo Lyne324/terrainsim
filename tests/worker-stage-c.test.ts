@@ -14,6 +14,12 @@ import {
 } from '../src/config/defaults.ts';
 import { DEFAULT_INITIAL_GENERATION_CONFIG } from '../src/core/init/index.ts';
 import { hashSimState } from '../src/core/sim.ts';
+import {
+  recordToSnapshot,
+  snapshotToRecord,
+} from '../src/io/history.ts';
+import { frameByteLength } from '../src/playback/frame.ts';
+import type { HistorySnapshot } from '../src/playback/history.ts';
 import { SimulationWorkerEngine } from '../src/worker/engine.ts';
 import type {
   EditLogEntry,
@@ -97,12 +103,17 @@ function completedSteps(harness: Harness): number {
 
 function checkpointBuffers(
   harness: Harness,
+  maxBytes: number = Number.MAX_SAFE_INTEGER,
 ): { step: number; buffer: ArrayBuffer }[] {
-  return harness.events.flatMap((event) =>
-    event.type === 'checkpointReady'
-      ? [{ step: event.step, buffer: event.checkpoint }]
-      : [],
+  harness.engine.handle({
+    type: 'exportCheckpoints',
+    requestId: 1,
+    maxBytes,
+  });
+  const exported = harness.events.flatMap((event) =>
+    event.type === 'checkpointsExported' ? [event.checkpoints] : [],
   );
+  return exported[exported.length - 1]!;
 }
 
 describe('worker edit log, resume and branches (stage C)', () => {
@@ -304,5 +315,112 @@ describe('worker edit log, resume and branches (stage C)', () => {
     });
     expect(harness.events.some((event) => event.type === 'error')).toBe(true);
     expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(before);
+  }, 120_000);
+
+  it('restores a thinned saved history and continues exactly', () => {
+    // Edited run to 200 steps, uninterrupted.
+    const harness = makeHarness();
+    init(harness, { durationMyr: 200 });
+    harness.engine.handle({ type: 'run', requestId: 1 });
+    harness.drainUntil(() => completedSteps(harness) >= 30);
+    harness.engine.handle({
+      type: 'edit',
+      requestId: 1,
+      edit: {
+        kind: 'process',
+        settings: {
+          ...defaultProcess(),
+          motionAlpha: 0.3,
+          erosionCoefficientK: 100,
+        },
+      },
+    });
+    harness.drain();
+    expect(completedSteps(harness)).toBe(200);
+    const uninterruptedHash = hashSimState(
+      harness.engine.stateForDiagnostics!,
+    );
+
+    // Snapshot as of step 160 (frames/checkpoints emitted
+    // during the run), then thin hard for storage: about 8
+    // frames and 2 checkpoints survive.
+    const frames = harness.events
+      .flatMap((event) =>
+        event.type === 'ready' || event.type === 'frameReady'
+          ? [event.frame]
+          : [],
+      )
+      .filter((frame) => frame.step <= 160);
+    const checkpoints = checkpointBuffers(harness).filter(
+      (checkpoint) => checkpoint.step <= 160,
+    );
+    expect(checkpoints.map((checkpoint) => checkpoint.step)).toEqual([
+      0, 50, 100, 150,
+    ]);
+    const snapshot: HistorySnapshot = {
+      id: 'thinned-test',
+      name: '間引きテスト',
+      kind: 'saved',
+      seed: 1,
+      subdivision: 5,
+      initialConfig: DEFAULT_INITIAL_GENERATION_CONFIG,
+      initialProcess: defaultProcess(),
+      process: {
+        ...defaultProcess(),
+        motionAlpha: 0.3,
+        erosionCoefficientK: 100,
+      },
+      durationMyr: 200,
+      totalSteps: 200,
+      dtMyr: 1,
+      frameIntervalSteps: 1,
+      plateCapacity: harness.engine.stateForDiagnostics!.plates.capacity,
+      frameBudgetBytes: PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
+      checkpointBudgetBytes: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      completedSteps: 160,
+      positionMyr: 160,
+      editLog: harness.engine.editLogForDiagnostics,
+      events: [],
+      frames,
+      checkpoints,
+    };
+    const { record, result } = snapshotToRecord(snapshot, {
+      frameBytes: frameByteLength(frames[0]!) * 8,
+      checkpointBytes: checkpoints[0]!.buffer.byteLength * 2,
+    });
+    expect(result.thinnedFrames).toBe(true);
+    expect(result.thinnedCheckpoints).toBe(true);
+    expect(result.storedFrames).toBeLessThan(frames.length);
+    expect(result.storedCheckpoints).toBe(2);
+    expect(record.checkpoints.map((checkpoint) => checkpoint.step)).toEqual([
+      0, 150,
+    ]);
+
+    // Restore the thinned record into a fresh worker and
+    // continue to 200: recompute from the step-150
+    // checkpoint plus edit-log replay must reproduce the
+    // uninterrupted run bit for bit.
+    const restored = recordToSnapshot(structuredClone(record));
+    const fresh = makeHarness();
+    init(fresh, { durationMyr: 200 });
+    fresh.engine.handle({
+      type: 'loadHistory',
+      requestId: 1,
+      checkpoints: restored.checkpoints.map((checkpoint) =>
+        checkpoint.buffer.slice(0),
+      ),
+      editLog: restored.editLog,
+      targetStep: restored.completedSteps,
+      totalSteps: restored.totalSteps,
+      frameIntervalSteps: restored.frameIntervalSteps,
+      process: restored.initialProcess,
+    });
+    expect(fresh.engine.stateForDiagnostics!.step).toBe(160);
+    fresh.engine.handle({ type: 'run', requestId: 1 });
+    fresh.drain();
+    expect(completedSteps(fresh)).toBe(200);
+    expect(hashSimState(fresh.engine.stateForDiagnostics!)).toBe(
+      uninterruptedHash,
+    );
   }, 120_000);
 });

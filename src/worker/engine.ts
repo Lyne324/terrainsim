@@ -54,6 +54,7 @@ import {
   CheckpointStore,
   chooseCheckpointIntervalSteps,
   estimateCheckpointBytes,
+  thinSeriesToBudget,
 } from '../playback/checkpoint.ts';
 import {
   captureFrame,
@@ -194,6 +195,10 @@ export class SimulationWorkerEngine {
         case 'loadHistory':
           this.requireCurrent(command.requestId);
           this.loadHistory(command);
+          break;
+        case 'exportCheckpoints':
+          this.requireCurrent(command.requestId);
+          this.exportCheckpoints(command.maxBytes);
           break;
       }
     } catch (caught) {
@@ -499,20 +504,44 @@ export class SimulationWorkerEngine {
     const data = captureCheckpoint(sim);
     const result = store.add(data);
     this.checkpointIntervalSteps = result.suggestedIntervalSteps;
-    const buffer = serializeCheckpoint(data);
+    // Metadata only: the main thread retains no checkpoint
+    // copies (memory cap); see exportCheckpoints.
+    this.post({
+      type: 'checkpointReady',
+      requestId: this.requestId,
+      step: data.step,
+      timeMyr: data.timeMyr,
+      byteLength: data.byteLength,
+      retainedCount: store.length,
+      retainedBytes: store.byteLength,
+      intervalSteps: this.checkpointIntervalSteps,
+    });
+  }
+
+  /** Serializes the retained checkpoint series, thinned to
+   * maxBytes, for branch/save. The worker's own series is
+   * untouched; the exported copy is transient on the main
+   * thread (persisted to IndexedDB, then released). */
+  private exportCheckpoints(maxBytes: number): void {
+    const store = this.checkpoints!;
+    const { items } = thinSeriesToBudget(
+      store.entries(),
+      (data) => data.byteLength,
+      maxBytes,
+    );
+    const checkpoints = items.map((data) => ({
+      step: data.step,
+      buffer: serializeCheckpoint(data),
+    }));
     this.post(
       {
-        type: 'checkpointReady',
+        type: 'checkpointsExported',
         requestId: this.requestId,
-        step: data.step,
-        timeMyr: data.timeMyr,
-        byteLength: data.byteLength,
+        checkpoints,
         retainedCount: store.length,
         retainedBytes: store.byteLength,
-        intervalSteps: this.checkpointIntervalSteps,
-        checkpoint: buffer,
       },
-      [buffer],
+      checkpoints.map((checkpoint) => checkpoint.buffer),
     );
   }
 

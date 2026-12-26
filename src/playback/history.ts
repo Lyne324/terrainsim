@@ -9,6 +9,14 @@
 // branches hands the snapshot's checkpoints and edit log
 // back to the worker (loadHistory), which recomputes the
 // tip state exactly.
+//
+// Memory (M6-C finishing): snapshots are transient. The
+// main thread does not retain checkpoint copies of the
+// active history (the worker exports a thinned series on
+// demand for branch/save), and inactive branches are kept
+// in IndexedDB with only a summary in memory, so retained
+// history memory is the active frames plus the worker's
+// checkpoint series regardless of branch count.
 
 import type { InitialGenerationConfig } from '../core/init/types.ts';
 import type {
@@ -27,6 +35,9 @@ export interface HistoryCheckpoint {
 export interface HistorySnapshot {
   id: string;
   name: string;
+  /** 'branch' snapshots are inactive branches parked in
+   * IndexedDB; 'saved' are explicit user saves. */
+  kind?: 'branch' | 'saved';
   seed: number;
   subdivision: number;
   initialConfig: InitialGenerationConfig;

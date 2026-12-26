@@ -21,6 +21,7 @@
 
 import { PLAYBACK_DEFAULTS } from '../config/defaults.ts';
 import { deserializeCheckpoint } from '../core/sim.ts';
+import { thinSeriesToBudget } from '../playback/checkpoint.ts';
 import { frameByteLength, type PlaybackFrame } from '../playback/frame.ts';
 import type {
   HistoryCheckpoint,
@@ -51,6 +52,7 @@ interface HistoryRecord extends Omit<HistorySnapshot, 'frames'> {
 export interface HistorySummary {
   id: string;
   name: string;
+  kind: 'branch' | 'saved';
   savedAt: number;
   seed: number;
   subdivision: number;
@@ -65,27 +67,6 @@ export interface SaveHistoryResult {
   storedCheckpoints: number;
   thinnedFrames: boolean;
   thinnedCheckpoints: boolean;
-}
-
-function thinToBudget<T>(
-  items: readonly T[],
-  byteLength: (item: T) => number,
-  budgetBytes: number,
-): { items: T[]; thinned: boolean } {
-  let kept = [...items];
-  let thinned = false;
-  const total = () => kept.reduce((sum, item) => sum + byteLength(item), 0);
-  while (kept.length > 2 && total() > budgetBytes) {
-    const next: T[] = [];
-    for (let index = 0; index < kept.length; index += 2) {
-      next.push(kept[index]!);
-    }
-    const latest = kept[kept.length - 1]!;
-    if (next[next.length - 1] !== latest) next.push(latest);
-    kept = next;
-    thinned = true;
-  }
-  return { items: kept, thinned };
 }
 
 function snapshotByteLength(snapshot: HistorySnapshot): number {
@@ -103,19 +84,23 @@ function snapshotByteLength(snapshot: HistorySnapshot): number {
  * frame and checkpoint series to their storage budgets.
  * Exported for tests; saveHistory is the IndexedDB entry.
  */
-export function snapshotToRecord(snapshot: HistorySnapshot): {
+export function snapshotToRecord(
+  snapshot: HistorySnapshot,
+  budgets: { frameBytes?: number; checkpointBytes?: number } = {},
+): {
   record: HistoryRecord;
   result: SaveHistoryResult;
 } {
-  const frames = thinToBudget(
+  const frames = thinSeriesToBudget(
     snapshot.frames,
     frameByteLength,
-    PLAYBACK_DEFAULTS.historyFrameStorageBudgetBytes,
+    budgets.frameBytes ?? PLAYBACK_DEFAULTS.historyFrameStorageBudgetBytes,
   );
-  const checkpoints = thinToBudget(
+  const checkpoints = thinSeriesToBudget(
     snapshot.checkpoints,
     (checkpoint: HistoryCheckpoint) => checkpoint.buffer.byteLength,
-    PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes,
+    budgets.checkpointBytes ??
+      PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes,
   );
   const record: HistoryRecord = {
     ...snapshot,
@@ -235,6 +220,7 @@ export function recordToSnapshot(value: unknown): HistorySnapshot {
   const snapshot: HistorySnapshot = {
     id: record.id,
     name: record.name,
+    kind: record.kind === 'branch' ? 'branch' : 'saved',
     seed: record.seed,
     subdivision: record.subdivision,
     initialConfig: record.initialConfig,
@@ -357,6 +343,7 @@ export async function listHistories(): Promise<HistorySummary[]> {
     summaries.push({
       id: record.id,
       name: record.name,
+      kind: record.kind === 'branch' ? 'branch' : 'saved',
       savedAt: record.savedAt,
       seed: record.seed,
       subdivision: record.subdivision,

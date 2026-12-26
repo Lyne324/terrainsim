@@ -20,10 +20,7 @@ import {
   type PlaybackFrame,
 } from '../playback/frame.ts';
 import { advancePlayback, clampPlaybackSpeed } from '../playback/clock.ts';
-import {
-  cloneHistorySnapshot,
-  type HistorySnapshot,
-} from '../playback/history.ts';
+import type { HistorySnapshot } from '../playback/history.ts';
 import {
   deleteHistory,
   listHistories,
@@ -285,15 +282,18 @@ export default function App() {
     'initialising',
   );
   const lastDisplayedRef = useRef<{ step: number; alpha: number } | null>(null);
-  // Latest checkpoint buffer received from the worker, kept
-  // for stage C persistence; the worker retains the series.
-  const latestCheckpointRef = useRef<ArrayBuffer | null>(null);
-  // Stage C history state: retained checkpoint buffers,
-  // edit/event logs and inactive branch snapshots. The
-  // active history lives in the worker + frame store; these
-  // mirrors let the main thread snapshot, branch and persist
-  // it without holding calculation state.
-  const checkpointsRef = useRef(new Map<number, ArrayBuffer>());
+  // Stage C history state: edit/event logs and history
+  // metadata. The main thread retains no checkpoint copies
+  // (M6-C finishing memory cap): the worker exports a
+  // thinned series on demand for branch/save, and inactive
+  // branches live in IndexedDB with only summaries in
+  // memory, so retained history memory is the active frames
+  // plus the worker checkpoint series for any branch count.
+  const checkpointBytesRef = useRef(0);
+  const pendingExportRef = useRef<{
+    resolve: (checkpoints: { step: number; buffer: ArrayBuffer }[]) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
   const editLogRef = useRef<EditLogEntry[]>([]);
   const eventsRef = useRef<SimEventRecord[]>([]);
   const historyMetaRef = useRef<{
@@ -449,7 +449,7 @@ export default function App() {
     recomputedSteps: number;
     totalSteps: number;
   } | null>(null);
-  const [branches, setBranches] = useState<HistorySnapshot[]>([]);
+  const [branches, setBranches] = useState<HistorySummary[]>([]);
   const [activeHistoryName, setActiveHistoryName] = useState('履歴1');
   const [savedHistories, setSavedHistories] = useState<HistorySummary[]>([]);
   const [storageMessage, setStorageMessage] = useState<string | null>(null);
@@ -577,14 +577,12 @@ export default function App() {
           };
           worldRef.current = nextWorld;
           transientFrameRef.current = null;
-          latestCheckpointRef.current = null;
+          checkpointBytesRef.current = 0;
           if (pendingLoadRef.current === null) {
-            checkpointsRef.current = new Map();
             editLogRef.current = [];
             eventsRef.current = [];
             setEvents([]);
             setEditLogCount(0);
-            setBranches([]);
           }
           completedStepsRef.current = frame.step;
           positionRef.current = frame.timeMyr;
@@ -664,11 +662,6 @@ export default function App() {
           if (event.reason === 'resume' && currentWorld !== null) {
             currentWorld.frameStore.truncateAfter(event.completedSteps);
             currentWorld.frameStore.add(event.frame);
-            checkpointsRef.current = new Map(
-              [...checkpointsRef.current].filter(
-                ([step]) => step <= event.completedSteps,
-              ),
-            );
             // Edit-log entries after the resume step stay as
             // unapplied future and replay on recompute.
             setEditLogCount(editLogRef.current.length);
@@ -681,11 +674,16 @@ export default function App() {
             displayAt(event.frame.timeMyr, true);
           }
         } else if (event.type === 'checkpointReady') {
-          latestCheckpointRef.current = event.checkpoint;
-          checkpointsRef.current.set(event.step, event.checkpoint);
+          checkpointBytesRef.current = event.retainedBytes;
           setCheckpointIntervalSteps(event.intervalSteps);
           setCheckpointCount(event.retainedCount);
           setCheckpointBytes(event.retainedBytes);
+        } else if (event.type === 'checkpointsExported') {
+          checkpointBytesRef.current = event.retainedBytes;
+          setCheckpointCount(event.retainedCount);
+          setCheckpointBytes(event.retainedBytes);
+          pendingExportRef.current?.resolve(event.checkpoints);
+          pendingExportRef.current = null;
         } else if (event.type === 'progress') {
           computeStatusRef.current = event.status;
           setComputeStatus(event.status);
@@ -701,6 +699,8 @@ export default function App() {
             displayAt(positionRef.current, true);
           }
         } else if (event.type === 'error') {
+          pendingExportRef.current?.reject(new Error(event.message));
+          pendingExportRef.current = null;
           setSeekProgress(null);
           setError(event.message);
           setIsGenerating(false);
@@ -1201,9 +1201,39 @@ export default function App() {
     setHotspotSeed(settings.hotspotSeed);
   };
 
+  /** Requests the worker's checkpoint series, thinned so
+   * the transient copy plus retained frames/checkpoints
+   * stays within the history memory cap. */
+  const exportCheckpoints = (): Promise<
+    { step: number; buffer: ArrayBuffer }[]
+  > => {
+    const frameBytes = worldRef.current?.frameStore.byteLength ?? 0;
+    const headroom =
+      PLAYBACK_DEFAULTS.historyMemoryBudgetBytes -
+      frameBytes -
+      checkpointBytesRef.current;
+    const maxBytes = Math.max(
+      0,
+      Math.min(
+        PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes,
+        headroom,
+      ),
+    );
+    return new Promise((resolve, reject) => {
+      pendingExportRef.current = { resolve, reject };
+      sendCommand({
+        type: 'exportCheckpoints',
+        requestId: requestIdRef.current,
+        maxBytes,
+      });
+    });
+  };
+
   const snapshotCurrent = (
     id: string,
     name: string,
+    kind: 'branch' | 'saved',
+    checkpoints: { step: number; buffer: ArrayBuffer }[],
   ): HistorySnapshot | null => {
     const currentWorld = worldRef.current;
     const meta = historyMetaRef.current;
@@ -1211,6 +1241,7 @@ export default function App() {
     return {
       id,
       name,
+      kind,
       seed: currentWorld.seed,
       subdivision: currentWorld.subdivision,
       initialConfig: structuredClone(meta.initialConfig),
@@ -1228,11 +1259,36 @@ export default function App() {
       editLog: structuredClone(editLogRef.current),
       events: structuredClone(eventsRef.current),
       frames: currentWorld.frameStore.allFrames(),
-      checkpoints: [...checkpointsRef.current.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([step, buffer]) => ({ step, buffer })),
+      checkpoints,
     };
   };
+
+  /** Exports checkpoints and builds a snapshot of the
+   * active history. The snapshot is transient: callers
+   * persist it to IndexedDB and release it. */
+  const snapshotCurrentAsync = async (
+    id: string,
+    name: string,
+    kind: 'branch' | 'saved',
+  ): Promise<HistorySnapshot | null> => {
+    const checkpoints = await exportCheckpoints();
+    return snapshotCurrent(id, name, kind, checkpoints);
+  };
+
+  const branchSummary = (
+    snapshot: HistorySnapshot,
+    byteLength: number,
+  ): HistorySummary => ({
+    id: snapshot.id,
+    name: snapshot.name,
+    kind: 'branch',
+    savedAt: Date.now(),
+    seed: snapshot.seed,
+    subdivision: snapshot.subdivision,
+    completedSteps: snapshot.completedSteps,
+    totalSteps: snapshot.totalSteps,
+    byteLength,
+  });
 
   const applySnapshot = (snapshot: HistorySnapshot): void => {
     let grid = gridCacheRef.current.get(snapshot.subdivision);
@@ -1274,12 +1330,12 @@ export default function App() {
       frameBudgetBytes: snapshot.frameBudgetBytes,
       checkpointBudgetBytes: snapshot.checkpointBudgetBytes,
     };
-    checkpointsRef.current = new Map(
-      snapshot.checkpoints.map((checkpoint) => [
-        checkpoint.step,
-        checkpoint.buffer,
-      ]),
+    checkpointBytesRef.current = snapshot.checkpoints.reduce(
+      (sum, checkpoint) => sum + checkpoint.buffer.byteLength,
+      0,
     );
+    setCheckpointCount(snapshot.checkpoints.length);
+    setCheckpointBytes(checkpointBytesRef.current);
     editLogRef.current = structuredClone(snapshot.editLog);
     eventsRef.current = structuredClone(snapshot.events);
     setEvents(eventsRef.current);
@@ -1365,52 +1421,117 @@ export default function App() {
     });
   };
 
+  // Inactive branches are parked in IndexedDB (thinned to
+  // the storage budgets); only summaries stay in memory.
+  // Persisting first means a quota failure aborts the
+  // branch/switch with the running state untouched.
   const handleBranch = (): void => {
     const currentWorld = worldRef.current;
     const meta = historyMetaRef.current;
     if (currentWorld === null || meta === null) return;
-    const kept = snapshotCurrent(meta.id, meta.name);
-    if (kept === null) return;
-    branchCounterRef.current += 1;
-    const branchName = `分岐${branchCounterRef.current}`;
-    setBranches((current) => [
-      ...current.filter((branch) => branch.id !== kept.id),
-      cloneHistorySnapshot(kept),
-    ]);
     const step = Math.round(positionRef.current / currentWorld.dtMyr);
-    historyMetaRef.current = {
-      ...meta,
-      id: `branch-${Date.now()}-${branchCounterRef.current}`,
-      name: branchName,
-    };
-    setActiveHistoryName(branchName);
-    playingRef.current = false;
-    setIsPlaying(false);
-    // The new branch continues from the current position;
-    // the kept snapshot retains the full original history.
-    sendCommand({
-      type: 'resumeFrom',
-      requestId: requestIdRef.current,
-      step,
+    sendCommand({ type: 'pause', requestId: requestIdRef.current });
+    setStorageMessage('分岐を保存中…');
+    void (async () => {
+      const keptId = `branch-${Date.now()}-${branchCounterRef.current}`;
+      const kept = await snapshotCurrentAsync(keptId, meta.name, 'branch');
+      if (kept === null) return;
+      const result = await saveHistory(kept);
+      branchCounterRef.current += 1;
+      const branchName = `分岐${branchCounterRef.current}`;
+      setBranches((current) => [
+        ...current.filter((branch) => branch.id !== kept.id),
+        branchSummary(kept, result.byteLength),
+      ]);
+      historyMetaRef.current = {
+        ...meta,
+        id: `branch-${Date.now()}-${branchCounterRef.current}-active`,
+        name: branchName,
+      };
+      setActiveHistoryName(branchName);
+      playingRef.current = false;
+      setIsPlaying(false);
+      // The new branch continues from the current position;
+      // the kept history retains the full original timeline
+      // in IndexedDB.
+      sendCommand({
+        type: 'resumeFrom',
+        requestId: requestIdRef.current,
+        step,
+      });
+      setStorageMessage(
+        `${kept.name} を残し、${branchName} として ${step} ステップから続けます`,
+      );
+    })().catch((caught: unknown) => {
+      setStorageMessage(
+        caught instanceof Error ? caught.message : String(caught),
+      );
     });
-    setStorageMessage(
-      `${kept.name} を残し、${branchName} として ${step} ステップから続けます`,
-    );
   };
 
-  const handleSwitchBranch = (target: HistorySnapshot): void => {
+  const handleSwitchBranch = (target: HistorySummary): void => {
     const meta = historyMetaRef.current;
-    const current = meta === null ? null : snapshotCurrent(meta.id, meta.name);
-    setBranches((branchesNow) => {
-      const rest = branchesNow.filter((branch) => branch.id !== target.id);
-      return current === null ? rest : [...rest, cloneHistorySnapshot(current)];
+    if (meta === null) return;
+    sendCommand({ type: 'pause', requestId: requestIdRef.current });
+    setStorageMessage('履歴を切り替え中…');
+    void (async () => {
+      const currentId = `branch-${Date.now()}-switch`;
+      const current = await snapshotCurrentAsync(
+        currentId,
+        meta.name,
+        'branch',
+      );
+      if (current === null) return;
+      const result = await saveHistory(current);
+      const snapshot = await loadHistory(target.id);
+      // The target becomes active; its parked record is now
+      // redundant (switching away re-parks it).
+      await deleteHistory(target.id).catch(() => {});
+      setBranches((branchesNow) => [
+        ...branchesNow.filter((branch) => branch.id !== target.id),
+        branchSummary(current, result.byteLength),
+      ]);
+      restoreSnapshot(snapshot);
+      setStorageMessage(`「${target.name}」に切り替えました`);
+    })().catch((caught: unknown) => {
+      setStorageMessage(
+        caught instanceof Error ? caught.message : String(caught),
+      );
     });
-    restoreSnapshot(cloneHistorySnapshot(target));
+  };
+
+  const handleDeleteBranch = (summary: HistorySummary): void => {
+    if (!window.confirm(`分岐「${summary.name}」を削除しますか？`)) return;
+    deleteHistory(summary.id)
+      .then(() => {
+        setBranches((current) =>
+          current.filter((branch) => branch.id !== summary.id),
+        );
+        setStorageMessage(`分岐「${summary.name}」を削除しました`);
+      })
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
   };
 
   const refreshSavedHistories = useCallback((): void => {
     listHistories()
-      .then(setSavedHistories)
+      .then((summaries) => {
+        setSavedHistories(
+          summaries.filter((summary) => summary.kind === 'saved'),
+        );
+        // Parked branches survive reloads; restore the list
+        // (excluding the active history if it was parked).
+        setBranches(
+          summaries.filter(
+            (summary) =>
+              summary.kind === 'branch' &&
+              summary.id !== historyMetaRef.current?.id,
+          ),
+        );
+      })
       .catch((caught: unknown) => {
         setStorageMessage(
           caught instanceof Error ? caught.message : String(caught),
@@ -1425,21 +1546,24 @@ export default function App() {
   const handleSaveHistory = (): void => {
     const meta = historyMetaRef.current;
     if (meta === null) return;
-    const snapshot = snapshotCurrent(meta.id, meta.name);
-    if (snapshot === null) return;
     setStorageMessage('保存中…');
-    saveHistory(snapshot)
-      .then((result) => {
-        setStorageMessage(
-          `保存しました（${(result.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte).toFixed(1)} MB、フレーム${result.storedFrames}件・チェックポイント${result.storedCheckpoints}件${result.thinnedFrames || result.thinnedCheckpoints ? '、容量のため間引きあり' : ''}）`,
-        );
-        refreshSavedHistories();
-      })
-      .catch((caught: unknown) => {
-        setStorageMessage(
-          caught instanceof Error ? caught.message : String(caught),
-        );
-      });
+    void (async () => {
+      const snapshot = await snapshotCurrentAsync(
+        meta.id,
+        meta.name,
+        'saved',
+      );
+      if (snapshot === null) return;
+      const result = await saveHistory(snapshot);
+      setStorageMessage(
+        `保存しました（${(result.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte).toFixed(1)} MB、フレーム${result.storedFrames}件・チェックポイント${result.storedCheckpoints}件${result.thinnedFrames || result.thinnedCheckpoints ? '、容量のため間引きあり' : ''}）`,
+      );
+      refreshSavedHistories();
+    })().catch((caught: unknown) => {
+      setStorageMessage(
+        caught instanceof Error ? caught.message : String(caught),
+      );
+    });
   };
 
   const handleRestoreHistory = (summary: HistorySummary): void => {
@@ -1452,7 +1576,6 @@ export default function App() {
     }
     loadHistory(summary.id)
       .then((snapshot) => {
-        setBranches([]);
         restoreSnapshot(snapshot);
         setStorageMessage(`「${summary.name}」を復元しました`);
       })
@@ -1536,13 +1659,13 @@ export default function App() {
         computeStatus: computeStatusRef.current,
         events: eventsRef.current.length,
         editLog: editLogRef.current.length,
-        checkpoints: [...checkpointsRef.current.keys()],
+        checkpoints: checkpointCount,
         branches: branches.length,
         activeHistoryName,
       }),
     };
     (window as unknown as { __tectosim?: typeof hook }).__tectosim = hook;
-  }, [branches, activeHistoryName]);
+  }, [branches, activeHistoryName, checkpointCount]);
 
   const activeCell =
     world !== null && selectedCell !== null
@@ -2005,6 +2128,13 @@ export default function App() {
                     onClick={() => handleSwitchBranch(branch)}
                   >
                     この履歴に切り替え
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleDeleteBranch(branch)}
+                  >
+                    削除
                   </button>
                 </li>
               ))}

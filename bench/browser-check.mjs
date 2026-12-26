@@ -86,7 +86,12 @@ await send('Emulation.setDeviceMetricsOverride', {
   mobile: false,
 });
 await waitFor('window.__tectosim !== undefined', 60_000, 'app boot');
-await sleep(1500);
+await waitFor(
+  "window.__tectosim.getState().computeStatus !== 'initialising'",
+  60_000,
+  'worker ready',
+);
+await sleep(500);
 await screenshot('01-initial.png');
 console.log('initial', await state());
 
@@ -121,7 +126,12 @@ await evaluate(
 );
 await sleep(500);
 console.log('branch', await clickText('分岐して保存'));
-await sleep(1000);
+// Branching parks the kept history in IndexedDB first.
+await waitFor(
+  'window.__tectosim.getState().branches >= 1',
+  120_000,
+  'branch parked',
+);
 console.log('after branch', await state());
 console.log('save', await clickText('IndexedDBに保存'));
 await evaluate(`document.querySelector('.control-panel').scrollTop = 100000`);

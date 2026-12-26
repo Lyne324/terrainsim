@@ -15,9 +15,10 @@
 // computation state with a serialized checkpoint and
 // answers with ready (the main thread rebuilds its frame
 // history from that step). checkpointReady is emitted for
-// every captured checkpoint with a serialized copy the main
-// thread may retain; the worker keeps its own retained
-// series for recompute.
+// every captured checkpoint with metadata only: the main
+// thread retains no checkpoint copies (M6-C finishing
+// memory cap), and requests a thinned serialized series
+// with exportCheckpoints only when branching or saving.
 //
 // Stage C: every edit the worker applies is recorded in an
 // edit log with the step at which it was applied and
@@ -111,6 +112,13 @@ export type WorkerCommand =
   | { type: 'loadCheckpoint'; requestId: number; checkpoint: ArrayBuffer }
   | { type: 'resumeFrom'; requestId: number; step: number }
   | {
+      type: 'exportCheckpoints';
+      requestId: number;
+      /** Thin the exported series to at most this many bytes
+       * (first and latest always kept). */
+      maxBytes: number;
+    }
+  | {
       type: 'loadHistory';
       requestId: number;
       /** Serialized checkpoints, ascending by step. */
@@ -199,6 +207,12 @@ export type WorkerEvent =
       retainedCount: number;
       retainedBytes: number;
       intervalSteps: number;
-      checkpoint: ArrayBuffer;
+    }
+  | {
+      type: 'checkpointsExported';
+      requestId: number;
+      checkpoints: { step: number; buffer: ArrayBuffer }[];
+      retainedCount: number;
+      retainedBytes: number;
     }
   | { type: 'error'; requestId: number; message: string };
