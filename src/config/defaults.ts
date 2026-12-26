@@ -23,6 +23,57 @@ export const SIMULATION_DEFAULTS = {
   subdivision: 7,
 } as const;
 
+// Time management and playback (spec chapter 7, M6 stage A).
+// Frame memory is budgeted in decimal MB, matching the spec's
+// 0.65 MB/frame estimate at n=7. The frame interval starts at
+// one step and doubles (1, 2, 4, ...) until the estimated frame
+// history fits the budget; the main-thread frame store also
+// thins retained frames if actual bytes ever exceed it.
+export const PLAYBACK_DEFAULTS = {
+  frameMemoryBudgetBytes: 400_000_000,
+  /** Checkpoint capture interval, steps (spec 7.3, stage B). */
+  checkpointIntervalSteps: 50,
+  /** Retained checkpoint memory budget (spec 7.3, stage B). */
+  checkpointMemoryBudgetBytes: 200_000_000,
+  bytesPerMegabyte: 1_000_000,
+  /** 1x playback speed, Myr per real second (spec 7.5). */
+  baseMyrPerSecond: 10,
+  speedMin: 0.1,
+  speedMax: 50,
+  speedPresets: [0.1, 0.25, 0.5, 1, 2, 5, 10, 50],
+  /** Worker progress events are throttled to this step interval. */
+  progressIntervalSteps: 10,
+  /**
+   * The worker yields to its message loop after roughly this
+   * much compute so pause/cancel/edit commands are received at
+   * a step boundary without waiting for the whole run.
+   */
+  workerYieldIntervalMs: 16,
+  /**
+   * At high playback speeds, display updates are thinned to
+   * about 30 fps (spec 7.5); the playback position itself
+   * always advances by real elapsed time.
+   */
+  maxDisplayUpdatesPerSecond: 30,
+  /**
+   * IndexedDB storage budgets for a saved history (stage C).
+   * Frames and checkpoints are each thinned to fit; see
+   * src/io/history.ts for the measured sizes behind this.
+   */
+  historyFrameStorageBudgetBytes: 128_000_000,
+  historyCheckpointStorageBudgetBytes: 128_000_000,
+  /**
+   * Total retained history memory cap (M6-C finishing):
+   * active frames (<= frameMemoryBudgetBytes) plus worker
+   * checkpoints (<= checkpointMemoryBudgetBytes) must stay
+   * within this; the main thread keeps no checkpoint copies
+   * and inactive branches live in IndexedDB, so branches do
+   * not add retained memory. Checkpoint export for
+   * branch/save is thinned so the transient copy also fits.
+   */
+  historyMemoryBudgetBytes: 600_000_000,
+} as const;
+
 // Climate provider (spec 6.6): M4 ships only the uniform provider
 // (P = 1.0 relative to the reference P0 = 1.0, T = 15 C). A future
 // climate module implements the same interface and is selected by
@@ -486,6 +537,27 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // below locks the two plates into one (new id).
   collisionLockVnMaxCmYr: 1,
   collisionLockDurationMyr: 15,
+  // Minimum continental-continental contact length for the
+  // locking timer to advance, km. Contact length is the
+  // pair's continental-continental convergent segment count
+  // times the grid mean spacing times the radius (the same
+  // definition the M6 merge diagnostics report). While the
+  // contact is shorter than this, the locking timer resets
+  // to 0. Enabled at 1000 km in M6 (2026-12-26) after the
+  // 0/1000/2000/3000 km comparison: at 0 the diagnostic runs
+  // locked 15 times, 7 of them through contacts of at most
+  // 1000 km (shortest 112 km), and the reference layout
+  // collapsed 8 -> 3 plates through early short-contact
+  // locks; at 1000 km the short-contact locks disappear
+  // (8 locks, shortest 1674 km) and the reference layout
+  // ends 8 -> 6. The cost is the supercontinent cycle,
+  // 1/10 seeds at 0 and 0/10 at 1000 km and above: the one
+  // assembling seed no longer assembles. Land loss and the
+  // sea-level clamp persist at every value; this parameter
+  // only stops over-merging through short contacts. See
+  // docs/ARCHITECTURE.md. 0 restores the original
+  // behaviour (any contact length can lock).
+  collisionLockMinContactKm: 1000,
   eventSlabBreakoffEnabled: true,
   // This long after continental collision begins for a pair,
   // its subduction flags are cleared (slab pull becomes 0).
@@ -727,11 +799,13 @@ export const PARAMETER_RANGES = {
   continentIntegrity: { min: 0, max: 1 },
   hotspotCount: { min: 0, max: 20 },
   erosionCoefficientK: { min: 0, max: 2000 },
+  frameMemoryBudgetMb: { min: 16, max: 2000 },
 } as const;
 
 export const DEFAULTS = {
   planet: PLANET_DEFAULTS,
   simulation: SIMULATION_DEFAULTS,
+  playback: PLAYBACK_DEFAULTS,
   climate: CLIMATE_DEFAULTS,
   simulationProcess: SIMULATION_PROCESS_DEFAULTS,
   performanceBudget: PERFORMANCE_BUDGET,

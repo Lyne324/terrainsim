@@ -1,4 +1,7 @@
-import { INITIAL_GENERATION_DEFAULTS } from '../config/defaults.ts';
+import {
+  INITIAL_GENERATION_DEFAULTS,
+  SIMULATION_PROCESS_DEFAULTS,
+} from '../config/defaults.ts';
 import { findNearestCell } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import type { GeneratedInitialState } from '../core/init/types.ts';
@@ -473,9 +476,11 @@ function drawPlateArrows(
   centerLongitude: number,
   width: number,
   height: number,
+  centroid: Float64Array,
+  totalArea: Float64Array,
 ): void {
-  const centroid = new Float64Array(state.plateCount * 3);
-  const totalArea = new Float64Array(state.plateCount);
+  centroid.fill(0, 0, state.plateCount * 3);
+  totalArea.fill(0, 0, state.plateCount);
   for (let cell = 0; cell < grid.cellCount; cell += 1) {
     const plate = state.plateId[cell]!;
     const area = grid.areas[cell]!;
@@ -715,6 +720,13 @@ export function createMap2D(
   let pointerStartX = -1;
   let pointerStartY = -1;
   let dragging = false;
+  // Preallocated arrow-centroid scratch, reused every render.
+  const arrowCentroid = new Float64Array(
+    SIMULATION_PROCESS_DEFAULTS.plateCapacity * 3,
+  );
+  const arrowTotalArea = new Float64Array(
+    SIMULATION_PROCESS_DEFAULTS.plateCapacity,
+  );
   let disposed = false;
   let selectedCell = -1;
 
@@ -798,6 +810,8 @@ export function createMap2D(
         centerLongitude,
         width,
         height,
+        arrowCentroid,
+        arrowTotalArea,
       );
     }
     if (overlays.forces) {
@@ -811,6 +825,8 @@ export function createMap2D(
         centerLongitude,
         width,
         height,
+        arrowCentroid,
+        arrowTotalArea,
       );
     }
     if (selectedCell >= 0) {

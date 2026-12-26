@@ -137,6 +137,17 @@ export {
 export { smoothedSegmentNormal } from './boundary.ts';
 export { applyErosion, buildErosionFlowTree } from './erosion.ts';
 export {
+  CHECKPOINT_FORMAT_VERSION,
+  captureCheckpoint,
+  checkpointSerializedByteLength,
+  deserializeCheckpoint,
+  hashCheckpoint,
+  hashSimState,
+  restoreCheckpoint,
+  serializeCheckpoint,
+  type CheckpointData,
+} from './checkpoint.ts';
+export {
   heightAboveSeaLevel,
   isLand,
   landAreaFraction,

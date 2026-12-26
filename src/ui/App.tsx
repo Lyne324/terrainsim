@@ -1,25 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_INITIAL_GENERATION_CONFIG,
-  generateInitialState,
-  type GeneratedInitialState,
   type InitialGenerationConfig,
 } from '../core/init/index.ts';
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import {
-  computeForces,
-  createSimState,
-  initializeHotspots,
-  stepSimulation,
-  type SimState,
-} from '../core/sim.ts';
-import {
   PARAMETER_RANGES,
+  PLAYBACK_DEFAULTS,
   RENDER_DEFAULTS,
   SIMULATION_DEFAULTS,
   SIMULATION_PROCESS_DEFAULTS,
 } from '../config/defaults.ts';
+import {
+  FrameStore,
+  createDisplayBuffers,
+  decodeFrame,
+  type DisplayBuffers,
+  type PlaybackFrame,
+} from '../playback/frame.ts';
+import { advancePlayback, clampPlaybackSpeed } from '../playback/clock.ts';
+import type { HistorySnapshot } from '../playback/history.ts';
+import {
+  deleteHistory,
+  listHistories,
+  loadHistory,
+  saveHistory,
+  type HistorySummary,
+} from '../io/history.ts';
+import type {
+  ComputeStatus,
+  EditLogEntry,
+  SimEventRecord,
+  SimulationProcessSettings,
+  WorkerCommand,
+  WorkerEvent,
+} from '../worker/protocol.ts';
+import PlaybackBar, { EVENT_LABELS } from './PlaybackBar.tsx';
 import {
   createGlobe,
   ELEVATION_COLOR_LEGEND,
@@ -33,25 +50,10 @@ import {
   type MapProjection,
 } from '../render/map2d.ts';
 
-interface ProcessSettings {
-  // M5: force-balance motion and discrete events. Initial
-  // values come from SIMULATION_PROCESS_DEFAULTS.
-  motionAlpha: number;
-  motionRelaxationTauMyr: number;
-  seaLevelMode: 'fixed' | 'keepLandFraction';
-  eventCollisionLockEnabled: boolean;
-  eventSlabBreakoffEnabled: boolean;
-  eventSmallPlateMergeEnabled: boolean;
-  eventSubductionInitiationEnabled: boolean;
-  eventContinentalRiftEnabled: boolean;
-  volcanoEnabled: boolean;
-  erosionEnabled: boolean;
-  erosionCoefficientK: number;
-  hotspotCount: number;
-  // Seed for hotspot placement; regenerating hotspots changes
-  // this without touching the world seed.
-  hotspotSeed: number;
-}
+// Process settings are owned by the worker once a run is
+// initialised; the UI keeps the values for the next generation
+// and sends edits for subsequently computed steps.
+type ProcessSettings = SimulationProcessSettings;
 
 interface GenerationRequest {
   generation: number;
@@ -59,16 +61,23 @@ interface GenerationRequest {
   seed: number;
   config: InitialGenerationConfig;
   process: ProcessSettings;
+  durationMyr: number;
+  frameMemoryBudgetBytes: number;
 }
 
 interface WorldState {
   grid: SphereGrid;
-  initial: GeneratedInitialState;
-  sim: SimState;
-  // Adapter sharing the simulation's field arrays, so the existing
-  // renderers re-read current values on updateState.
-  display: GeneratedInitialState;
+  // Preallocated buffers decoded from retained frames; the
+  // main thread holds no calculation state (spec 7.4).
+  display: DisplayBuffers;
+  frameStore: FrameStore;
   seed: number;
+  subdivision: number;
+  durationMyr: number;
+  totalSteps: number;
+  dtMyr: number;
+  frameIntervalSteps: number;
+  plateCapacity: number;
 }
 
 type SettingsTab = 'crust' | 'plates' | 'motion';
@@ -116,6 +125,8 @@ function makeRequest(
   plates: InitialGenerationConfig['initial']['plates'],
   motion: InitialGenerationConfig['initial']['motion'],
   process: ProcessSettings,
+  durationMyr: number,
+  frameMemoryBudgetBytes: number,
 ): GenerationRequest {
   return {
     generation,
@@ -126,8 +137,42 @@ function makeRequest(
       initial: { crust, plates, motion },
     },
     process,
+    durationMyr,
+    frameMemoryBudgetBytes,
   };
 }
+
+function defaultProcessSettings(): ProcessSettings {
+  return {
+    motionAlpha: SIMULATION_PROCESS_DEFAULTS.motionAlpha,
+    motionRelaxationTauMyr: SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
+    seaLevelMode: SIMULATION_PROCESS_DEFAULTS.seaLevelMode,
+    eventCollisionLockEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
+    eventSlabBreakoffEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSlabBreakoffEnabled,
+    eventSmallPlateMergeEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSmallPlateMergeEnabled,
+    eventSubductionInitiationEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventSubductionInitiationEnabled,
+    eventContinentalRiftEnabled:
+      SIMULATION_PROCESS_DEFAULTS.eventContinentalRiftEnabled,
+    volcanoEnabled: SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
+    erosionEnabled: SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
+    erosionCoefficientK: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
+    hotspotCount: SIMULATION_PROCESS_DEFAULTS.hotspotCount,
+    hotspotSeed: 1,
+  };
+}
+
+// Layers a retained frame can show (spec 7.2). Thickness, age,
+// volcanic body and sediment are not retained per frame.
+const FRAME_LAYERS: readonly DisplayLayer[] = [
+  'elevation',
+  'plateId',
+  'crustType',
+  'boundaryType',
+];
 
 interface SliderProps {
   label: string;
@@ -220,6 +265,51 @@ export default function App() {
   const globeRef = useRef<Globe | null>(null);
   const mapRef = useRef<Map2D | null>(null);
   const gridCacheRef = useRef(new Map<number, SphereGrid>());
+  const workerRef = useRef<Worker | null>(null);
+  const requestIdRef = useRef(0);
+  const frameBudgetRef = useRef<number>(
+    PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
+  );
+  const worldRef = useRef<WorldState | null>(null);
+  const viewModeRef = useRef<ViewMode>('3d');
+  const positionRef = useRef(0);
+  const playingRef = useRef(false);
+  const directionRef = useRef<1 | -1>(1);
+  const speedRef = useRef(1);
+  const loopRef = useRef(false);
+  const computedFrameTimeRef = useRef(0);
+  const computeStatusRef = useRef<ComputeStatus | 'initialising'>(
+    'initialising',
+  );
+  const lastDisplayedRef = useRef<{ step: number; alpha: number } | null>(null);
+  // Stage C history state: edit/event logs and history
+  // metadata. The main thread retains no checkpoint copies
+  // (M6-C finishing memory cap): the worker exports a
+  // thinned series on demand for branch/save, and inactive
+  // branches live in IndexedDB with only summaries in
+  // memory, so retained history memory is the active frames
+  // plus the worker checkpoint series for any branch count.
+  const checkpointBytesRef = useRef(0);
+  const pendingExportRef = useRef<{
+    resolve: (checkpoints: { step: number; buffer: ArrayBuffer }[]) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
+  const editLogRef = useRef<EditLogEntry[]>([]);
+  const eventsRef = useRef<SimEventRecord[]>([]);
+  const historyMetaRef = useRef<{
+    id: string;
+    name: string;
+    initialConfig: InitialGenerationConfig;
+    initialProcess: SimulationProcessSettings;
+    frameBudgetBytes: number;
+    checkpointBudgetBytes: number;
+  } | null>(null);
+  const pendingLoadRef = useRef<HistorySnapshot | null>(null);
+  const branchCounterRef = useRef(1);
+  // Recomputed frame at an unsaved step (worker seek),
+  // displayed until playback moves away from that step.
+  const transientFrameRef = useRef<PlaybackFrame | null>(null);
+  const completedStepsRef = useRef(0);
   const [tab, setTab] = useState<SettingsTab>('crust');
   const [viewMode, setViewMode] = useState<ViewMode>('3d');
   const [subdivision, setSubdivision] = useState<number>(
@@ -273,6 +363,13 @@ export default function App() {
   const [centerLongitude, setCenterLongitude] = useState(0);
   const [selectedCell, setSelectedCell] = useState<number | null>(null);
   const [world, setWorld] = useState<WorldState | null>(null);
+  const [durationMyr, setDurationMyr] = useState<number>(
+    SIMULATION_DEFAULTS.durationMyr,
+  );
+  const [frameBudgetMb, setFrameBudgetMb] = useState<number>(
+    PLAYBACK_DEFAULTS.frameMemoryBudgetBytes /
+      PLAYBACK_DEFAULTS.bytesPerMegabyte,
+  );
   const [request, setRequest] = useState<GenerationRequest>(() =>
     makeRequest(
       0,
@@ -281,27 +378,9 @@ export default function App() {
       INITIAL_CONFIG.initial.crust,
       INITIAL_CONFIG.initial.plates,
       INITIAL_CONFIG.initial.motion,
-      {
-        motionAlpha: SIMULATION_PROCESS_DEFAULTS.motionAlpha,
-        motionRelaxationTauMyr:
-          SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
-        seaLevelMode: SIMULATION_PROCESS_DEFAULTS.seaLevelMode,
-        eventCollisionLockEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
-        eventSlabBreakoffEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventSlabBreakoffEnabled,
-        eventSmallPlateMergeEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventSmallPlateMergeEnabled,
-        eventSubductionInitiationEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventSubductionInitiationEnabled,
-        eventContinentalRiftEnabled:
-          SIMULATION_PROCESS_DEFAULTS.eventContinentalRiftEnabled,
-        volcanoEnabled: SIMULATION_PROCESS_DEFAULTS.volcanoEnabled,
-        erosionEnabled: SIMULATION_PROCESS_DEFAULTS.erosionEnabled,
-        erosionCoefficientK: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
-        hotspotCount: SIMULATION_PROCESS_DEFAULTS.hotspotCount,
-        hotspotSeed: 1,
-      },
+      defaultProcessSettings(),
+      SIMULATION_DEFAULTS.durationMyr,
+      PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
     ),
   );
   const [motionAlpha, setMotionAlpha] = useState<number>(
@@ -313,7 +392,13 @@ export default function App() {
   const [seaLevelMode, setSeaLevelMode] = useState<
     'fixed' | 'keepLandFraction'
   >(SIMULATION_PROCESS_DEFAULTS.seaLevelMode);
-  const [eventToggles, setEventToggles] = useState({
+  const [eventToggles, setEventToggles] = useState<{
+    eventCollisionLockEnabled: boolean;
+    eventSlabBreakoffEnabled: boolean;
+    eventSmallPlateMergeEnabled: boolean;
+    eventSubductionInitiationEnabled: boolean;
+    eventContinentalRiftEnabled: boolean;
+  }>({
     eventCollisionLockEnabled:
       SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
     eventSlabBreakoffEnabled:
@@ -339,11 +424,37 @@ export default function App() {
   );
   const [hotspotSeed, setHotspotSeed] = useState(1);
   const [fps, setFps] = useState<number | null>(null);
-  const [simStep, setSimStep] = useState(0);
-  const [simTimeMyr, setSimTimeMyr] = useState(0);
-  const [isRunning, setIsRunning] = useState(false);
+  const [playbackPositionMyr, setPlaybackPositionMyr] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [direction, setDirection] = useState<1 | -1>(1);
+  const [speed, setSpeed] = useState(1);
+  const [loop, setLoop] = useState(false);
+  const [waitingForCompute, setWaitingForCompute] = useState(false);
+  const [computeStatus, setComputeStatus] = useState<
+    ComputeStatus | 'initialising'
+  >('initialising');
+  const [completedSteps, setCompletedSteps] = useState(0);
+  const [computedTimeMyr, setComputedTimeMyr] = useState(0);
+  const [frameIntervalSteps, setFrameIntervalSteps] = useState(1);
+  const [frameBytes, setFrameBytes] = useState(0);
+  const [checkpointIntervalSteps, setCheckpointIntervalSteps] =
+    useState<number>(PLAYBACK_DEFAULTS.checkpointIntervalSteps);
+  const [checkpointCount, setCheckpointCount] = useState(0);
+  const [checkpointBytes, setCheckpointBytes] = useState(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [events, setEvents] = useState<SimEventRecord[]>([]);
+  const [editLogCount, setEditLogCount] = useState(0);
+  const [seekProgress, setSeekProgress] = useState<{
+    recomputedSteps: number;
+    totalSteps: number;
+  } | null>(null);
+  const [branches, setBranches] = useState<HistorySummary[]>([]);
+  const [activeHistoryName, setActiveHistoryName] = useState('履歴1');
+  const [savedHistories, setSavedHistories] = useState<HistorySummary[]>([]);
+  const [storageMessage, setStorageMessage] = useState<string | null>(null);
+  const [omegaPlateId, setOmegaPlateId] = useState(0);
+  const [omegaFactor, setOmegaFactor] = useState(0.5);
 
   const parsedSeed = Number(seedText);
   const seedIsValid =
@@ -351,86 +462,332 @@ export default function App() {
     Number.isInteger(parsedSeed) &&
     parsedSeed >= 0 &&
     parsedSeed <= 0xffff_ffff;
+  const durationIsValid =
+    Number.isFinite(durationMyr) &&
+    durationMyr >= PARAMETER_RANGES.durationMyr.min &&
+    durationMyr <= PARAMETER_RANGES.durationMyr.max;
+  const frameBudgetIsValid =
+    Number.isFinite(frameBudgetMb) &&
+    frameBudgetMb >= PARAMETER_RANGES.frameMemoryBudgetMb.min &&
+    frameBudgetMb <= PARAMETER_RANGES.frameMemoryBudgetMb.max;
 
   const onSelectCell = useCallback((cell: number) => {
     setSelectedCell(cell);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    try {
-      setIsGenerating(true);
-      setError(null);
-      let grid = gridCacheRef.current.get(request.subdivision);
-      if (grid === undefined) {
-        grid = createSphereGrid(request.subdivision);
-        gridCacheRef.current.set(request.subdivision, grid);
+  const sendCommand = useCallback((command: WorkerCommand): void => {
+    workerRef.current?.postMessage(command);
+  }, []);
+
+  // Decodes the retained frame at a playback position into the
+  // display buffers and updates only the visible renderer.
+  // Elevation interpolates toward the next frame; plate, crust,
+  // boundary and sea level stay with the base frame (7.2).
+  const displayAt = useCallback((positionMyr: number, force = false): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const transient = transientFrameRef.current;
+    if (
+      transient !== null &&
+      Math.round(positionMyr / currentWorld.dtMyr) === transient.step
+    ) {
+      const last = lastDisplayedRef.current;
+      if (!force && last !== null && last.step === transient.step) return;
+      decodeFrame(transient, null, 0, currentWorld.display);
+      lastDisplayedRef.current = { step: transient.step, alpha: 0 };
+      if (viewModeRef.current === '3d') {
+        globeRef.current?.updateState(currentWorld.display);
+      } else {
+        mapRef.current?.updateState(currentWorld.display);
       }
-      const initial = generateInitialState(grid, request.config, request.seed);
-      const sim = createSimState(
-        initial,
-        grid,
-        {
-          motionAlpha: request.process.motionAlpha,
-          seaLevelMode: request.process.seaLevelMode,
-          motionRelaxationTauMyr: request.process.motionRelaxationTauMyr,
-          eventCollisionLockEnabled: request.process.eventCollisionLockEnabled,
-          eventSlabBreakoffEnabled: request.process.eventSlabBreakoffEnabled,
-          eventSmallPlateMergeEnabled:
-            request.process.eventSmallPlateMergeEnabled,
-          eventSubductionInitiationEnabled:
-            request.process.eventSubductionInitiationEnabled,
-          eventContinentalRiftEnabled:
-            request.process.eventContinentalRiftEnabled,
-          volcanoEnabled: request.process.volcanoEnabled,
-          erosionEnabled: request.process.erosionEnabled,
-          erosionCoefficientK: request.process.erosionCoefficientK,
-          hotspotCount: request.process.hotspotCount,
-        },
-        request.seed,
-      );
-      if (request.process.hotspotSeed !== request.seed) {
-        initializeHotspots(sim, request.process.hotspotSeed);
+      return;
+    }
+    const store = currentWorld.frameStore;
+    const index = store.indexAtOrBefore(positionMyr);
+    if (index < 0) return;
+    const frame = store.frameAt(index)!;
+    const nextFrame = store.frameAt(index + 1);
+    const alpha =
+      nextFrame !== null && nextFrame.timeMyr > frame.timeMyr
+        ? Math.min(
+            1,
+            Math.max(
+              0,
+              (positionMyr - frame.timeMyr) /
+                (nextFrame.timeMyr - frame.timeMyr),
+            ),
+          )
+        : 0;
+    const last = lastDisplayedRef.current;
+    if (
+      !force &&
+      last !== null &&
+      last.step === frame.step &&
+      Math.abs(last.alpha - alpha) < 1e-4
+    ) {
+      return;
+    }
+    const sameBaseFrame = last !== null && last.step === frame.step;
+    decodeFrame(frame, nextFrame, alpha, currentWorld.display);
+    lastDisplayedRef.current = { step: frame.step, alpha };
+    if (viewModeRef.current === '3d') {
+      if (sameBaseFrame && !force) {
+        // Only interpolated elevation changed; arrows and
+        // boundary colours belong to the base frame.
+        globeRef.current?.updateElevation(currentWorld.display.elevationM);
+      } else {
+        globeRef.current?.updateState(currentWorld.display);
       }
-      computeForces(sim);
-      const display: GeneratedInitialState = {
-        crustType: sim.fields.crustType,
-        thickness: sim.fields.thickness,
-        age: sim.fields.age,
-        plateId: sim.fields.plateId,
-        plateCount: sim.plates.count,
-        seedPositions: initial.seedPositions,
-        targetFractions: initial.targetFractions,
-        omega0: sim.plates.omega,
-        elevationM: sim.fields.elevation,
-        boundaryType: sim.fields.boundaryType,
-        volcanic: sim.fields.volcanic,
-        sediment: sim.fields.sediment,
-        hotspots: sim.hotspots,
-        plateActive: sim.plates.active,
-        plateForceByType: sim.work.plateForceByType,
-        seaLevelM: sim.seaLevelM,
-      };
-      if (active) {
-        setIsRunning(false);
-        setSimStep(sim.step);
-        setSimTimeMyr(sim.timeMyr);
-        setWorld({ grid, initial, sim, display, seed: request.seed });
-        setSelectedCell((current) =>
-          current !== null && current < grid.cellCount ? current : null,
-        );
-        setIsGenerating(false);
-      }
-    } catch (caught) {
-      if (active) {
+    } else {
+      mapRef.current?.updateState(currentWorld.display);
+    }
+  }, []);
+
+  const handleWorkerEvent = useCallback(
+    (event: WorkerEvent): void => {
+      if (event.requestId !== requestIdRef.current) return;
+      try {
+        if (event.type === 'ready') {
+          const { metadata, frame } = event;
+          let grid = gridCacheRef.current.get(metadata.subdivision);
+          if (grid === undefined) {
+            grid = createSphereGrid(metadata.subdivision);
+            gridCacheRef.current.set(metadata.subdivision, grid);
+          }
+          const frameStore = new FrameStore(frameBudgetRef.current);
+          frameStore.clear(metadata.frameIntervalSteps);
+          frameStore.add(frame);
+          const display = createDisplayBuffers(
+            metadata.cellCount,
+            metadata.plateCapacity,
+            metadata.hotspots,
+          );
+          decodeFrame(frame, null, 0, display);
+          const nextWorld: WorldState = {
+            grid,
+            display,
+            frameStore,
+            seed: metadata.seed,
+            subdivision: metadata.subdivision,
+            durationMyr: metadata.durationMyr,
+            totalSteps: metadata.totalSteps,
+            dtMyr: metadata.dtMyr,
+            frameIntervalSteps: metadata.frameIntervalSteps,
+            plateCapacity: metadata.plateCapacity,
+          };
+          worldRef.current = nextWorld;
+          transientFrameRef.current = null;
+          checkpointBytesRef.current = 0;
+          if (pendingLoadRef.current === null) {
+            editLogRef.current = [];
+            eventsRef.current = [];
+            setEvents([]);
+            setEditLogCount(0);
+          }
+          completedStepsRef.current = frame.step;
+          positionRef.current = frame.timeMyr;
+          computedFrameTimeRef.current = frame.timeMyr;
+          lastDisplayedRef.current = { step: frame.step, alpha: 0 };
+          setWorld(nextWorld);
+          setPlaybackPositionMyr(frame.timeMyr);
+          setComputedTimeMyr(frame.timeMyr);
+          setFrameIntervalSteps(metadata.frameIntervalSteps);
+          setCheckpointIntervalSteps(metadata.checkpointIntervalSteps);
+          setCheckpointCount(0);
+          setCheckpointBytes(0);
+          setFrameBytes(frameStore.byteLength);
+          setSelectedCell((current) =>
+            current !== null && current < grid.cellCount ? current : null,
+          );
+          setIsGenerating(false);
+          if (pendingLoadRef.current !== null) {
+            const snapshot = pendingLoadRef.current;
+            pendingLoadRef.current = null;
+            applySnapshotRef.current(snapshot);
+          }
+        } else if (event.type === 'frameReady') {
+          const currentWorld = worldRef.current;
+          if (currentWorld === null) return;
+          const result = currentWorld.frameStore.add(event.frame);
+          computedFrameTimeRef.current = Math.max(
+            computedFrameTimeRef.current,
+            event.frame.timeMyr,
+          );
+          setComputedTimeMyr(computedFrameTimeRef.current);
+          setCompletedSteps((current) => Math.max(current, event.frame.step));
+          setFrameBytes(currentWorld.frameStore.byteLength);
+          if (result.thinned) {
+            setFrameIntervalSteps(result.suggestedIntervalSteps);
+            sendCommand({
+              type: 'edit',
+              requestId: requestIdRef.current,
+              edit: {
+                kind: 'frameInterval',
+                intervalSteps: result.suggestedIntervalSteps,
+              },
+            });
+          }
+        } else if (event.type === 'seekFrame') {
+          setSeekProgress(null);
+          transientFrameRef.current = event.frame;
+          positionRef.current = event.frame.timeMyr;
+          setPlaybackPositionMyr(event.frame.timeMyr);
+          setWaitingForCompute(false);
+          displayAt(event.frame.timeMyr, true);
+        } else if (event.type === 'seekProgress') {
+          setSeekProgress({
+            recomputedSteps: event.recomputedSteps,
+            totalSteps: event.totalRecomputeSteps,
+          });
+        } else if (event.type === 'seekCancelled') {
+          setSeekProgress(null);
+        } else if (event.type === 'editApplied') {
+          editLogRef.current = [...editLogRef.current, event.entry];
+          setEditLogCount(editLogRef.current.length);
+        } else if (event.type === 'eventLog') {
+          eventsRef.current = event.reset
+            ? event.events
+            : [...eventsRef.current, ...event.events];
+          setEvents(eventsRef.current);
+        } else if (event.type === 'historyReplaced') {
+          const currentWorld = worldRef.current;
+          setSeekProgress(null);
+          completedStepsRef.current = event.completedSteps;
+          setCompletedSteps(event.completedSteps);
+          computeStatusRef.current =
+            event.completedSteps >= event.metadata.totalSteps
+              ? 'complete'
+              : 'paused';
+          setComputeStatus(computeStatusRef.current);
+          if (event.reason === 'resume' && currentWorld !== null) {
+            currentWorld.frameStore.truncateAfter(event.completedSteps);
+            currentWorld.frameStore.add(event.frame);
+            // Edit-log entries after the resume step stay as
+            // unapplied future and replay on recompute.
+            setEditLogCount(editLogRef.current.length);
+            computedFrameTimeRef.current = event.frame.timeMyr;
+            setComputedTimeMyr(event.frame.timeMyr);
+            setFrameBytes(currentWorld.frameStore.byteLength);
+            positionRef.current = event.frame.timeMyr;
+            setPlaybackPositionMyr(event.frame.timeMyr);
+            transientFrameRef.current = null;
+            displayAt(event.frame.timeMyr, true);
+          }
+        } else if (event.type === 'checkpointReady') {
+          checkpointBytesRef.current = event.retainedBytes;
+          setCheckpointIntervalSteps(event.intervalSteps);
+          setCheckpointCount(event.retainedCount);
+          setCheckpointBytes(event.retainedBytes);
+        } else if (event.type === 'checkpointsExported') {
+          checkpointBytesRef.current = event.retainedBytes;
+          setCheckpointCount(event.retainedCount);
+          setCheckpointBytes(event.retainedBytes);
+          pendingExportRef.current?.resolve(event.checkpoints);
+          pendingExportRef.current = null;
+        } else if (event.type === 'progress') {
+          computeStatusRef.current = event.status;
+          setComputeStatus(event.status);
+          completedStepsRef.current = event.completedSteps;
+          setCompletedSteps(event.completedSteps);
+        } else if (event.type === 'metadata') {
+          const currentWorld = worldRef.current;
+          if (currentWorld !== null) {
+            currentWorld.display.hotspots = event.hotspots;
+            currentWorld.frameIntervalSteps = event.frameIntervalSteps;
+            setFrameIntervalSteps(event.frameIntervalSteps);
+            setCheckpointIntervalSteps(event.checkpointIntervalSteps);
+            displayAt(positionRef.current, true);
+          }
+        } else if (event.type === 'error') {
+          pendingExportRef.current?.reject(new Error(event.message));
+          pendingExportRef.current = null;
+          setSeekProgress(null);
+          setError(event.message);
+          setIsGenerating(false);
+          playingRef.current = false;
+          setIsPlaying(false);
+        }
+      } catch (caught) {
         setError(caught instanceof Error ? caught.message : String(caught));
         setIsGenerating(false);
       }
+    },
+    [displayAt, sendCommand],
+  );
+
+  const applySnapshotRef = useRef<(snapshot: HistorySnapshot) => void>(
+    () => {},
+  );
+
+  const ensureWorker = useCallback((): Worker => {
+    if (workerRef.current === null) {
+      const worker = new Worker(
+        new URL('../worker/simulation.worker.ts', import.meta.url),
+        { type: 'module' },
+      );
+      worker.onmessage = (message: MessageEvent<WorkerEvent>) => {
+        handleWorkerEvent(message.data);
+      };
+      worker.onerror = (workerError) => {
+        setError(workerError.message || 'Worker error');
+        setIsGenerating(false);
+      };
+      workerRef.current = worker;
     }
-    return () => {
-      active = false;
-    };
-  }, [request]);
+    return workerRef.current;
+  }, [handleWorkerEvent]);
+
+  // Initial generation and simulation state live in the worker;
+  // this only sends the configuration (spec 7.4/10.4).
+  useEffect(() => {
+    const requestId = request.generation + 1;
+    requestIdRef.current = requestId;
+    frameBudgetRef.current = request.frameMemoryBudgetBytes;
+    setIsGenerating(true);
+    setError(null);
+    playingRef.current = false;
+    setIsPlaying(false);
+    setWaitingForCompute(false);
+    computeStatusRef.current = 'initialising';
+    setComputeStatus('initialising');
+    setCompletedSteps(0);
+    setComputedTimeMyr(0);
+    computedFrameTimeRef.current = 0;
+    positionRef.current = 0;
+    setPlaybackPositionMyr(0);
+    setFrameBytes(0);
+    if (pendingLoadRef.current === null) {
+      historyMetaRef.current = {
+        id: `history-${request.generation}`,
+        name: `履歴${request.generation + 1}`,
+        initialConfig: request.config,
+        initialProcess: request.process,
+        frameBudgetBytes: request.frameMemoryBudgetBytes,
+        checkpointBudgetBytes: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      };
+    }
+    const worker = ensureWorker();
+    worker.postMessage({
+      type: 'init',
+      requestId,
+      seed: request.seed,
+      subdivision: request.subdivision,
+      initialConfig: request.config,
+      process: request.process,
+      durationMyr: request.durationMyr,
+      frameMemoryBudgetBytes: request.frameMemoryBudgetBytes,
+      checkpointMemoryBudgetBytes:
+        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+    } satisfies WorkerCommand);
+  }, [request, ensureWorker]);
+
+  useEffect(
+    () => () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (world === null || globeContainerRef.current === null) {
@@ -499,8 +856,10 @@ export default function App() {
   }, [world, viewMode]);
 
   useEffect(() => {
+    viewModeRef.current = viewMode;
     globeRef.current?.setVisible(viewMode === '3d');
-  }, [viewMode]);
+    displayAt(positionRef.current, true);
+  }, [viewMode, displayAt]);
   useEffect(() => {
     globeRef.current?.setExaggeration(exaggeration);
   }, [exaggeration]);
@@ -523,35 +882,185 @@ export default function App() {
     mapRef.current?.setSelectedCell(selectedCell);
   }, [selectedCell]);
 
-  const stepOnce = useCallback((): void => {
-    if (world === null) return;
-    try {
-      stepSimulation(world.sim);
-      world.display.plateCount = world.sim.plates.count;
-      world.display.seaLevelM = world.sim.seaLevelM;
-      globeRef.current?.updateState(world.display);
-      mapRef.current?.updateState(world.display);
-      setSimStep(world.sim.step);
-      setSimTimeMyr(world.sim.timeMyr);
-    } catch (caught) {
-      setIsRunning(false);
-      setError(caught instanceof Error ? caught.message : String(caught));
-    }
-  }, [world]);
+  const seekTo = useCallback(
+    (timeMyr: number): void => {
+      const clamped = Math.min(
+        computedFrameTimeRef.current,
+        Math.max(0, timeMyr),
+      );
+      positionRef.current = clamped;
+      setPlaybackPositionMyr(clamped);
+      setWaitingForCompute(false);
+      displayAt(clamped, true);
+    },
+    [displayAt],
+  );
 
-  // Provisional continuous execution (playback proper is M6): one
-  // step per timer tick on the main thread.
-  useEffect(() => {
-    if (!isRunning || world === null) {
+  const startCompute = useCallback((): void => {
+    if (worldRef.current === null) return;
+    if (
+      computeStatusRef.current === 'running' ||
+      computeStatusRef.current === 'complete' ||
+      computeStatusRef.current === 'initialising'
+    ) {
       return;
     }
-    const timer = window.setTimeout(stepOnce, 30);
-    return () => window.clearTimeout(timer);
-  }, [isRunning, world, simStep, stepOnce]);
+    sendCommand({ type: 'run', requestId: requestIdRef.current });
+  }, [sendCommand]);
+
+  const handlePlayPause = useCallback((): void => {
+    if (worldRef.current === null) return;
+    if (playingRef.current) {
+      playingRef.current = false;
+      setIsPlaying(false);
+      setWaitingForCompute(false);
+      return;
+    }
+    if (directionRef.current > 0) {
+      // Compute while playing (spec 7.4): playback waits at
+      // the computed tip until new frames arrive.
+      if (
+        computeStatusRef.current === 'complete' &&
+        positionRef.current >= computedFrameTimeRef.current
+      ) {
+        seekTo(0);
+      }
+      startCompute();
+    } else if (positionRef.current <= 0) {
+      seekTo(computedFrameTimeRef.current);
+    }
+    playingRef.current = true;
+    setIsPlaying(true);
+  }, [seekTo, startCompute]);
+
+  const handleDirectionChange = useCallback((next: 1 | -1): void => {
+    directionRef.current = next;
+    setDirection(next);
+  }, []);
+
+  const handleSpeedChange = useCallback((next: number): void => {
+    const clamped = clampPlaybackSpeed(next);
+    speedRef.current = clamped;
+    setSpeed(clamped);
+  }, []);
+
+  const handleLoopChange = useCallback((next: boolean): void => {
+    loopRef.current = next;
+    setLoop(next);
+  }, []);
+
+  // 1-step stepping (spec 7.5): a retained frame is shown
+  // directly; an unsaved step is recomputed in the worker
+  // from the nearest checkpoint and shown as a transient
+  // frame. Stepping past the computed tip is rejected by
+  // the worker with an error message.
+  const handleStepStep = useCallback(
+    (stepDirection: 1 | -1): void => {
+      const currentWorld = worldRef.current;
+      if (currentWorld === null) return;
+      playingRef.current = false;
+      setIsPlaying(false);
+      const currentStep = Math.round(positionRef.current / currentWorld.dtMyr);
+      const targetStep = Math.min(
+        currentWorld.totalSteps,
+        Math.max(0, currentStep + stepDirection),
+      );
+      const store = currentWorld.frameStore;
+      const index = store.indexAtOrBefore(targetStep * currentWorld.dtMyr);
+      const retained = index >= 0 ? store.frameAt(index) : null;
+      if (retained !== null && retained.step === targetStep) {
+        seekTo(retained.timeMyr);
+        return;
+      }
+      sendCommand({
+        type: 'seek',
+        requestId: requestIdRef.current,
+        timeMyr: targetStep * currentWorld.dtMyr,
+      });
+    },
+    [seekTo, sendCommand],
+  );
+
+  const handleFrameStep = useCallback(
+    (stepDirection: 1 | -1): void => {
+      const currentWorld = worldRef.current;
+      if (currentWorld === null) return;
+      playingRef.current = false;
+      setIsPlaying(false);
+      const target = currentWorld.frameStore.adjacentFrameTime(
+        positionRef.current,
+        stepDirection,
+      );
+      if (target !== null) {
+        seekTo(target);
+      } else if (stepDirection > 0) {
+        seekTo(computedFrameTimeRef.current);
+      } else {
+        seekTo(0);
+      }
+    },
+    [seekTo],
+  );
+
+  // Playback clock: position advances by real elapsed time;
+  // display updates are thinned to about 30 fps so high speeds
+  // skip intermediate frames instead of queueing renders
+  // (spec 7.5).
+  useEffect(() => {
+    if (!isPlaying || world === null) return;
+    let animationFrame = 0;
+    let lastTimestamp: number | null = null;
+    let lastDisplayTimestamp = 0;
+    let lastPositionStateTimestamp = 0;
+    const tick = (timestamp: number): void => {
+      if (!playingRef.current) return;
+      const elapsedSeconds =
+        lastTimestamp === null ? 0 : (timestamp - lastTimestamp) / 1000;
+      lastTimestamp = timestamp;
+      const result = advancePlayback({
+        positionMyr: positionRef.current,
+        elapsedSeconds,
+        speed: speedRef.current,
+        direction: directionRef.current,
+        computedTimeMyr: computedFrameTimeRef.current,
+        durationMyr: world.durationMyr,
+        loop: loopRef.current,
+        computeComplete: computeStatusRef.current === 'complete',
+      });
+      positionRef.current = result.positionMyr;
+      setWaitingForCompute(result.waitingForCompute);
+      const displayIntervalMs =
+        1000 / PLAYBACK_DEFAULTS.maxDisplayUpdatesPerSecond;
+      if (
+        timestamp - lastDisplayTimestamp >= displayIntervalMs ||
+        result.ended
+      ) {
+        lastDisplayTimestamp = timestamp;
+        displayAt(result.positionMyr);
+      }
+      if (timestamp - lastPositionStateTimestamp >= 100 || result.ended) {
+        lastPositionStateTimestamp = timestamp;
+        setPlaybackPositionMyr(result.positionMyr);
+      }
+      if (
+        result.ended ||
+        (result.waitingForCompute && computeStatusRef.current !== 'running')
+      ) {
+        playingRef.current = false;
+        setIsPlaying(false);
+        setPlaybackPositionMyr(result.positionMyr);
+        displayAt(result.positionMyr, true);
+        return;
+      }
+      animationFrame = window.requestAnimationFrame(tick);
+    };
+    animationFrame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [isPlaying, world, displayAt]);
 
   const handleGenerate = (): void => {
-    if (!seedIsValid || isGenerating) return;
-    setIsRunning(false);
+    if (!seedIsValid || !durationIsValid || !frameBudgetIsValid || isGenerating)
+      return;
     const nextSeed = parsedSeed;
     setRequest(
       makeRequest(
@@ -584,6 +1093,8 @@ export default function App() {
           hotspotCount,
           hotspotSeed,
         },
+        durationMyr,
+        Math.round(frameBudgetMb * PLAYBACK_DEFAULTS.bytesPerMegabyte),
       ),
     );
   };
@@ -597,67 +1108,564 @@ export default function App() {
     setOverlays((current) => ({ ...current, [key]: value }));
   };
 
-  // M4 process settings apply to the running simulation
-  // immediately and are also carried into the next generation.
-  const refreshRenderers = (): void => {
-    if (world === null) return;
-    globeRef.current?.updateState(world.display);
-    mapRef.current?.updateState(world.display);
+  // Process settings are sent to the worker as edits and
+  // apply at the next step boundary to subsequently computed
+  // steps; retained frames are history and do not change.
+  // They are also carried into the next generation.
+  const currentProcessSettings = (
+    overrides: Partial<ProcessSettings> = {},
+  ): ProcessSettings => ({
+    motionAlpha,
+    motionRelaxationTauMyr: motionTau,
+    seaLevelMode,
+    ...eventToggles,
+    volcanoEnabled,
+    erosionEnabled,
+    erosionCoefficientK,
+    hotspotCount,
+    hotspotSeed,
+    ...overrides,
+  });
+  const sendProcessEdit = (settings: ProcessSettings): void => {
+    if (
+      worldRef.current === null ||
+      computeStatusRef.current === 'initialising'
+    ) {
+      return;
+    }
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      edit: { kind: 'process', settings },
+    });
   };
   const handleVolcanoEnabled = (value: boolean): void => {
     setVolcanoEnabled(value);
-    if (world !== null) world.sim.config.volcanoEnabled = value;
+    sendProcessEdit(currentProcessSettings({ volcanoEnabled: value }));
   };
   const handleMotionAlpha = (value: number): void => {
     setMotionAlpha(value);
-    if (world !== null) world.sim.config.motionAlpha = value;
+    sendProcessEdit(currentProcessSettings({ motionAlpha: value }));
   };
   const handleMotionTau = (value: number): void => {
     setMotionTau(value);
-    if (world !== null) world.sim.config.motionRelaxationTauMyr = value;
+    sendProcessEdit(currentProcessSettings({ motionRelaxationTauMyr: value }));
   };
   const handleSeaLevelMode = (value: 'fixed' | 'keepLandFraction'): void => {
     setSeaLevelMode(value);
-    if (world !== null) {
-      world.sim.config.seaLevelMode = value;
-      if (value === 'fixed') world.sim.seaLevelM = world.sim.config.seaLevelM;
-      world.display.seaLevelM = world.sim.seaLevelM;
-      refreshRenderers();
-    }
+    sendProcessEdit(currentProcessSettings({ seaLevelMode: value }));
   };
   const handleEventToggle = (
     key: keyof typeof eventToggles,
     value: boolean,
   ): void => {
     setEventToggles((current) => ({ ...current, [key]: value }));
-    if (world !== null) world.sim.config[key] = value;
+    sendProcessEdit(currentProcessSettings({ [key]: value }));
   };
   const handleErosionEnabled = (value: boolean): void => {
     setErosionEnabled(value);
-    if (world !== null) world.sim.config.erosionEnabled = value;
+    sendProcessEdit(currentProcessSettings({ erosionEnabled: value }));
   };
   const handleErosionCoefficientK = (value: number): void => {
     setErosionCoefficientK(value);
-    if (world !== null) world.sim.config.erosionCoefficientK = value;
+    sendProcessEdit(currentProcessSettings({ erosionCoefficientK: value }));
   };
   const handleHotspotCount = (value: number): void => {
     setHotspotCount(value);
-    if (world !== null) {
-      world.sim.config.hotspotCount = value;
-      world.sim.config.hotspots = null;
-      initializeHotspots(world.sim, hotspotSeed);
-      refreshRenderers();
-    }
+    sendProcessEdit(currentProcessSettings({ hotspotCount: value }));
   };
   const handleRegenerateHotspots = (): void => {
     const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
     setHotspotSeed(nextSeed);
-    if (world !== null) {
-      world.sim.config.hotspots = null;
-      initializeHotspots(world.sim, nextSeed);
-      refreshRenderers();
-    }
+    sendProcessEdit(currentProcessSettings({ hotspotSeed: nextSeed }));
   };
+
+  // ---- Stage C: histories, branches, persistence ----
+
+  const applyProcessToUi = (settings: ProcessSettings): void => {
+    setMotionAlpha(settings.motionAlpha);
+    setMotionTau(settings.motionRelaxationTauMyr);
+    setSeaLevelMode(settings.seaLevelMode);
+    setEventToggles({
+      eventCollisionLockEnabled: settings.eventCollisionLockEnabled,
+      eventSlabBreakoffEnabled: settings.eventSlabBreakoffEnabled,
+      eventSmallPlateMergeEnabled: settings.eventSmallPlateMergeEnabled,
+      eventSubductionInitiationEnabled:
+        settings.eventSubductionInitiationEnabled,
+      eventContinentalRiftEnabled: settings.eventContinentalRiftEnabled,
+    });
+    setVolcanoEnabled(settings.volcanoEnabled);
+    setErosionEnabled(settings.erosionEnabled);
+    setErosionCoefficientK(settings.erosionCoefficientK);
+    setHotspotCount(settings.hotspotCount);
+    setHotspotSeed(settings.hotspotSeed);
+  };
+
+  /** Requests the worker's checkpoint series, thinned so
+   * the transient copy plus retained frames/checkpoints
+   * stays within the history memory cap. */
+  const exportCheckpoints = (): Promise<
+    { step: number; buffer: ArrayBuffer }[]
+  > => {
+    const frameBytes = worldRef.current?.frameStore.byteLength ?? 0;
+    const headroom =
+      PLAYBACK_DEFAULTS.historyMemoryBudgetBytes -
+      frameBytes -
+      checkpointBytesRef.current;
+    const maxBytes = Math.max(
+      0,
+      Math.min(
+        PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes,
+        headroom,
+      ),
+    );
+    return new Promise((resolve, reject) => {
+      pendingExportRef.current = { resolve, reject };
+      sendCommand({
+        type: 'exportCheckpoints',
+        requestId: requestIdRef.current,
+        maxBytes,
+      });
+    });
+  };
+
+  const snapshotCurrent = (
+    id: string,
+    name: string,
+    kind: 'branch' | 'saved',
+    checkpoints: { step: number; buffer: ArrayBuffer }[],
+  ): HistorySnapshot | null => {
+    const currentWorld = worldRef.current;
+    const meta = historyMetaRef.current;
+    if (currentWorld === null || meta === null) return null;
+    return {
+      id,
+      name,
+      kind,
+      seed: currentWorld.seed,
+      subdivision: currentWorld.subdivision,
+      initialConfig: structuredClone(meta.initialConfig),
+      initialProcess: { ...meta.initialProcess },
+      process: currentProcessSettings(),
+      durationMyr: currentWorld.durationMyr,
+      totalSteps: currentWorld.totalSteps,
+      dtMyr: currentWorld.dtMyr,
+      frameIntervalSteps: currentWorld.frameIntervalSteps,
+      plateCapacity: currentWorld.plateCapacity,
+      frameBudgetBytes: meta.frameBudgetBytes,
+      checkpointBudgetBytes: meta.checkpointBudgetBytes,
+      completedSteps: completedStepsRef.current,
+      positionMyr: positionRef.current,
+      editLog: structuredClone(editLogRef.current),
+      events: structuredClone(eventsRef.current),
+      frames: currentWorld.frameStore.allFrames(),
+      checkpoints,
+    };
+  };
+
+  /** Exports checkpoints and builds a snapshot of the
+   * active history. The snapshot is transient: callers
+   * persist it to IndexedDB and release it. */
+  const snapshotCurrentAsync = async (
+    id: string,
+    name: string,
+    kind: 'branch' | 'saved',
+  ): Promise<HistorySnapshot | null> => {
+    const checkpoints = await exportCheckpoints();
+    return snapshotCurrent(id, name, kind, checkpoints);
+  };
+
+  const branchSummary = (
+    snapshot: HistorySnapshot,
+    byteLength: number,
+  ): HistorySummary => ({
+    id: snapshot.id,
+    name: snapshot.name,
+    kind: 'branch',
+    savedAt: Date.now(),
+    seed: snapshot.seed,
+    subdivision: snapshot.subdivision,
+    completedSteps: snapshot.completedSteps,
+    totalSteps: snapshot.totalSteps,
+    byteLength,
+  });
+
+  const applySnapshot = (snapshot: HistorySnapshot): void => {
+    let grid = gridCacheRef.current.get(snapshot.subdivision);
+    if (grid === undefined) {
+      grid = createSphereGrid(snapshot.subdivision);
+      gridCacheRef.current.set(snapshot.subdivision, grid);
+    }
+    const frameStore = new FrameStore(snapshot.frameBudgetBytes);
+    frameStore.clear(snapshot.frameIntervalSteps);
+    for (const frame of snapshot.frames) frameStore.add(frame);
+    const display = createDisplayBuffers(
+      grid.cellCount,
+      snapshot.plateCapacity,
+      {
+        count: 0,
+        position: new Float64Array(0),
+        strength: new Float64Array(0),
+      },
+    );
+    const nextWorld: WorldState = {
+      grid,
+      display,
+      frameStore,
+      seed: snapshot.seed,
+      subdivision: snapshot.subdivision,
+      durationMyr: snapshot.durationMyr,
+      totalSteps: snapshot.totalSteps,
+      dtMyr: snapshot.dtMyr,
+      frameIntervalSteps: snapshot.frameIntervalSteps,
+      plateCapacity: snapshot.plateCapacity,
+    };
+    worldRef.current = nextWorld;
+    frameBudgetRef.current = snapshot.frameBudgetBytes;
+    historyMetaRef.current = {
+      id: snapshot.id,
+      name: snapshot.name,
+      initialConfig: structuredClone(snapshot.initialConfig),
+      initialProcess: { ...snapshot.initialProcess },
+      frameBudgetBytes: snapshot.frameBudgetBytes,
+      checkpointBudgetBytes: snapshot.checkpointBudgetBytes,
+    };
+    checkpointBytesRef.current = snapshot.checkpoints.reduce(
+      (sum, checkpoint) => sum + checkpoint.buffer.byteLength,
+      0,
+    );
+    setCheckpointCount(snapshot.checkpoints.length);
+    setCheckpointBytes(checkpointBytesRef.current);
+    editLogRef.current = structuredClone(snapshot.editLog);
+    eventsRef.current = structuredClone(snapshot.events);
+    setEvents(eventsRef.current);
+    setEditLogCount(editLogRef.current.length);
+    setActiveHistoryName(snapshot.name);
+    applyProcessToUi(snapshot.process);
+    setSeedText(String(snapshot.seed));
+    setSubdivision(snapshot.subdivision);
+    setDurationMyr(snapshot.durationMyr);
+    completedStepsRef.current = snapshot.completedSteps;
+    setCompletedSteps(snapshot.completedSteps);
+    computedFrameTimeRef.current = snapshot.completedSteps * snapshot.dtMyr;
+    setComputedTimeMyr(computedFrameTimeRef.current);
+    positionRef.current = snapshot.positionMyr;
+    setPlaybackPositionMyr(snapshot.positionMyr);
+    transientFrameRef.current = null;
+    lastDisplayedRef.current = null;
+    playingRef.current = false;
+    setIsPlaying(false);
+    setWorld(nextWorld);
+    setFrameBytes(frameStore.byteLength);
+    setFrameIntervalSteps(snapshot.frameIntervalSteps);
+    displayAt(snapshot.positionMyr, true);
+    sendCommand({
+      type: 'loadHistory',
+      requestId: requestIdRef.current,
+      checkpoints: snapshot.checkpoints.map((checkpoint) =>
+        checkpoint.buffer.slice(0),
+      ),
+      editLog: structuredClone(snapshot.editLog),
+      targetStep: snapshot.completedSteps,
+      totalSteps: snapshot.totalSteps,
+      frameIntervalSteps: snapshot.frameIntervalSteps,
+      process: { ...snapshot.initialProcess },
+    });
+  };
+  applySnapshotRef.current = applySnapshot;
+
+  /** Restores a snapshot, re-initialising the worker first
+   * when the subdivision differs from the current run. */
+  const restoreSnapshot = (snapshot: HistorySnapshot): void => {
+    const currentWorld = worldRef.current;
+    if (
+      currentWorld !== null &&
+      currentWorld.subdivision === snapshot.subdivision
+    ) {
+      applySnapshot(snapshot);
+      return;
+    }
+    pendingLoadRef.current = snapshot;
+    setRequest(
+      makeRequest(
+        request.generation + 1,
+        snapshot.subdivision,
+        snapshot.seed,
+        snapshot.initialConfig.initial.crust,
+        snapshot.initialConfig.initial.plates,
+        snapshot.initialConfig.initial.motion,
+        snapshot.initialProcess,
+        snapshot.durationMyr,
+        snapshot.frameBudgetBytes,
+      ),
+    );
+  };
+
+  const handleResumeFromHere = (): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    if (
+      !window.confirm(
+        `${step} ステップより後の履歴（フレーム・チェックポイント・イベント）を破棄して、ここから再開します。編集ログは残り、再計算で再適用されます。よろしいですか？`,
+      )
+    ) {
+      return;
+    }
+    playingRef.current = false;
+    setIsPlaying(false);
+    sendCommand({
+      type: 'resumeFrom',
+      requestId: requestIdRef.current,
+      step,
+    });
+  };
+
+  // Inactive branches are parked in IndexedDB (thinned to
+  // the storage budgets); only summaries stay in memory.
+  // Persisting first means a quota failure aborts the
+  // branch/switch with the running state untouched.
+  const handleBranch = (): void => {
+    const currentWorld = worldRef.current;
+    const meta = historyMetaRef.current;
+    if (currentWorld === null || meta === null) return;
+    const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    sendCommand({ type: 'pause', requestId: requestIdRef.current });
+    setStorageMessage('分岐を保存中…');
+    void (async () => {
+      const keptId = `branch-${Date.now()}-${branchCounterRef.current}`;
+      const kept = await snapshotCurrentAsync(keptId, meta.name, 'branch');
+      if (kept === null) return;
+      const result = await saveHistory(kept);
+      branchCounterRef.current += 1;
+      const branchName = `分岐${branchCounterRef.current}`;
+      setBranches((current) => [
+        ...current.filter((branch) => branch.id !== kept.id),
+        branchSummary(kept, result.byteLength),
+      ]);
+      historyMetaRef.current = {
+        ...meta,
+        id: `branch-${Date.now()}-${branchCounterRef.current}-active`,
+        name: branchName,
+      };
+      setActiveHistoryName(branchName);
+      playingRef.current = false;
+      setIsPlaying(false);
+      // The new branch continues from the current position;
+      // the kept history retains the full original timeline
+      // in IndexedDB.
+      sendCommand({
+        type: 'resumeFrom',
+        requestId: requestIdRef.current,
+        step,
+      });
+      setStorageMessage(
+        `${kept.name} を残し、${branchName} として ${step} ステップから続けます`,
+      );
+    })().catch((caught: unknown) => {
+      setStorageMessage(
+        caught instanceof Error ? caught.message : String(caught),
+      );
+    });
+  };
+
+  const handleSwitchBranch = (target: HistorySummary): void => {
+    const meta = historyMetaRef.current;
+    if (meta === null) return;
+    sendCommand({ type: 'pause', requestId: requestIdRef.current });
+    setStorageMessage('履歴を切り替え中…');
+    void (async () => {
+      const currentId = `branch-${Date.now()}-switch`;
+      const current = await snapshotCurrentAsync(
+        currentId,
+        meta.name,
+        'branch',
+      );
+      if (current === null) return;
+      const result = await saveHistory(current);
+      const snapshot = await loadHistory(target.id);
+      // The target becomes active; its parked record is now
+      // redundant (switching away re-parks it).
+      await deleteHistory(target.id).catch(() => {});
+      setBranches((branchesNow) => [
+        ...branchesNow.filter((branch) => branch.id !== target.id),
+        branchSummary(current, result.byteLength),
+      ]);
+      restoreSnapshot(snapshot);
+      setStorageMessage(`「${target.name}」に切り替えました`);
+    })().catch((caught: unknown) => {
+      setStorageMessage(
+        caught instanceof Error ? caught.message : String(caught),
+      );
+    });
+  };
+
+  const handleDeleteBranch = (summary: HistorySummary): void => {
+    if (!window.confirm(`分岐「${summary.name}」を削除しますか？`)) return;
+    deleteHistory(summary.id)
+      .then(() => {
+        setBranches((current) =>
+          current.filter((branch) => branch.id !== summary.id),
+        );
+        setStorageMessage(`分岐「${summary.name}」を削除しました`);
+      })
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  };
+
+  const refreshSavedHistories = useCallback((): void => {
+    listHistories()
+      .then((summaries) => {
+        setSavedHistories(
+          summaries.filter((summary) => summary.kind === 'saved'),
+        );
+        // Parked branches survive reloads; restore the list
+        // (excluding the active history if it was parked).
+        setBranches(
+          summaries.filter(
+            (summary) =>
+              summary.kind === 'branch' &&
+              summary.id !== historyMetaRef.current?.id,
+          ),
+        );
+      })
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshSavedHistories();
+  }, [refreshSavedHistories]);
+
+  const handleSaveHistory = (): void => {
+    const meta = historyMetaRef.current;
+    if (meta === null) return;
+    setStorageMessage('保存中…');
+    void (async () => {
+      const snapshot = await snapshotCurrentAsync(
+        meta.id,
+        meta.name,
+        'saved',
+      );
+      if (snapshot === null) return;
+      const result = await saveHistory(snapshot);
+      setStorageMessage(
+        `保存しました（${(result.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte).toFixed(1)} MB、フレーム${result.storedFrames}件・チェックポイント${result.storedCheckpoints}件${result.thinnedFrames || result.thinnedCheckpoints ? '、容量のため間引きあり' : ''}）`,
+      );
+      refreshSavedHistories();
+    })().catch((caught: unknown) => {
+      setStorageMessage(
+        caught instanceof Error ? caught.message : String(caught),
+      );
+    });
+  };
+
+  const handleRestoreHistory = (summary: HistorySummary): void => {
+    if (
+      !window.confirm(
+        `「${summary.name}」を復元します。現在の未保存の履歴は失われます。よろしいですか？`,
+      )
+    ) {
+      return;
+    }
+    loadHistory(summary.id)
+      .then((snapshot) => {
+        restoreSnapshot(snapshot);
+        setStorageMessage(`「${summary.name}」を復元しました`);
+      })
+      .catch((caught: unknown) => {
+        // Corrupt/quota errors land here; running state is
+        // untouched because nothing was applied yet.
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  };
+
+  const handleDeleteHistory = (summary: HistorySummary): void => {
+    if (!window.confirm(`保存「${summary.name}」を削除しますか？`)) return;
+    deleteHistory(summary.id)
+      .then(() => {
+        setStorageMessage(`「${summary.name}」を削除しました`);
+        refreshSavedHistories();
+      })
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  };
+
+  const handleEventJump = (event: SimEventRecord): void => {
+    seekTo(event.timeMyr);
+    const [x, y, z] = event.position;
+    const latitude = (Math.asin(Math.max(-1, Math.min(1, z))) * 180) / Math.PI;
+    const longitude = (Math.atan2(y, x) * 180) / Math.PI;
+    if (viewModeRef.current === '3d') {
+      globeRef.current?.focusOn(latitude, longitude);
+    } else {
+      setCenterLatitude(latitude);
+      setCenterLongitude(longitude);
+      mapRef.current?.setCenter(latitude, longitude);
+    }
+    setStorageMessage(
+      `${EVENT_LABELS[event.type] ?? 'イベント'} ${event.timeMyr.toFixed(0)} Myr（プレート ${event.plateA}・${event.plateB}）`,
+    );
+  };
+
+  const handlePlateOmegaEdit = (): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const index = currentWorld.frameStore.indexAtOrBefore(positionRef.current);
+    const frame = index >= 0 ? currentWorld.frameStore.frameAt(index) : null;
+    if (frame === null) return;
+    const slot = frame.plateIds.indexOf(omegaPlateId);
+    if (slot < 0 || frame.plateActive[slot] !== 1) {
+      setStorageMessage(
+        `プレート ${omegaPlateId} は現在のフレームにありません`,
+      );
+      return;
+    }
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      edit: {
+        kind: 'plateOmega',
+        plateId: omegaPlateId,
+        omega: [
+          frame.omega[slot * 3]! * omegaFactor,
+          frame.omega[slot * 3 + 1]! * omegaFactor,
+          frame.omega[slot * 3 + 2]! * omegaFactor,
+        ],
+      },
+    });
+    setStorageMessage(
+      `プレート ${omegaPlateId} のωを ${omegaFactor} 倍にしました（編集ログに記録）`,
+    );
+  };
+
+  // Debug/verification hook for browser checks.
+  useEffect(() => {
+    const hook = {
+      getState: () => ({
+        completedSteps: completedStepsRef.current,
+        positionMyr: positionRef.current,
+        computeStatus: computeStatusRef.current,
+        events: eventsRef.current.length,
+        editLog: editLogRef.current.length,
+        checkpoints: checkpointCount,
+        branches: branches.length,
+        activeHistoryName,
+      }),
+    };
+    (window as unknown as { __tectosim?: typeof hook }).__tectosim = hook;
+  }, [branches, activeHistoryName, checkpointCount]);
 
   const activeCell =
     world !== null && selectedCell !== null
@@ -665,13 +1673,12 @@ export default function App() {
           latitude: (world.grid.lat[selectedCell]! * 180) / Math.PI,
           longitude: (world.grid.lon[selectedCell]! * 180) / Math.PI,
           elevation:
-            world.display.elevationM[selectedCell]! - world.sim.seaLevelM,
+            world.display.elevationM[selectedCell]! -
+            (world.display.seaLevelM ?? 0),
+          seaLevel: world.display.seaLevelM ?? 0,
           plate: world.display.plateId[selectedCell]!,
           crust: world.display.crustType[selectedCell] === 1 ? '大陸' : '海洋',
-          thickness: world.display.thickness[selectedCell]!,
-          age: world.display.age[selectedCell]!,
-          volcanic: world.display.volcanic?.[selectedCell] ?? 0,
-          sediment: world.display.sediment?.[selectedCell] ?? 0,
+          boundary: world.display.boundaryType[selectedCell]!,
         }
       : null;
 
@@ -690,8 +1697,8 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M5</span>
-          <h1>初期生成とプレート運動</h1>
+          <span className="eyebrow">TECTOSIM · M6</span>
+          <h1>時間管理と再生</h1>
         </div>
 
         <div className="view-switch" role="group" aria-label="表示モード">
@@ -903,39 +1910,54 @@ export default function App() {
           <button
             type="button"
             className="generate-button"
-            disabled={!seedIsValid || isGenerating}
+            disabled={
+              !seedIsValid ||
+              !durationIsValid ||
+              !frameBudgetIsValid ||
+              isGenerating
+            }
             onClick={handleGenerate}
           >
             {isGenerating ? '生成中…' : '初期状態を生成'}
           </button>
         </section>
 
-        <section className="simulation-section" aria-label="シミュレーション">
+        <section className="simulation-section" aria-label="計算と再生">
           <div className="section-heading">
-            <h2>シミュレーション</h2>
+            <h2>計算と再生</h2>
             <span>
-              {simStep} ステップ · {simTimeMyr.toFixed(0)} Myr
+              {completedSteps} ステップ · 計算済み {computedTimeMyr.toFixed(0)}{' '}
+              Myr
             </span>
           </div>
-          <div className="simulation-buttons">
-            <button
-              type="button"
-              className="step-button"
-              disabled={world === null || isGenerating || isRunning}
-              onClick={stepOnce}
-            >
-              1ステップ進める
-            </button>
-            <button
-              type="button"
-              className="run-button"
-              disabled={world === null || isGenerating}
-              onClick={() => setIsRunning((current) => !current)}
-            >
-              {isRunning ? '停止' : '連続実行'}
-            </button>
-          </div>
-          <p className="field-note">再生機能はM6で実装予定です。</p>
+          <label className="compact-field">
+            <span>期間 Myr</span>
+            <input
+              type="number"
+              min={PARAMETER_RANGES.durationMyr.min}
+              max={PARAMETER_RANGES.durationMyr.max}
+              step={10}
+              value={durationMyr}
+              aria-invalid={!durationIsValid}
+              onChange={(event) => setDurationMyr(Number(event.target.value))}
+            />
+          </label>
+          <label className="compact-field">
+            <span>フレーム予算 MB</span>
+            <input
+              type="number"
+              min={PARAMETER_RANGES.frameMemoryBudgetMb.min}
+              max={PARAMETER_RANGES.frameMemoryBudgetMb.max}
+              step={10}
+              value={frameBudgetMb}
+              aria-invalid={!frameBudgetIsValid}
+              onChange={(event) => setFrameBudgetMb(Number(event.target.value))}
+            />
+          </label>
+          <p className="field-note">
+            期間と予算は初期状態の生成時に反映されます。計算はWeb
+            Workerで進み、下部の再生バーで計算しながら再生できます。予算を超えそうな場合はフレーム保存間隔が自動で広がります。
+          </p>
         </section>
 
         <section
@@ -1002,7 +2024,7 @@ export default function App() {
             </select>
           </label>
           <p className="field-note">
-            α=0ではωが凍結します。設定は実行中のシミュレーションに即時反映され、次回の初期生成にも引き継がれます。
+            α=0ではωが凍結します。設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
           </p>
         </section>
 
@@ -1053,8 +2075,134 @@ export default function App() {
             onChange={handleErosionCoefficientK}
           />
           <p className="field-note">
-            設定は実行中のシミュレーションに即時反映され、次回の初期生成にも引き継がれます。
+            設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
           </p>
+        </section>
+
+        <section className="simulation-section" aria-label="履歴・分岐・保存">
+          <div className="section-heading">
+            <h2>履歴・分岐・保存</h2>
+            <span>{activeHistoryName}</span>
+          </div>
+          <p className="field-note">
+            編集ログ {editLogCount} 件 · イベント {events.length} 件。
+            編集（α・海面・イベントON/OFF・ωなど）はステップ番号つきで記録され、再計算で再適用されます。
+          </p>
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleResumeFromHere}
+            >
+              ここから再開
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleBranch}
+            >
+              分岐して保存
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleSaveHistory}
+            >
+              IndexedDBに保存
+            </button>
+          </div>
+          {branches.length > 0 && (
+            <ul className="history-list" aria-label="分岐した履歴">
+              {branches.map((branch) => (
+                <li key={branch.id}>
+                  <span className="history-name">{branch.name}</span>
+                  <span>
+                    {branch.completedSteps}/{branch.totalSteps} ステップ
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleSwitchBranch(branch)}
+                  >
+                    この履歴に切り替え
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleDeleteBranch(branch)}
+                  >
+                    削除
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {savedHistories.length > 0 && (
+            <ul className="history-list" aria-label="保存済み履歴">
+              {savedHistories.map((summary) => (
+                <li key={summary.id}>
+                  <span className="history-name">{summary.name}</span>
+                  <span>
+                    seed {summary.seed} · n={summary.subdivision} ·{' '}
+                    {summary.completedSteps}/{summary.totalSteps} ステップ ·{' '}
+                    {(
+                      summary.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte
+                    ).toFixed(1)}{' '}
+                    MB
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleRestoreHistory(summary)}
+                  >
+                    復元
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleDeleteHistory(summary)}
+                  >
+                    削除
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <label className="compact-field">
+            <span>プレートω編集: プレートID</span>
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={omegaPlateId}
+              onChange={(event) => setOmegaPlateId(Number(event.target.value))}
+            />
+          </label>
+          <label className="compact-field">
+            <span>ωの倍率</span>
+            <input
+              type="number"
+              step={0.1}
+              value={omegaFactor}
+              onChange={(event) => setOmegaFactor(Number(event.target.value))}
+            />
+          </label>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={world === null}
+            onClick={handlePlateOmegaEdit}
+          >
+            ωを適用（次ステップから）
+          </button>
+          {storageMessage !== null && (
+            <p className="field-note" role="status">
+              {storageMessage}
+            </p>
+          )}
         </section>
 
         <section className="display-section" aria-label="表示設定">
@@ -1065,13 +2213,16 @@ export default function App() {
               value={layer}
               onChange={(event) => setLayer(event.target.value as DisplayLayer)}
             >
-              {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map((item) => (
+              {FRAME_LAYERS.map((item) => (
                 <option key={item} value={item}>
                   {LAYER_LABELS[item]}
                 </option>
               ))}
             </select>
           </label>
+          <p className="field-note">
+            フレームに保存される標高・プレート・地殻・境界のみ表示します（地殻厚さ・年齢・火山体・堆積物は保存されません）。
+          </p>
           {viewMode === '2d' && (
             <>
               <label className="compact-field">
@@ -1193,10 +2344,55 @@ export default function App() {
         )}
       </aside>
 
+      <PlaybackBar
+        disabled={world === null || isGenerating}
+        positionMyr={playbackPositionMyr}
+        computedTimeMyr={computedTimeMyr}
+        durationMyr={world?.durationMyr ?? durationMyr}
+        isPlaying={isPlaying}
+        direction={direction}
+        speed={speed}
+        loop={loop}
+        waitingForCompute={waitingForCompute}
+        computeStatus={computeStatus}
+        completedSteps={completedSteps}
+        totalSteps={world?.totalSteps ?? 0}
+        frameIntervalSteps={frameIntervalSteps}
+        frameBytes={frameBytes}
+        frameBudgetBytes={frameBudgetRef.current}
+        checkpointIntervalSteps={checkpointIntervalSteps}
+        checkpointCount={checkpointCount}
+        checkpointBytes={checkpointBytes}
+        checkpointBudgetBytes={PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes}
+        onPlayPause={handlePlayPause}
+        onDirectionChange={handleDirectionChange}
+        onSpeedChange={handleSpeedChange}
+        onLoopChange={handleLoopChange}
+        onSeek={seekTo}
+        onFrameStep={handleFrameStep}
+        onStepStep={handleStepStep}
+        onComputeStart={startCompute}
+        onComputePause={() =>
+          sendCommand({ type: 'pause', requestId: requestIdRef.current })
+        }
+        onComputeCancel={() =>
+          sendCommand({ type: 'cancel', requestId: requestIdRef.current })
+        }
+        events={events}
+        onEventJump={handleEventJump}
+        seekProgress={seekProgress}
+        onCancelSeek={() =>
+          sendCommand({
+            type: 'cancelSeek',
+            requestId: requestIdRef.current,
+          })
+        }
+      />
+
       <div className="status-bar" role="status" aria-live="polite">
         <span>
           {world
-            ? `seed ${world.seed} · n=${world.grid.n} · ${simStep} ステップ · ${simTimeMyr.toFixed(0)} Myr`
+            ? `seed ${world.seed} · n=${world.grid.n} · 再生 ${playbackPositionMyr.toFixed(1)} Myr · 計算済み ${computedTimeMyr.toFixed(0)} Myr`
             : '準備中'}
         </span>
         <span>{fps === null ? '--' : fps} FPS</span>
@@ -1217,14 +2413,13 @@ export default function App() {
             {activeCell.latitude.toFixed(1)}°, {activeCell.longitude.toFixed(1)}
             °
           </span>
-          <span>標高 {activeCell.elevation.toFixed(0)} m</span>
+          <span>標高 {activeCell.elevation.toFixed(0)} m（海面比）</span>
+          <span>海面 {activeCell.seaLevel.toFixed(0)} m</span>
+          <span>{activeCell.crust}地殻</span>
           <span>
-            {activeCell.crust}地殻 · {activeCell.thickness.toFixed(1)} km
-          </span>
-          <span>年齢 {activeCell.age.toFixed(1)} Myr</span>
-          <span>
-            火山体 {activeCell.volcanic.toFixed(2)} km · 堆積物{' '}
-            {activeCell.sediment.toFixed(2)} km
+            境界{' '}
+            {['内部', '収束', '発散', 'すれ違い'][activeCell.boundary] ??
+              activeCell.boundary}
           </span>
           <span>プレート {activeCell.plate}</span>
         </aside>

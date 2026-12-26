@@ -1,0 +1,116 @@
+// Golden hash over an interval in which plate ownership
+// actually changes (M6 ownership-coordinate fix): n=5,
+// seed 3, 260 steps at all defaults contains a collision
+// lock, small-plate merges and a continental rift (asserted
+// below from the event log), so the hash pins the
+// local = Q[new]^-1 * world conversion on all three paths.
+// Hash updated 2026-12-26 when the collision-lock minimum
+// contact length default became 1000 km (was 0): the
+// interval still contains all three event kinds, and the
+// alpha = 0 / events-off goldens and the 50-step
+// all-defaults hash were unchanged.
+// The older golden files (sim.golden.test.ts,
+// sim.golden-m4.test.ts) never merge or split within their
+// 50 steps and cannot see this behaviour. Hash definition
+// is the same FNV-1a 64-bit as sim.golden-m4.test.ts.
+
+import { describe, expect, it } from 'vitest';
+import { createSphereGrid } from '../src/core/grid.ts';
+import {
+  DEFAULT_INITIAL_GENERATION_CONFIG,
+  generateInitialState,
+} from '../src/core/init/index.ts';
+import {
+  EVENT_COLLISION_LOCK,
+  EVENT_CONTINENTAL_RIFT,
+  EVENT_SMALL_PLATE_MERGE,
+  createSimState,
+  stepSimulation,
+  type SimState,
+} from '../src/core/sim.ts';
+
+const FNV_OFFSET = 14695981039346656037n;
+const FNV_PRIME = 1099511628211n;
+const MASK_64 = (1n << 64n) - 1n;
+
+function hashBytes(hash: bigint, bytes: Uint8Array): bigint {
+  let result = hash;
+  for (let index = 0; index < bytes.length; index += 1) {
+    result ^= BigInt(bytes[index]!);
+    result = (result * FNV_PRIME) & MASK_64;
+  }
+  return result;
+}
+
+function hashArray(hash: bigint, array: ArrayBufferView): bigint {
+  return hashBytes(
+    hash,
+    new Uint8Array(array.buffer, array.byteOffset, array.byteLength),
+  );
+}
+
+const scratch = new DataView(new ArrayBuffer(8));
+
+function hashUint32(hash: bigint, value: number): bigint {
+  scratch.setUint32(0, value);
+  return hashBytes(hash, new Uint8Array(scratch.buffer, 0, 4));
+}
+
+function hashFloat32(hash: bigint, value: number): bigint {
+  scratch.setFloat32(0, value);
+  return hashBytes(hash, new Uint8Array(scratch.buffer, 0, 4));
+}
+
+function hashState(state: SimState): string {
+  const { fields, samples } = state;
+  let hash = FNV_OFFSET;
+  hash = hashArray(hash, fields.elevation);
+  hash = hashArray(hash, fields.plateId);
+  hash = hashArray(hash, fields.crustType);
+  hash = hashArray(hash, fields.thickness);
+  hash = hashArray(hash, fields.age);
+  hash = hashArray(hash, fields.volcanic);
+  hash = hashArray(hash, fields.sediment);
+  hash = hashArray(hash, fields.boundaryType);
+  hash = hashUint32(hash, samples.aliveCount);
+  for (let index = 0; index < samples.aliveCount; index += 1) {
+    const sample = samples.aliveList[index]!;
+    hash = hashArray(hash, samples.local.subarray(sample * 3, sample * 3 + 3));
+    hash = hashUint32(hash, samples.plate[sample]!);
+    hash = hashUint32(hash, samples.crustType[sample]!);
+    hash = hashFloat32(hash, samples.thickness[sample]!);
+    hash = hashFloat32(hash, samples.age[sample]!);
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function eventCount(state: SimState, type: number): number {
+  let count = 0;
+  for (let index = 0; index < state.eventLog.count; index += 1) {
+    if (state.eventLog.type[index] === type) count += 1;
+  }
+  return count;
+}
+
+describe('sim golden hash (merge/split interval, all defaults)', () => {
+  it('n=5 seed=3 260 steps with lock, small merge and rift', () => {
+    const grid = createSphereGrid(5);
+    const initial = generateInitialState(
+      grid,
+      DEFAULT_INITIAL_GENERATION_CONFIG,
+      3,
+    );
+    const state = createSimState(initial, grid, {}, 3);
+    for (let step = 0; step < 260; step += 1) {
+      stepSimulation(state);
+    }
+    expect(eventCount(state, EVENT_COLLISION_LOCK)).toBeGreaterThanOrEqual(1);
+    expect(
+      eventCount(state, EVENT_SMALL_PLATE_MERGE),
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      eventCount(state, EVENT_CONTINENTAL_RIFT),
+    ).toBeGreaterThanOrEqual(1);
+    expect(hashState(state)).toBe('48d601a11589a257');
+  }, 180_000);
+});

@@ -11,7 +11,8 @@
     "typecheck:core": "tsc -p tsconfig.core.json",
     "bench": "tsx bench/run.ts",
     "diagnose": "tsx bench/diagnose.ts",
-    "diagnose:integrity": "tsx bench/continent-integrity.ts"
+    "diagnose:integrity": "tsx bench/continent-integrity.ts",
+    "bench:playback": "tsx bench/playback.ts"
   },
   "dependencies": {
     "react": "^19.3.1",

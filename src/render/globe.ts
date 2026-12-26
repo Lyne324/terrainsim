@@ -1,6 +1,5 @@
 import {
   AmbientLight,
-  ArrowHelper,
   BufferAttribute,
   BufferGeometry,
   Color,
@@ -16,7 +15,6 @@ import {
   SRGBColorSpace,
   SphereGeometry,
   Vector2,
-  Vector3,
   WebGLRenderer,
 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -24,6 +22,7 @@ import {
   INITIAL_GENERATION_DEFAULTS,
   PARAMETER_RANGES,
   RENDER_DEFAULTS,
+  SIMULATION_PROCESS_DEFAULTS,
 } from '../config/defaults.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import { findNearestCell } from '../core/grid.ts';
@@ -58,6 +57,8 @@ export interface Globe {
   setVisible(visible: boolean): void;
   setSelectedCell(cell: number | null): void;
   setExaggeration(exaggeration: number): void;
+  /** Moves the camera to face a lat/lon (event markers). */
+  focusOn(latitudeDeg: number, longitudeDeg: number): void;
   dispose(): void;
 }
 
@@ -415,20 +416,52 @@ export function createGlobe(
   };
   let selectedCell: number | null = null;
   let exaggeration = options.exaggeration;
-  const arrows: ArrowHelper[] = [];
+  // Velocity/force arrows as one preallocated LineSegments
+  // pool (two arrows per plate, three segments each): playback
+  // updates attributes only and never recreates arrow meshes
+  // (spec 10.3 rule 7).
+  const maxArrows = SIMULATION_PROCESS_DEFAULTS.plateCapacity * 2;
+  const arrowPositions = new Float32Array(maxArrows * 3 * 2 * 3);
+  const arrowColors = new Float32Array(maxArrows * 3 * 2 * 3);
+  const arrowGeometry = new BufferGeometry();
+  const arrowPositionAttribute = new BufferAttribute(arrowPositions, 3);
+  const arrowColorAttribute = new BufferAttribute(arrowColors, 3);
+  arrowGeometry.setAttribute('position', arrowPositionAttribute);
+  arrowGeometry.setAttribute('color', arrowColorAttribute);
+  const arrowMaterial = new LineBasicMaterial({ vertexColors: true });
+  const arrowLines = new LineSegments(arrowGeometry, arrowMaterial);
+  arrowLines.frustumCulled = false;
+  overlayGroup.add(arrowLines);
+  const arrowCentroids = new Float64Array(
+    SIMULATION_PROCESS_DEFAULTS.plateCapacity * 3,
+  );
+  const arrowAreas = new Float64Array(
+    SIMULATION_PROCESS_DEFAULTS.plateCapacity,
+  );
+  const velocityArrowColor = new Color('#fff3a8');
+  const forceArrowColor = new Color(
+    INITIAL_GENERATION_DEFAULTS.map.forceArrowColor,
+  );
   const raycaster = new Raycaster();
   const pointer = new Vector2();
   let pointerStartX = -1;
   let pointerStartY = -1;
   const setArrowData = (): void => {
-    for (const arrow of arrows) {
-      overlayGroup.remove(arrow);
-      arrow.dispose();
+    let arrowCount = 0;
+    const finish = (): void => {
+      arrowGeometry.setDrawRange(0, arrowCount * 3 * 2);
+      arrowLines.visible = arrowCount > 0;
+      arrowPositionAttribute.needsUpdate = true;
+      arrowColorAttribute.needsUpdate = true;
+    };
+    if ((!overlays.velocity && !overlays.forces) || state === null) {
+      finish();
+      return;
     }
-    arrows.length = 0;
-    if ((!overlays.velocity && !overlays.forces) || state === null) return;
-    const centroids = new Float64Array(state.plateCount * 3);
-    const areas = new Float64Array(state.plateCount);
+    const centroids = arrowCentroids;
+    const areas = arrowAreas;
+    centroids.fill(0, 0, state.plateCount * 3);
+    areas.fill(0, 0, state.plateCount);
     for (let cell = 0; cell < grid.cellCount; cell += 1) {
       const plate = state.plateId[cell]!;
       const area = grid.areas[cell]!;
@@ -441,6 +474,22 @@ export function createGlobe(
         centroids[target + 2]! + grid.positions[offset + 2]! * area;
       areas[plate] = areas[plate]! + area;
     }
+    const writeVertex = (
+      vertex: number,
+      x: number,
+      y: number,
+      z: number,
+      color: Color,
+    ): void => {
+      const offset = vertex * 3;
+      // World (x, y, z-north) -> Three.js (x, z-north, -y).
+      arrowPositions[offset] = x;
+      arrowPositions[offset + 1] = z;
+      arrowPositions[offset + 2] = -y;
+      arrowColors[offset] = color.r;
+      arrowColors[offset + 1] = color.g;
+      arrowColors[offset + 2] = color.b;
+    };
     for (let plate = 0; plate < state.plateCount; plate += 1) {
       if (state.plateActive !== undefined && state.plateActive[plate] !== 1) {
         continue;
@@ -455,29 +504,62 @@ export function createGlobe(
       const x = centroids[offset]! / length;
       const y = centroids[offset + 1]! / length;
       const z = centroids[offset + 2]! / length;
-      const origin = new Vector3(x, z, -y).multiplyScalar(
-        INITIAL_GENERATION_DEFAULTS.map.globeArrowLift,
-      );
+      const lift = INITIAL_GENERATION_DEFAULTS.map.globeArrowLift;
+      const originX = x * lift;
+      const originY = y * lift;
+      const originZ = z * lift;
       const addArrow = (
         vx: number,
         vy: number,
         vz: number,
         arrowLength: number,
-        color: string,
+        color: Color,
       ): void => {
+        if (arrowCount >= maxArrows) return;
         const speed = Math.hypot(vx, vy, vz);
         if (speed === 0) return;
-        const direction = new Vector3(vx / speed, vz / speed, -vy / speed);
-        const arrow = new ArrowHelper(
-          direction,
-          origin,
-          arrowLength,
+        const dx = vx / speed;
+        const dy = vy / speed;
+        const dz = vz / speed;
+        const tipX = originX + dx * arrowLength;
+        const tipY = originY + dy * arrowLength;
+        const tipZ = originZ + dz * arrowLength;
+        const headLength = INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadLength;
+        const headHalfWidth =
+          INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadWidth / 2;
+        // Side vector perpendicular to the arrow and roughly
+        // tangent to the sphere: cross(direction, centroid).
+        let sideX = dy * z - dz * y;
+        let sideY = dz * x - dx * z;
+        let sideZ = dx * y - dy * x;
+        const sideLength = Math.hypot(sideX, sideY, sideZ);
+        if (sideLength === 0) return;
+        sideX = (sideX / sideLength) * headHalfWidth;
+        sideY = (sideY / sideLength) * headHalfWidth;
+        sideZ = (sideZ / sideLength) * headHalfWidth;
+        const baseX = tipX - dx * headLength;
+        const baseY = tipY - dy * headLength;
+        const baseZ = tipZ - dz * headLength;
+        const vertex = arrowCount * 3 * 2;
+        writeVertex(vertex, originX, originY, originZ, color);
+        writeVertex(vertex + 1, tipX, tipY, tipZ, color);
+        writeVertex(vertex + 2, tipX, tipY, tipZ, color);
+        writeVertex(
+          vertex + 3,
+          baseX + sideX,
+          baseY + sideY,
+          baseZ + sideZ,
           color,
-          INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadLength,
-          INITIAL_GENERATION_DEFAULTS.map.globeArrowHeadWidth,
         );
-        arrows.push(arrow);
-        overlayGroup.add(arrow);
+        writeVertex(vertex + 4, tipX, tipY, tipZ, color);
+        writeVertex(
+          vertex + 5,
+          baseX - sideX,
+          baseY - sideY,
+          baseZ - sideZ,
+          color,
+        );
+        arrowCount += 1;
       };
       if (overlays.velocity) {
         const vx =
@@ -489,7 +571,7 @@ export function createGlobe(
           vy,
           vz,
           INITIAL_GENERATION_DEFAULTS.map.globeArrowLength,
-          '#fff3a8',
+          velocityArrowColor,
         );
       }
       if (overlays.forces && state.plateForceByType !== undefined) {
@@ -519,9 +601,10 @@ export function createGlobe(
               1,
               Math.log10(1 + magnitude / mapDefaults.forceArrowReference) / 2,
             );
-        addArrow(tx, ty, tz, scaled, mapDefaults.forceArrowColor);
+        addArrow(tx, ty, tz, scaled, forceArrowColor);
       }
     }
+    finish();
   };
   const updateHotspotMarkers = (): void => {
     const hotspots = state?.hotspots;
@@ -750,6 +833,19 @@ export function createGlobe(
       selectedCell = cell;
       setMarker(cell);
     },
+    focusOn(latitudeDeg, longitudeDeg): void {
+      const latitude = (latitudeDeg * Math.PI) / 180;
+      const longitude = (longitudeDeg * Math.PI) / 180;
+      // Grid unit vector (z north) -> three.js (y up):
+      // (x, y, z) -> (x, z, -y), as in the vertex buffers.
+      const gx = Math.cos(latitude) * Math.cos(longitude);
+      const gy = Math.cos(latitude) * Math.sin(longitude);
+      const gz = Math.sin(latitude);
+      const distance = Math.max(camera.position.length(), 1.2);
+      camera.position.set(gx * distance, gz * distance, -gy * distance);
+      camera.lookAt(0, 0, 0);
+      controls.update();
+    },
     setExaggeration(nextExaggeration): void {
       assertExaggeration(nextExaggeration);
       exaggeration = nextExaggeration;
@@ -775,7 +871,8 @@ export function createGlobe(
         marker.geometry.dispose();
         marker.material.dispose();
       }
-      for (const arrow of arrows) arrow.dispose();
+      arrowGeometry.dispose();
+      arrowMaterial.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     },
