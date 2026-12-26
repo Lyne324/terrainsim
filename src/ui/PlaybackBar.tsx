@@ -294,7 +294,7 @@ export default function PlaybackBar(props: PlaybackBarProps) {
       </div>
 
       <div className="playback-row playback-compute">
-        <span>
+        <span className="playback-compute-status">
           {COMPUTE_STATUS_LABELS[computeStatus]} {completedSteps}/{totalSteps}{' '}
           ステップ
         </span>

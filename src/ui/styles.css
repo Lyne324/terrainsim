@@ -630,10 +630,12 @@ p {
 
 .playback-seek-progress {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 0.4rem;
   color: #f5c13c;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .playback-seek-progress progress {
@@ -694,16 +696,45 @@ p {
   text-align: right;
 }
 
+/* Compute row: keep every label on one line with tabular
+   digits so changing step counts and sizes never change an
+   element's width enough to flip the row between wrapped and
+   unwrapped while computing. The progress bar absorbs the
+   slack; the frame info wraps as one block on narrow bars. */
+.playback-compute {
+  font-variant-numeric: tabular-nums;
+}
+
+.playback-compute-status {
+  flex: none;
+  white-space: nowrap;
+}
+
+.playback-compute button {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Basis 0 so the wrap decision uses the minimum width:
+   with a larger basis the row flipped to two lines as soon
+   as the size figures gained a digit. */
 .playback-compute progress {
-  flex: 1 1 10rem;
-  min-width: 6rem;
+  flex: 1 1 0;
+  min-width: 2.5rem;
   height: 0.7rem;
   accent-color: #69c5b4;
 }
 
+.playback-compute .playback-seek-progress progress {
+  flex: none;
+  width: 6rem;
+}
+
 .playback-frame-info {
+  margin-left: auto;
   color: #91a4b0;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Keep the legend and cell info clear of the playback bar. */
