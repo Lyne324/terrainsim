@@ -1,9 +1,11 @@
-// Playback bar (spec 7.5/8.1, M6 stage A): play/pause,
+// Playback bar (spec 7.5/8.1, M6 stages A/B): play/pause,
 // reverse, speed presets plus a logarithmic slider, time
-// slider and numeric seek, frame stepping, loop, and the
-// worker compute progress with pause/cancel. Playback reads
-// retained frames on the main thread; computation continues
-// in the worker independently of playback pause.
+// slider and numeric seek, frame stepping, 1-step stepping
+// (unsaved steps are recomputed from a checkpoint in the
+// worker, spec 7.3), loop, and the worker compute progress
+// with pause/cancel. Playback reads retained frames on the
+// main thread; computation continues in the worker
+// independently of playback pause.
 
 import { PLAYBACK_DEFAULTS } from '../config/defaults.ts';
 import type { ComputeStatus } from '../worker/protocol.ts';
@@ -24,12 +26,17 @@ export interface PlaybackBarProps {
   frameIntervalSteps: number;
   frameBytes: number;
   frameBudgetBytes: number;
+  checkpointIntervalSteps: number;
+  checkpointCount: number;
+  checkpointBytes: number;
+  checkpointBudgetBytes: number;
   onPlayPause: () => void;
   onDirectionChange: (direction: 1 | -1) => void;
   onSpeedChange: (speed: number) => void;
   onLoopChange: (loop: boolean) => void;
   onSeek: (timeMyr: number) => void;
   onFrameStep: (direction: 1 | -1) => void;
+  onStepStep: (direction: 1 | -1) => void;
   onComputeStart: () => void;
   onComputePause: () => void;
   onComputeCancel: () => void;
@@ -66,6 +73,10 @@ export default function PlaybackBar(props: PlaybackBarProps) {
     frameIntervalSteps,
     frameBytes,
     frameBudgetBytes,
+    checkpointIntervalSteps,
+    checkpointCount,
+    checkpointBytes,
+    checkpointBudgetBytes,
   } = props;
   const progress =
     totalSteps > 0 ? Math.min(1, completedSteps / totalSteps) : 0;
@@ -93,11 +104,27 @@ export default function PlaybackBar(props: PlaybackBarProps) {
         </button>
         <button
           type="button"
+          disabled={disabled}
+          onClick={() => props.onStepStep(-1)}
+          aria-label="1ステップ戻る"
+        >
+          -1
+        </button>
+        <button
+          type="button"
           className="playback-play"
           disabled={disabled}
           onClick={props.onPlayPause}
         >
           {isPlaying ? '一時停止' : direction < 0 ? '逆再生' : '再生'}
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => props.onStepStep(1)}
+          aria-label="1ステップ進む"
+        >
+          +1
         </button>
         <button
           type="button"
@@ -256,6 +283,9 @@ export default function PlaybackBar(props: PlaybackBarProps) {
         <span className="playback-frame-info">
           フレーム間隔 {frameIntervalSteps} ステップ ·{' '}
           {formatMegabytes(frameBytes)} / {formatMegabytes(frameBudgetBytes)}
+          {' · '}チェックポイント {checkpointIntervalSteps} ステップ間隔 ·{' '}
+          {checkpointCount} 件 {formatMegabytes(checkpointBytes)} /{' '}
+          {formatMegabytes(checkpointBudgetBytes)}
         </span>
       </div>
     </section>

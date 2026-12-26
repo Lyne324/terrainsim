@@ -17,6 +17,7 @@ import {
   createDisplayBuffers,
   decodeFrame,
   type DisplayBuffers,
+  type PlaybackFrame,
 } from '../playback/frame.ts';
 import { advancePlayback, clampPlaybackSpeed } from '../playback/clock.ts';
 import type {
@@ -271,6 +272,13 @@ export default function App() {
     'initialising',
   );
   const lastDisplayedRef = useRef<{ step: number; alpha: number } | null>(null);
+  // Latest checkpoint buffer received from the worker, kept
+  // for stage C persistence; the worker retains the series.
+  const latestCheckpointRef = useRef<ArrayBuffer | null>(null);
+  // Recomputed frame at an unsaved step (worker seek),
+  // displayed until playback moves away from that step.
+  const transientFrameRef = useRef<PlaybackFrame | null>(null);
+  const completedStepsRef = useRef(0);
   const [tab, setTab] = useState<SettingsTab>('crust');
   const [viewMode, setViewMode] = useState<ViewMode>('3d');
   const [subdivision, setSubdivision] = useState<number>(
@@ -392,6 +400,10 @@ export default function App() {
   const [computedTimeMyr, setComputedTimeMyr] = useState(0);
   const [frameIntervalSteps, setFrameIntervalSteps] = useState(1);
   const [frameBytes, setFrameBytes] = useState(0);
+  const [checkpointIntervalSteps, setCheckpointIntervalSteps] =
+    useState<number>(PLAYBACK_DEFAULTS.checkpointIntervalSteps);
+  const [checkpointCount, setCheckpointCount] = useState(0);
+  const [checkpointBytes, setCheckpointBytes] = useState(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -425,6 +437,22 @@ export default function App() {
   const displayAt = useCallback((positionMyr: number, force = false): void => {
     const currentWorld = worldRef.current;
     if (currentWorld === null) return;
+    const transient = transientFrameRef.current;
+    if (
+      transient !== null &&
+      Math.round(positionMyr / currentWorld.dtMyr) === transient.step
+    ) {
+      const last = lastDisplayedRef.current;
+      if (!force && last !== null && last.step === transient.step) return;
+      decodeFrame(transient, null, 0, currentWorld.display);
+      lastDisplayedRef.current = { step: transient.step, alpha: 0 };
+      if (viewModeRef.current === '3d') {
+        globeRef.current?.updateState(currentWorld.display);
+      } else {
+        mapRef.current?.updateState(currentWorld.display);
+      }
+      return;
+    }
     const store = currentWorld.frameStore;
     const index = store.indexAtOrBefore(positionMyr);
     if (index < 0) return;
@@ -499,13 +527,19 @@ export default function App() {
             plateCapacity: metadata.plateCapacity,
           };
           worldRef.current = nextWorld;
-          positionRef.current = 0;
+          transientFrameRef.current = null;
+          latestCheckpointRef.current = null;
+          completedStepsRef.current = frame.step;
+          positionRef.current = frame.timeMyr;
           computedFrameTimeRef.current = frame.timeMyr;
           lastDisplayedRef.current = { step: frame.step, alpha: 0 };
           setWorld(nextWorld);
-          setPlaybackPositionMyr(0);
+          setPlaybackPositionMyr(frame.timeMyr);
           setComputedTimeMyr(frame.timeMyr);
           setFrameIntervalSteps(metadata.frameIntervalSteps);
+          setCheckpointIntervalSteps(metadata.checkpointIntervalSteps);
+          setCheckpointCount(0);
+          setCheckpointBytes(0);
           setFrameBytes(frameStore.byteLength);
           setSelectedCell((current) =>
             current !== null && current < grid.cellCount ? current : null,
@@ -533,9 +567,21 @@ export default function App() {
               },
             });
           }
+        } else if (event.type === 'seekFrame') {
+          transientFrameRef.current = event.frame;
+          positionRef.current = event.frame.timeMyr;
+          setPlaybackPositionMyr(event.frame.timeMyr);
+          setWaitingForCompute(false);
+          displayAt(event.frame.timeMyr, true);
+        } else if (event.type === 'checkpointReady') {
+          latestCheckpointRef.current = event.checkpoint;
+          setCheckpointIntervalSteps(event.intervalSteps);
+          setCheckpointCount(event.retainedCount);
+          setCheckpointBytes(event.retainedBytes);
         } else if (event.type === 'progress') {
           computeStatusRef.current = event.status;
           setComputeStatus(event.status);
+          completedStepsRef.current = event.completedSteps;
           setCompletedSteps(event.completedSteps);
         } else if (event.type === 'metadata') {
           const currentWorld = worldRef.current;
@@ -543,6 +589,7 @@ export default function App() {
             currentWorld.display.hotspots = event.hotspots;
             currentWorld.frameIntervalSteps = event.frameIntervalSteps;
             setFrameIntervalSteps(event.frameIntervalSteps);
+            setCheckpointIntervalSteps(event.checkpointIntervalSteps);
             displayAt(positionRef.current, true);
           }
         } else if (event.type === 'error') {
@@ -606,6 +653,8 @@ export default function App() {
       process: request.process,
       durationMyr: request.durationMyr,
       frameMemoryBudgetBytes: request.frameMemoryBudgetBytes,
+      checkpointMemoryBudgetBytes:
+        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
     } satisfies WorkerCommand);
   }, [request, ensureWorker]);
 
@@ -776,6 +825,38 @@ export default function App() {
     loopRef.current = next;
     setLoop(next);
   }, []);
+
+  // 1-step stepping (spec 7.5): a retained frame is shown
+  // directly; an unsaved step is recomputed in the worker
+  // from the nearest checkpoint and shown as a transient
+  // frame. Stepping past the computed tip is rejected by
+  // the worker with an error message.
+  const handleStepStep = useCallback(
+    (stepDirection: 1 | -1): void => {
+      const currentWorld = worldRef.current;
+      if (currentWorld === null) return;
+      playingRef.current = false;
+      setIsPlaying(false);
+      const currentStep = Math.round(positionRef.current / currentWorld.dtMyr);
+      const targetStep = Math.min(
+        currentWorld.totalSteps,
+        Math.max(0, currentStep + stepDirection),
+      );
+      const store = currentWorld.frameStore;
+      const index = store.indexAtOrBefore(targetStep * currentWorld.dtMyr);
+      const retained = index >= 0 ? store.frameAt(index) : null;
+      if (retained !== null && retained.step === targetStep) {
+        seekTo(retained.timeMyr);
+        return;
+      }
+      sendCommand({
+        type: 'seek',
+        requestId: requestIdRef.current,
+        timeMyr: targetStep * currentWorld.dtMyr,
+      });
+    },
+    [seekTo, sendCommand],
+  );
 
   const handleFrameStep = useCallback(
     (stepDirection: 1 | -1): void => {
@@ -1543,12 +1624,17 @@ export default function App() {
         frameIntervalSteps={frameIntervalSteps}
         frameBytes={frameBytes}
         frameBudgetBytes={frameBudgetRef.current}
+        checkpointIntervalSteps={checkpointIntervalSteps}
+        checkpointCount={checkpointCount}
+        checkpointBytes={checkpointBytes}
+        checkpointBudgetBytes={PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes}
         onPlayPause={handlePlayPause}
         onDirectionChange={handleDirectionChange}
         onSpeedChange={handleSpeedChange}
         onLoopChange={handleLoopChange}
         onSeek={seekTo}
         onFrameStep={handleFrameStep}
+        onStepStep={handleStepStep}
         onComputeStart={startCompute}
         onComputePause={() =>
           sendCommand({ type: 'pause', requestId: requestIdRef.current })

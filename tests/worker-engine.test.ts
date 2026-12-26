@@ -143,6 +143,7 @@ function init(
     frameMemoryBudgetBytes:
       options.frameMemoryBudgetBytes ??
       PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
+    checkpointMemoryBudgetBytes: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
   });
 }
 
@@ -292,9 +293,10 @@ describe('worker engine control', () => {
     expect(state.step).toBe(5);
   }, 60_000);
 
-  it('rejects checkpoint commands in stage A and stale requests', () => {
+  it('rejects invalid checkpoint commands and stale requests', () => {
     const harness = makeHarness();
     init(harness, { durationMyr: 5 });
+    // Step 2 has not been computed yet.
     harness.engine.handle({ type: 'seek', requestId: 1, timeMyr: 2 });
     harness.engine.handle({
       type: 'loadCheckpoint',
@@ -306,7 +308,7 @@ describe('worker engine control', () => {
       event.type === 'error' ? [event.message] : [],
     );
     expect(errors).toHaveLength(3);
-    expect(errors[0]).toMatch(/stage B/);
+    expect(errors[0]).toMatch(/not been computed/);
     expect(errors[2]).toMatch(/Stale/);
   }, 60_000);
 });

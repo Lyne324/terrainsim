@@ -31,6 +31,10 @@ export const SIMULATION_DEFAULTS = {
 // thins retained frames if actual bytes ever exceed it.
 export const PLAYBACK_DEFAULTS = {
   frameMemoryBudgetBytes: 400_000_000,
+  /** Checkpoint capture interval, steps (spec 7.3, stage B). */
+  checkpointIntervalSteps: 50,
+  /** Retained checkpoint memory budget (spec 7.3, stage B). */
+  checkpointMemoryBudgetBytes: 200_000_000,
   bytesPerMegabyte: 1_000_000,
   /** 1x playback speed, Myr per real second (spec 7.5). */
   baseMyrPerSecond: 10,

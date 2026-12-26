@@ -1,14 +1,21 @@
-// Worker message protocol (spec 10.4, M6 stage A). Commands
-// flow main -> worker, events worker -> main, both as
-// discriminated unions. The worker owns the whole simulation
-// state; the main thread receives only frames and metadata,
-// with frame buffers transferred rather than copied.
+// Worker message protocol (spec 10.4, M6 stages A/B).
+// Commands flow main -> worker, events worker -> main, both
+// as discriminated unions. The worker owns the whole
+// simulation state; the main thread receives only frames,
+// metadata and checkpoint buffers, transferred rather than
+// copied.
 //
-// seek / loadCheckpoint / checkpointReady are part of the
-// spec 10.4 vocabulary but belong to stage B (checkpoints);
-// in stage A the worker answers them with an error. Playback
-// seeking within retained frames is a main-thread operation
-// and needs no worker command.
+// Playback seeking within retained frames is a main-thread
+// operation. The worker seek command recomputes an unsaved
+// step from the nearest retained checkpoint (spec 7.3) and
+// answers with a seekFrame event; it never disturbs the
+// main computation state. loadCheckpoint replaces the main
+// computation state with a serialized checkpoint and
+// answers with ready (the main thread rebuilds its frame
+// history from that step). checkpointReady is emitted for
+// every captured checkpoint with a serialized copy the main
+// thread may retain (stage C persists it); the worker keeps
+// its own retained series for recompute.
 
 import type { InitialGenerationConfig } from '../core/init/types.ts';
 import type { HotspotSnapshot, PlaybackFrame } from '../playback/frame.ts';
@@ -50,6 +57,7 @@ export type WorkerCommand =
       process: SimulationProcessSettings;
       durationMyr: number;
       frameMemoryBudgetBytes: number;
+      checkpointMemoryBudgetBytes: number;
     }
   | { type: 'run'; requestId: number }
   | { type: 'pause'; requestId: number }
@@ -69,6 +77,8 @@ export interface WorkerMetadata {
   durationMyr: number;
   totalSteps: number;
   frameIntervalSteps: number;
+  checkpointIntervalSteps: number;
+  checkpointBudgetBytes: number;
   plateCapacity: number;
   hotspots: HotspotSnapshot;
 }
@@ -85,6 +95,7 @@ export type WorkerEvent =
       requestId: number;
       hotspots: HotspotSnapshot;
       frameIntervalSteps: number;
+      checkpointIntervalSteps: number;
     }
   | {
       type: 'progress';
@@ -95,5 +106,16 @@ export type WorkerEvent =
       computedTimeMyr: number;
     }
   | { type: 'frameReady'; requestId: number; frame: PlaybackFrame }
-  | { type: 'checkpointReady'; requestId: number; checkpoint: ArrayBuffer }
+  | { type: 'seekFrame'; requestId: number; frame: PlaybackFrame }
+  | {
+      type: 'checkpointReady';
+      requestId: number;
+      step: number;
+      timeMyr: number;
+      byteLength: number;
+      retainedCount: number;
+      retainedBytes: number;
+      intervalSteps: number;
+      checkpoint: ArrayBuffer;
+    }
   | { type: 'error'; requestId: number; message: string };
