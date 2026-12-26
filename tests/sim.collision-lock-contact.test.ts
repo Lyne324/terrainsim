@@ -2,11 +2,12 @@
 // while the continental-continental contact length of a
 // pair (CC convergent segments x mean spacing x radius) is
 // below the minimum, the locking timer does not advance
-// and resets to 0. Default 0 reproduces the original
-// behaviour (pinned by the golden hashes).
+// and resets to 0. The default is 1000 km since M6
+// (2026-12-26); 0 reproduces the original behaviour in
+// which any contact length can lock.
 //
 // n=6 seed 3 locks at step 27 through a 112 km contact at
-// the default, which makes it a compact fixture.
+// 0, which makes it a compact fixture.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -48,7 +49,7 @@ function maxLockTimer(state: SimState): number {
 }
 
 describe('collisionLockMinContactKm', () => {
-  it('locks through a short contact at the default 0', () => {
+  it('locks through a short contact at 0', () => {
     const state = makeState(0);
     for (let step = 0; step < 40; step += 1) stepSimulation(state);
     expect(lockCount(state)).toBeGreaterThanOrEqual(1);

@@ -4,6 +4,11 @@
 // lock, small-plate merges and a continental rift (asserted
 // below from the event log), so the hash pins the
 // local = Q[new]^-1 * world conversion on all three paths.
+// Hash updated 2026-12-26 when the collision-lock minimum
+// contact length default became 1000 km (was 0): the
+// interval still contains all three event kinds, and the
+// alpha = 0 / events-off goldens and the 50-step
+// all-defaults hash were unchanged.
 // The older golden files (sim.golden.test.ts,
 // sim.golden-m4.test.ts) never merge or split within their
 // 50 steps and cannot see this behaviour. Hash definition
@@ -106,6 +111,6 @@ describe('sim golden hash (merge/split interval, all defaults)', () => {
     expect(
       eventCount(state, EVENT_CONTINENTAL_RIFT),
     ).toBeGreaterThanOrEqual(1);
-    expect(hashState(state)).toBe('1f91ed5eed353aa5');
+    expect(hashState(state)).toBe('48d601a11589a257');
   }, 180_000);
 });

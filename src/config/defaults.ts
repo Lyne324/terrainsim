@@ -522,9 +522,21 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // times the grid mean spacing times the radius (the same
   // definition the M6 merge diagnostics report). While the
   // contact is shorter than this, the locking timer resets
-  // to 0. 0 (default) reproduces the original behaviour:
-  // any contact length can lock.
-  collisionLockMinContactKm: 0,
+  // to 0. Enabled at 1000 km in M6 (2026-12-26) after the
+  // 0/1000/2000/3000 km comparison: at 0 the diagnostic runs
+  // locked 15 times, 7 of them through contacts of at most
+  // 1000 km (shortest 112 km), and the reference layout
+  // collapsed 8 -> 3 plates through early short-contact
+  // locks; at 1000 km the short-contact locks disappear
+  // (8 locks, shortest 1674 km) and the reference layout
+  // ends 8 -> 6. The cost is the supercontinent cycle,
+  // 1/10 seeds at 0 and 0/10 at 1000 km and above: the one
+  // assembling seed no longer assembles. Land loss and the
+  // sea-level clamp persist at every value; this parameter
+  // only stops over-merging through short contacts. See
+  // docs/ARCHITECTURE.md. 0 restores the original
+  // behaviour (any contact length can lock).
+  collisionLockMinContactKm: 1000,
   eventSlabBreakoffEnabled: true,
   // This long after continental collision begins for a pair,
   // its subduction flags are cleared (slab pull becomes 0).
