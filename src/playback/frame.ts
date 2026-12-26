@@ -284,6 +284,19 @@ export class FrameStore {
     return this.frames[index] ?? null;
   }
 
+  /** All retained frames, ascending (history snapshot). */
+  allFrames(): PlaybackFrame[] {
+    return [...this.frames];
+  }
+
+  /** Drops frames after step (resume-from-here, stage C). */
+  truncateAfter(step: number): void {
+    while (this.frames.length > 0 && this.latest!.step > step) {
+      this.bytes -= frameByteLength(this.latest!);
+      this.frames.pop();
+    }
+  }
+
   add(frame: PlaybackFrame): FrameStoreAddResult {
     const frameBytes = frameByteLength(frame);
     if (frameBytes > this.memoryBudgetBytes) {

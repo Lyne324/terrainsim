@@ -20,13 +20,26 @@ import {
   type PlaybackFrame,
 } from '../playback/frame.ts';
 import { advancePlayback, clampPlaybackSpeed } from '../playback/clock.ts';
+import {
+  cloneHistorySnapshot,
+  type HistorySnapshot,
+} from '../playback/history.ts';
+import {
+  deleteHistory,
+  listHistories,
+  loadHistory,
+  saveHistory,
+  type HistorySummary,
+} from '../io/history.ts';
 import type {
   ComputeStatus,
+  EditLogEntry,
+  SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
   WorkerEvent,
 } from '../worker/protocol.ts';
-import PlaybackBar from './PlaybackBar.tsx';
+import PlaybackBar, { EVENT_LABELS } from './PlaybackBar.tsx';
 import {
   createGlobe,
   ELEVATION_COLOR_LEGEND,
@@ -275,6 +288,24 @@ export default function App() {
   // Latest checkpoint buffer received from the worker, kept
   // for stage C persistence; the worker retains the series.
   const latestCheckpointRef = useRef<ArrayBuffer | null>(null);
+  // Stage C history state: retained checkpoint buffers,
+  // edit/event logs and inactive branch snapshots. The
+  // active history lives in the worker + frame store; these
+  // mirrors let the main thread snapshot, branch and persist
+  // it without holding calculation state.
+  const checkpointsRef = useRef(new Map<number, ArrayBuffer>());
+  const editLogRef = useRef<EditLogEntry[]>([]);
+  const eventsRef = useRef<SimEventRecord[]>([]);
+  const historyMetaRef = useRef<{
+    id: string;
+    name: string;
+    initialConfig: InitialGenerationConfig;
+    initialProcess: SimulationProcessSettings;
+    frameBudgetBytes: number;
+    checkpointBudgetBytes: number;
+  } | null>(null);
+  const pendingLoadRef = useRef<HistorySnapshot | null>(null);
+  const branchCounterRef = useRef(1);
   // Recomputed frame at an unsaved step (worker seek),
   // displayed until playback moves away from that step.
   const transientFrameRef = useRef<PlaybackFrame | null>(null);
@@ -361,7 +392,13 @@ export default function App() {
   const [seaLevelMode, setSeaLevelMode] = useState<
     'fixed' | 'keepLandFraction'
   >(SIMULATION_PROCESS_DEFAULTS.seaLevelMode);
-  const [eventToggles, setEventToggles] = useState({
+  const [eventToggles, setEventToggles] = useState<{
+    eventCollisionLockEnabled: boolean;
+    eventSlabBreakoffEnabled: boolean;
+    eventSmallPlateMergeEnabled: boolean;
+    eventSubductionInitiationEnabled: boolean;
+    eventContinentalRiftEnabled: boolean;
+  }>({
     eventCollisionLockEnabled:
       SIMULATION_PROCESS_DEFAULTS.eventCollisionLockEnabled,
     eventSlabBreakoffEnabled:
@@ -406,6 +443,18 @@ export default function App() {
   const [checkpointBytes, setCheckpointBytes] = useState(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [events, setEvents] = useState<SimEventRecord[]>([]);
+  const [editLogCount, setEditLogCount] = useState(0);
+  const [seekProgress, setSeekProgress] = useState<{
+    recomputedSteps: number;
+    totalSteps: number;
+  } | null>(null);
+  const [branches, setBranches] = useState<HistorySnapshot[]>([]);
+  const [activeHistoryName, setActiveHistoryName] = useState('履歴1');
+  const [savedHistories, setSavedHistories] = useState<HistorySummary[]>([]);
+  const [storageMessage, setStorageMessage] = useState<string | null>(null);
+  const [omegaPlateId, setOmegaPlateId] = useState(0);
+  const [omegaFactor, setOmegaFactor] = useState(0.5);
 
   const parsedSeed = Number(seedText);
   const seedIsValid =
@@ -529,6 +578,14 @@ export default function App() {
           worldRef.current = nextWorld;
           transientFrameRef.current = null;
           latestCheckpointRef.current = null;
+          if (pendingLoadRef.current === null) {
+            checkpointsRef.current = new Map();
+            editLogRef.current = [];
+            eventsRef.current = [];
+            setEvents([]);
+            setEditLogCount(0);
+            setBranches([]);
+          }
           completedStepsRef.current = frame.step;
           positionRef.current = frame.timeMyr;
           computedFrameTimeRef.current = frame.timeMyr;
@@ -545,6 +602,11 @@ export default function App() {
             current !== null && current < grid.cellCount ? current : null,
           );
           setIsGenerating(false);
+          if (pendingLoadRef.current !== null) {
+            const snapshot = pendingLoadRef.current;
+            pendingLoadRef.current = null;
+            applySnapshotRef.current(snapshot);
+          }
         } else if (event.type === 'frameReady') {
           const currentWorld = worldRef.current;
           if (currentWorld === null) return;
@@ -568,13 +630,59 @@ export default function App() {
             });
           }
         } else if (event.type === 'seekFrame') {
+          setSeekProgress(null);
           transientFrameRef.current = event.frame;
           positionRef.current = event.frame.timeMyr;
           setPlaybackPositionMyr(event.frame.timeMyr);
           setWaitingForCompute(false);
           displayAt(event.frame.timeMyr, true);
+        } else if (event.type === 'seekProgress') {
+          setSeekProgress({
+            recomputedSteps: event.recomputedSteps,
+            totalSteps: event.totalRecomputeSteps,
+          });
+        } else if (event.type === 'seekCancelled') {
+          setSeekProgress(null);
+        } else if (event.type === 'editApplied') {
+          editLogRef.current = [...editLogRef.current, event.entry];
+          setEditLogCount(editLogRef.current.length);
+        } else if (event.type === 'eventLog') {
+          eventsRef.current = event.reset
+            ? event.events
+            : [...eventsRef.current, ...event.events];
+          setEvents(eventsRef.current);
+        } else if (event.type === 'historyReplaced') {
+          const currentWorld = worldRef.current;
+          setSeekProgress(null);
+          completedStepsRef.current = event.completedSteps;
+          setCompletedSteps(event.completedSteps);
+          computeStatusRef.current =
+            event.completedSteps >= event.metadata.totalSteps
+              ? 'complete'
+              : 'paused';
+          setComputeStatus(computeStatusRef.current);
+          if (event.reason === 'resume' && currentWorld !== null) {
+            currentWorld.frameStore.truncateAfter(event.completedSteps);
+            currentWorld.frameStore.add(event.frame);
+            checkpointsRef.current = new Map(
+              [...checkpointsRef.current].filter(
+                ([step]) => step <= event.completedSteps,
+              ),
+            );
+            // Edit-log entries after the resume step stay as
+            // unapplied future and replay on recompute.
+            setEditLogCount(editLogRef.current.length);
+            computedFrameTimeRef.current = event.frame.timeMyr;
+            setComputedTimeMyr(event.frame.timeMyr);
+            setFrameBytes(currentWorld.frameStore.byteLength);
+            positionRef.current = event.frame.timeMyr;
+            setPlaybackPositionMyr(event.frame.timeMyr);
+            transientFrameRef.current = null;
+            displayAt(event.frame.timeMyr, true);
+          }
         } else if (event.type === 'checkpointReady') {
           latestCheckpointRef.current = event.checkpoint;
+          checkpointsRef.current.set(event.step, event.checkpoint);
           setCheckpointIntervalSteps(event.intervalSteps);
           setCheckpointCount(event.retainedCount);
           setCheckpointBytes(event.retainedBytes);
@@ -593,6 +701,7 @@ export default function App() {
             displayAt(positionRef.current, true);
           }
         } else if (event.type === 'error') {
+          setSeekProgress(null);
           setError(event.message);
           setIsGenerating(false);
           playingRef.current = false;
@@ -604,6 +713,10 @@ export default function App() {
       }
     },
     [displayAt, sendCommand],
+  );
+
+  const applySnapshotRef = useRef<(snapshot: HistorySnapshot) => void>(
+    () => {},
   );
 
   const ensureWorker = useCallback((): Worker => {
@@ -643,6 +756,16 @@ export default function App() {
     positionRef.current = 0;
     setPlaybackPositionMyr(0);
     setFrameBytes(0);
+    if (pendingLoadRef.current === null) {
+      historyMetaRef.current = {
+        id: `history-${request.generation}`,
+        name: `履歴${request.generation + 1}`,
+        initialConfig: request.config,
+        initialProcess: request.process,
+        frameBudgetBytes: request.frameMemoryBudgetBytes,
+        checkpointBudgetBytes: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      };
+    }
     const worker = ensureWorker();
     worker.postMessage({
       type: 'init',
@@ -1057,6 +1180,370 @@ export default function App() {
     sendProcessEdit(currentProcessSettings({ hotspotSeed: nextSeed }));
   };
 
+  // ---- Stage C: histories, branches, persistence ----
+
+  const applyProcessToUi = (settings: ProcessSettings): void => {
+    setMotionAlpha(settings.motionAlpha);
+    setMotionTau(settings.motionRelaxationTauMyr);
+    setSeaLevelMode(settings.seaLevelMode);
+    setEventToggles({
+      eventCollisionLockEnabled: settings.eventCollisionLockEnabled,
+      eventSlabBreakoffEnabled: settings.eventSlabBreakoffEnabled,
+      eventSmallPlateMergeEnabled: settings.eventSmallPlateMergeEnabled,
+      eventSubductionInitiationEnabled:
+        settings.eventSubductionInitiationEnabled,
+      eventContinentalRiftEnabled: settings.eventContinentalRiftEnabled,
+    });
+    setVolcanoEnabled(settings.volcanoEnabled);
+    setErosionEnabled(settings.erosionEnabled);
+    setErosionCoefficientK(settings.erosionCoefficientK);
+    setHotspotCount(settings.hotspotCount);
+    setHotspotSeed(settings.hotspotSeed);
+  };
+
+  const snapshotCurrent = (
+    id: string,
+    name: string,
+  ): HistorySnapshot | null => {
+    const currentWorld = worldRef.current;
+    const meta = historyMetaRef.current;
+    if (currentWorld === null || meta === null) return null;
+    return {
+      id,
+      name,
+      seed: currentWorld.seed,
+      subdivision: currentWorld.subdivision,
+      initialConfig: structuredClone(meta.initialConfig),
+      initialProcess: { ...meta.initialProcess },
+      process: currentProcessSettings(),
+      durationMyr: currentWorld.durationMyr,
+      totalSteps: currentWorld.totalSteps,
+      dtMyr: currentWorld.dtMyr,
+      frameIntervalSteps: currentWorld.frameIntervalSteps,
+      plateCapacity: currentWorld.plateCapacity,
+      frameBudgetBytes: meta.frameBudgetBytes,
+      checkpointBudgetBytes: meta.checkpointBudgetBytes,
+      completedSteps: completedStepsRef.current,
+      positionMyr: positionRef.current,
+      editLog: structuredClone(editLogRef.current),
+      events: structuredClone(eventsRef.current),
+      frames: currentWorld.frameStore.allFrames(),
+      checkpoints: [...checkpointsRef.current.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([step, buffer]) => ({ step, buffer })),
+    };
+  };
+
+  const applySnapshot = (snapshot: HistorySnapshot): void => {
+    let grid = gridCacheRef.current.get(snapshot.subdivision);
+    if (grid === undefined) {
+      grid = createSphereGrid(snapshot.subdivision);
+      gridCacheRef.current.set(snapshot.subdivision, grid);
+    }
+    const frameStore = new FrameStore(snapshot.frameBudgetBytes);
+    frameStore.clear(snapshot.frameIntervalSteps);
+    for (const frame of snapshot.frames) frameStore.add(frame);
+    const display = createDisplayBuffers(
+      grid.cellCount,
+      snapshot.plateCapacity,
+      {
+        count: 0,
+        position: new Float64Array(0),
+        strength: new Float64Array(0),
+      },
+    );
+    const nextWorld: WorldState = {
+      grid,
+      display,
+      frameStore,
+      seed: snapshot.seed,
+      subdivision: snapshot.subdivision,
+      durationMyr: snapshot.durationMyr,
+      totalSteps: snapshot.totalSteps,
+      dtMyr: snapshot.dtMyr,
+      frameIntervalSteps: snapshot.frameIntervalSteps,
+      plateCapacity: snapshot.plateCapacity,
+    };
+    worldRef.current = nextWorld;
+    frameBudgetRef.current = snapshot.frameBudgetBytes;
+    historyMetaRef.current = {
+      id: snapshot.id,
+      name: snapshot.name,
+      initialConfig: structuredClone(snapshot.initialConfig),
+      initialProcess: { ...snapshot.initialProcess },
+      frameBudgetBytes: snapshot.frameBudgetBytes,
+      checkpointBudgetBytes: snapshot.checkpointBudgetBytes,
+    };
+    checkpointsRef.current = new Map(
+      snapshot.checkpoints.map((checkpoint) => [
+        checkpoint.step,
+        checkpoint.buffer,
+      ]),
+    );
+    editLogRef.current = structuredClone(snapshot.editLog);
+    eventsRef.current = structuredClone(snapshot.events);
+    setEvents(eventsRef.current);
+    setEditLogCount(editLogRef.current.length);
+    setActiveHistoryName(snapshot.name);
+    applyProcessToUi(snapshot.process);
+    setSeedText(String(snapshot.seed));
+    setSubdivision(snapshot.subdivision);
+    setDurationMyr(snapshot.durationMyr);
+    completedStepsRef.current = snapshot.completedSteps;
+    setCompletedSteps(snapshot.completedSteps);
+    computedFrameTimeRef.current = snapshot.completedSteps * snapshot.dtMyr;
+    setComputedTimeMyr(computedFrameTimeRef.current);
+    positionRef.current = snapshot.positionMyr;
+    setPlaybackPositionMyr(snapshot.positionMyr);
+    transientFrameRef.current = null;
+    lastDisplayedRef.current = null;
+    playingRef.current = false;
+    setIsPlaying(false);
+    setWorld(nextWorld);
+    setFrameBytes(frameStore.byteLength);
+    setFrameIntervalSteps(snapshot.frameIntervalSteps);
+    displayAt(snapshot.positionMyr, true);
+    sendCommand({
+      type: 'loadHistory',
+      requestId: requestIdRef.current,
+      checkpoints: snapshot.checkpoints.map((checkpoint) =>
+        checkpoint.buffer.slice(0),
+      ),
+      editLog: structuredClone(snapshot.editLog),
+      targetStep: snapshot.completedSteps,
+      totalSteps: snapshot.totalSteps,
+      frameIntervalSteps: snapshot.frameIntervalSteps,
+      process: { ...snapshot.initialProcess },
+    });
+  };
+  applySnapshotRef.current = applySnapshot;
+
+  /** Restores a snapshot, re-initialising the worker first
+   * when the subdivision differs from the current run. */
+  const restoreSnapshot = (snapshot: HistorySnapshot): void => {
+    const currentWorld = worldRef.current;
+    if (
+      currentWorld !== null &&
+      currentWorld.subdivision === snapshot.subdivision
+    ) {
+      applySnapshot(snapshot);
+      return;
+    }
+    pendingLoadRef.current = snapshot;
+    setRequest(
+      makeRequest(
+        request.generation + 1,
+        snapshot.subdivision,
+        snapshot.seed,
+        snapshot.initialConfig.initial.crust,
+        snapshot.initialConfig.initial.plates,
+        snapshot.initialConfig.initial.motion,
+        snapshot.initialProcess,
+        snapshot.durationMyr,
+        snapshot.frameBudgetBytes,
+      ),
+    );
+  };
+
+  const handleResumeFromHere = (): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    if (
+      !window.confirm(
+        `${step} ステップより後の履歴（フレーム・チェックポイント・イベント）を破棄して、ここから再開します。編集ログは残り、再計算で再適用されます。よろしいですか？`,
+      )
+    ) {
+      return;
+    }
+    playingRef.current = false;
+    setIsPlaying(false);
+    sendCommand({
+      type: 'resumeFrom',
+      requestId: requestIdRef.current,
+      step,
+    });
+  };
+
+  const handleBranch = (): void => {
+    const currentWorld = worldRef.current;
+    const meta = historyMetaRef.current;
+    if (currentWorld === null || meta === null) return;
+    const kept = snapshotCurrent(meta.id, meta.name);
+    if (kept === null) return;
+    branchCounterRef.current += 1;
+    const branchName = `分岐${branchCounterRef.current}`;
+    setBranches((current) => [
+      ...current.filter((branch) => branch.id !== kept.id),
+      cloneHistorySnapshot(kept),
+    ]);
+    const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    historyMetaRef.current = {
+      ...meta,
+      id: `branch-${Date.now()}-${branchCounterRef.current}`,
+      name: branchName,
+    };
+    setActiveHistoryName(branchName);
+    playingRef.current = false;
+    setIsPlaying(false);
+    // The new branch continues from the current position;
+    // the kept snapshot retains the full original history.
+    sendCommand({
+      type: 'resumeFrom',
+      requestId: requestIdRef.current,
+      step,
+    });
+    setStorageMessage(
+      `${kept.name} を残し、${branchName} として ${step} ステップから続けます`,
+    );
+  };
+
+  const handleSwitchBranch = (target: HistorySnapshot): void => {
+    const meta = historyMetaRef.current;
+    const current = meta === null ? null : snapshotCurrent(meta.id, meta.name);
+    setBranches((branchesNow) => {
+      const rest = branchesNow.filter((branch) => branch.id !== target.id);
+      return current === null ? rest : [...rest, cloneHistorySnapshot(current)];
+    });
+    restoreSnapshot(cloneHistorySnapshot(target));
+  };
+
+  const refreshSavedHistories = useCallback((): void => {
+    listHistories()
+      .then(setSavedHistories)
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshSavedHistories();
+  }, [refreshSavedHistories]);
+
+  const handleSaveHistory = (): void => {
+    const meta = historyMetaRef.current;
+    if (meta === null) return;
+    const snapshot = snapshotCurrent(meta.id, meta.name);
+    if (snapshot === null) return;
+    setStorageMessage('保存中…');
+    saveHistory(snapshot)
+      .then((result) => {
+        setStorageMessage(
+          `保存しました（${(result.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte).toFixed(1)} MB、フレーム${result.storedFrames}件・チェックポイント${result.storedCheckpoints}件${result.thinnedFrames || result.thinnedCheckpoints ? '、容量のため間引きあり' : ''}）`,
+        );
+        refreshSavedHistories();
+      })
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  };
+
+  const handleRestoreHistory = (summary: HistorySummary): void => {
+    if (
+      !window.confirm(
+        `「${summary.name}」を復元します。現在の未保存の履歴は失われます。よろしいですか？`,
+      )
+    ) {
+      return;
+    }
+    loadHistory(summary.id)
+      .then((snapshot) => {
+        setBranches([]);
+        restoreSnapshot(snapshot);
+        setStorageMessage(`「${summary.name}」を復元しました`);
+      })
+      .catch((caught: unknown) => {
+        // Corrupt/quota errors land here; running state is
+        // untouched because nothing was applied yet.
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  };
+
+  const handleDeleteHistory = (summary: HistorySummary): void => {
+    if (!window.confirm(`保存「${summary.name}」を削除しますか？`)) return;
+    deleteHistory(summary.id)
+      .then(() => {
+        setStorageMessage(`「${summary.name}」を削除しました`);
+        refreshSavedHistories();
+      })
+      .catch((caught: unknown) => {
+        setStorageMessage(
+          caught instanceof Error ? caught.message : String(caught),
+        );
+      });
+  };
+
+  const handleEventJump = (event: SimEventRecord): void => {
+    seekTo(event.timeMyr);
+    const [x, y, z] = event.position;
+    const latitude = (Math.asin(Math.max(-1, Math.min(1, z))) * 180) / Math.PI;
+    const longitude = (Math.atan2(y, x) * 180) / Math.PI;
+    if (viewModeRef.current === '3d') {
+      globeRef.current?.focusOn(latitude, longitude);
+    } else {
+      setCenterLatitude(latitude);
+      setCenterLongitude(longitude);
+      mapRef.current?.setCenter(latitude, longitude);
+    }
+    setStorageMessage(
+      `${EVENT_LABELS[event.type] ?? 'イベント'} ${event.timeMyr.toFixed(0)} Myr（プレート ${event.plateA}・${event.plateB}）`,
+    );
+  };
+
+  const handlePlateOmegaEdit = (): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const index = currentWorld.frameStore.indexAtOrBefore(positionRef.current);
+    const frame = index >= 0 ? currentWorld.frameStore.frameAt(index) : null;
+    if (frame === null) return;
+    const slot = frame.plateIds.indexOf(omegaPlateId);
+    if (slot < 0 || frame.plateActive[slot] !== 1) {
+      setStorageMessage(
+        `プレート ${omegaPlateId} は現在のフレームにありません`,
+      );
+      return;
+    }
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      edit: {
+        kind: 'plateOmega',
+        plateId: omegaPlateId,
+        omega: [
+          frame.omega[slot * 3]! * omegaFactor,
+          frame.omega[slot * 3 + 1]! * omegaFactor,
+          frame.omega[slot * 3 + 2]! * omegaFactor,
+        ],
+      },
+    });
+    setStorageMessage(
+      `プレート ${omegaPlateId} のωを ${omegaFactor} 倍にしました（編集ログに記録）`,
+    );
+  };
+
+  // Debug/verification hook for browser checks.
+  useEffect(() => {
+    const hook = {
+      getState: () => ({
+        completedSteps: completedStepsRef.current,
+        positionMyr: positionRef.current,
+        computeStatus: computeStatusRef.current,
+        events: eventsRef.current.length,
+        editLog: editLogRef.current.length,
+        checkpoints: [...checkpointsRef.current.keys()],
+        branches: branches.length,
+        activeHistoryName,
+      }),
+    };
+    (window as unknown as { __tectosim?: typeof hook }).__tectosim = hook;
+  }, [branches, activeHistoryName]);
+
   const activeCell =
     world !== null && selectedCell !== null
       ? {
@@ -1469,6 +1956,125 @@ export default function App() {
           </p>
         </section>
 
+        <section className="simulation-section" aria-label="履歴・分岐・保存">
+          <div className="section-heading">
+            <h2>履歴・分岐・保存</h2>
+            <span>{activeHistoryName}</span>
+          </div>
+          <p className="field-note">
+            編集ログ {editLogCount} 件 · イベント {events.length} 件。
+            編集（α・海面・イベントON/OFF・ωなど）はステップ番号つきで記録され、再計算で再適用されます。
+          </p>
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleResumeFromHere}
+            >
+              ここから再開
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleBranch}
+            >
+              分岐して保存
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleSaveHistory}
+            >
+              IndexedDBに保存
+            </button>
+          </div>
+          {branches.length > 0 && (
+            <ul className="history-list" aria-label="分岐した履歴">
+              {branches.map((branch) => (
+                <li key={branch.id}>
+                  <span className="history-name">{branch.name}</span>
+                  <span>
+                    {branch.completedSteps}/{branch.totalSteps} ステップ
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleSwitchBranch(branch)}
+                  >
+                    この履歴に切り替え
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {savedHistories.length > 0 && (
+            <ul className="history-list" aria-label="保存済み履歴">
+              {savedHistories.map((summary) => (
+                <li key={summary.id}>
+                  <span className="history-name">{summary.name}</span>
+                  <span>
+                    seed {summary.seed} · n={summary.subdivision} ·{' '}
+                    {summary.completedSteps}/{summary.totalSteps} ステップ ·{' '}
+                    {(
+                      summary.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte
+                    ).toFixed(1)}{' '}
+                    MB
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleRestoreHistory(summary)}
+                  >
+                    復元
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleDeleteHistory(summary)}
+                  >
+                    削除
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <label className="compact-field">
+            <span>プレートω編集: プレートID</span>
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={omegaPlateId}
+              onChange={(event) => setOmegaPlateId(Number(event.target.value))}
+            />
+          </label>
+          <label className="compact-field">
+            <span>ωの倍率</span>
+            <input
+              type="number"
+              step={0.1}
+              value={omegaFactor}
+              onChange={(event) => setOmegaFactor(Number(event.target.value))}
+            />
+          </label>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={world === null}
+            onClick={handlePlateOmegaEdit}
+          >
+            ωを適用（次ステップから）
+          </button>
+          {storageMessage !== null && (
+            <p className="field-note" role="status">
+              {storageMessage}
+            </p>
+          )}
+        </section>
+
         <section className="display-section" aria-label="表示設定">
           <h2>表示レイヤー</h2>
           <label className="compact-field">
@@ -1641,6 +2247,15 @@ export default function App() {
         }
         onComputeCancel={() =>
           sendCommand({ type: 'cancel', requestId: requestIdRef.current })
+        }
+        events={events}
+        onEventJump={handleEventJump}
+        seekProgress={seekProgress}
+        onCancelSeek={() =>
+          sendCommand({
+            type: 'cancelSeek',
+            requestId: requestIdRef.current,
+          })
         }
       />
 

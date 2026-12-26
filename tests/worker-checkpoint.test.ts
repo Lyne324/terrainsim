@@ -156,6 +156,9 @@ describe('worker checkpoints and seek (stage B)', () => {
     harness.engine.handle({ type: 'seek', requestId: 1, timeMyr: 73 });
     harness.engine.handle({ type: 'seek', requestId: 1, timeMyr: 74 });
     harness.engine.handle({ type: 'seek', requestId: 1, timeMyr: 30 });
+    // Stage C: seek recompute is chunked (progress/cancel),
+    // so queued seeks complete through the scheduler.
+    harness.drain();
     const seekFrames = harness.events.flatMap((event) =>
       event.type === 'seekFrame' ? [event.frame] : [],
     );

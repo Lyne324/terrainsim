@@ -8,7 +8,16 @@
 // independently of playback pause.
 
 import { PLAYBACK_DEFAULTS } from '../config/defaults.ts';
-import type { ComputeStatus } from '../worker/protocol.ts';
+import type { ComputeStatus, SimEventRecord } from '../worker/protocol.ts';
+
+/** Discrete-event labels (spec 7.6), indexed by EVENT_*. */
+export const EVENT_LABELS = [
+  '衝突による固着',
+  'スラブ切断',
+  '小プレートの統合',
+  '沈み込み開始',
+  '大陸リフト',
+] as const;
 
 export interface PlaybackBarProps {
   disabled: boolean;
@@ -40,6 +49,12 @@ export interface PlaybackBarProps {
   onComputeStart: () => void;
   onComputePause: () => void;
   onComputeCancel: () => void;
+  /** Discrete events for the timeline markers (spec 7.6). */
+  events: SimEventRecord[];
+  onEventJump: (event: SimEventRecord) => void;
+  /** Recompute progress while a seek is running, else null. */
+  seekProgress: { recomputedSteps: number; totalSteps: number } | null;
+  onCancelSeek: () => void;
 }
 
 const COMPUTE_STATUS_LABELS: Record<PlaybackBarProps['computeStatus'], string> =
@@ -180,6 +195,29 @@ export default function PlaybackBar(props: PlaybackBarProps) {
         </span>
       </div>
 
+      {props.events.length > 0 && (
+        <div
+          className="playback-events"
+          role="group"
+          aria-label="イベントの目印"
+        >
+          {props.events.map((event, index) => (
+            <button
+              type="button"
+              key={`${event.timeMyr}-${event.type}-${index}`}
+              className={`playback-event-marker event-type-${event.type}`}
+              style={{
+                left: `${durationMyr > 0 ? (event.timeMyr / durationMyr) * 100 : 0}%`,
+              }}
+              title={`${EVENT_LABELS[event.type] ?? 'イベント'} ${event.timeMyr.toFixed(0)} Myr`}
+              aria-label={`${EVENT_LABELS[event.type] ?? 'イベント'} ${event.timeMyr.toFixed(0)} Myrへ移動`}
+              disabled={disabled}
+              onClick={() => props.onEventJump(event)}
+            />
+          ))}
+        </div>
+      )}
+
       <div className="playback-row">
         <input
           className="playback-slider"
@@ -279,6 +317,25 @@ export default function PlaybackBar(props: PlaybackBarProps) {
               キャンセル
             </button>
           </>
+        )}
+        {props.seekProgress !== null && (
+          <span className="playback-seek-progress" role="status">
+            再計算中 {props.seekProgress.recomputedSteps}/
+            {props.seekProgress.totalSteps} ステップ
+            <progress
+              value={
+                props.seekProgress.totalSteps > 0
+                  ? props.seekProgress.recomputedSteps /
+                    props.seekProgress.totalSteps
+                  : 1
+              }
+              max={1}
+              aria-label="再計算進捗"
+            />
+            <button type="button" onClick={props.onCancelSeek}>
+              再計算をキャンセル
+            </button>
+          </span>
         )}
         <span className="playback-frame-info">
           フレーム間隔 {frameIntervalSteps} ステップ ·{' '}

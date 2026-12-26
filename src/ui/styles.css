@@ -592,6 +592,81 @@ p {
   min-width: 8rem;
 }
 
+/* Event markers above the time slider (spec 7.6). */
+.playback-events {
+  position: relative;
+  height: 0.85rem;
+  margin: 0 0.4rem;
+}
+
+.playback-bar .playback-event-marker {
+  position: absolute;
+  top: 50%;
+  width: 0.55rem;
+  height: 0.55rem;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid #101820;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+}
+
+.playback-event-marker.event-type-0 {
+  background: #f5604d;
+}
+.playback-event-marker.event-type-1 {
+  background: #f5c13c;
+}
+.playback-event-marker.event-type-2 {
+  background: #c792ea;
+}
+.playback-event-marker.event-type-3 {
+  background: #4cd973;
+}
+.playback-event-marker.event-type-4 {
+  background: #69c5b4;
+}
+
+.playback-seek-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: #f5c13c;
+  font-variant-numeric: tabular-nums;
+}
+
+.playback-seek-progress progress {
+  width: 6rem;
+  accent-color: #f5c13c;
+}
+
+.history-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.4rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.history-list .history-name {
+  font-weight: 650;
+}
+
+.history-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  margin: 0.4rem 0;
+}
+
 .playback-seek-form {
   display: flex;
   align-items: center;

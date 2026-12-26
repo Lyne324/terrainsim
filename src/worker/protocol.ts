@@ -1,4 +1,4 @@
-// Worker message protocol (spec 10.4, M6 stages A/B).
+// Worker message protocol (spec 10.4, M6 stages A/B/C).
 // Commands flow main -> worker, events worker -> main, both
 // as discriminated unions. The worker owns the whole
 // simulation state; the main thread receives only frames,
@@ -9,13 +9,26 @@
 // operation. The worker seek command recomputes an unsaved
 // step from the nearest retained checkpoint (spec 7.3) and
 // answers with a seekFrame event; it never disturbs the
-// main computation state. loadCheckpoint replaces the main
+// main computation state. Recompute runs in scheduled
+// chunks, reporting seekProgress, and can be cancelled with
+// cancelSeek (stage C). loadCheckpoint replaces the main
 // computation state with a serialized checkpoint and
 // answers with ready (the main thread rebuilds its frame
 // history from that step). checkpointReady is emitted for
 // every captured checkpoint with a serialized copy the main
-// thread may retain (stage C persists it); the worker keeps
-// its own retained series for recompute.
+// thread may retain; the worker keeps its own retained
+// series for recompute.
+//
+// Stage C: every edit the worker applies is recorded in an
+// edit log with the step at which it was applied and
+// reported back as editApplied; recompute replays the log
+// so edited runs reproduce exactly (spec 7.7). Discrete
+// events are reported as eventLog deltas for the timeline
+// markers (spec 7.6). resumeFrom discards the computed
+// history after a step and continues from there;
+// loadHistory restores a whole retained history (branch
+// switch / IndexedDB restore): checkpoint series, edit log
+// and the state recomputed to the history tip.
 
 import type { InitialGenerationConfig } from '../core/init/types.ts';
 import type { HotspotSnapshot, PlaybackFrame } from '../playback/frame.ts';
@@ -24,8 +37,8 @@ import type { HotspotSnapshot, PlaybackFrame } from '../playback/frame.ts';
  * Process settings the UI can change. They are applied by the
  * worker at a step boundary and affect subsequently computed
  * steps; already retained frames are history and do not
- * change. (The edit log that records such changes for
- * reproducibility is stage C.)
+ * change. Each application is recorded in the edit log
+ * (stage C) so recompute can replay it.
  */
 export interface SimulationProcessSettings {
   motionAlpha: number;
@@ -45,7 +58,37 @@ export interface SimulationProcessSettings {
 
 export type WorkerEdit =
   | { kind: 'process'; settings: SimulationProcessSettings }
-  | { kind: 'frameInterval'; intervalSteps: number };
+  | { kind: 'frameInterval'; intervalSteps: number }
+  | {
+      kind: 'plateOmega';
+      plateId: number;
+      /** Angular velocity, world frame, rad/Myr. */
+      omega: [number, number, number];
+    };
+
+/**
+ * One recorded edit (spec 7.7). `step` is the computation
+ * step at which the edit was applied: it affects the
+ * transition from `step` to `step + 1` and later steps.
+ * Recompute from a checkpoint at or before `step` replays
+ * the entry when the scratch state reaches `step`.
+ */
+export interface EditLogEntry {
+  step: number;
+  edit: WorkerEdit;
+}
+
+/** One discrete event for the timeline markers (spec 7.6). */
+export interface SimEventRecord {
+  /** EVENT_* type (core/sim/events.ts). */
+  type: number;
+  timeMyr: number;
+  /** Unit-vector position [x, y, z], z north. */
+  position: [number, number, number];
+  plateA: number;
+  plateB: number;
+  plateNew: number;
+}
 
 export type WorkerCommand =
   | {
@@ -64,7 +107,21 @@ export type WorkerCommand =
   | { type: 'cancel'; requestId: number }
   | { type: 'edit'; requestId: number; edit: WorkerEdit }
   | { type: 'seek'; requestId: number; timeMyr: number }
-  | { type: 'loadCheckpoint'; requestId: number; checkpoint: ArrayBuffer };
+  | { type: 'cancelSeek'; requestId: number }
+  | { type: 'loadCheckpoint'; requestId: number; checkpoint: ArrayBuffer }
+  | { type: 'resumeFrom'; requestId: number; step: number }
+  | {
+      type: 'loadHistory';
+      requestId: number;
+      /** Serialized checkpoints, ascending by step. */
+      checkpoints: ArrayBuffer[];
+      editLog: EditLogEntry[];
+      /** Step the history had computed to (its tip). */
+      targetStep: number;
+      totalSteps: number;
+      frameIntervalSteps: number;
+      process: SimulationProcessSettings;
+    };
 
 export type ComputeStatus =
   'ready' | 'running' | 'paused' | 'cancelled' | 'complete';
@@ -107,6 +164,32 @@ export type WorkerEvent =
     }
   | { type: 'frameReady'; requestId: number; frame: PlaybackFrame }
   | { type: 'seekFrame'; requestId: number; frame: PlaybackFrame }
+  | {
+      type: 'seekProgress';
+      requestId: number;
+      targetStep: number;
+      /** Steps recomputed so far in this seek. */
+      recomputedSteps: number;
+      /** Steps this seek has to recompute in total. */
+      totalRecomputeSteps: number;
+    }
+  | { type: 'seekCancelled'; requestId: number; targetStep: number }
+  | { type: 'editApplied'; requestId: number; entry: EditLogEntry }
+  | {
+      type: 'eventLog';
+      requestId: number;
+      /** True: replace the whole list. False: append. */
+      reset: boolean;
+      events: SimEventRecord[];
+    }
+  | {
+      type: 'historyReplaced';
+      requestId: number;
+      reason: 'resume' | 'load';
+      metadata: WorkerMetadata;
+      frame: PlaybackFrame;
+      completedSteps: number;
+    }
   | {
       type: 'checkpointReady';
       requestId: number;

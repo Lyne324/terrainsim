@@ -57,6 +57,8 @@ export interface Globe {
   setVisible(visible: boolean): void;
   setSelectedCell(cell: number | null): void;
   setExaggeration(exaggeration: number): void;
+  /** Moves the camera to face a lat/lon (event markers). */
+  focusOn(latitudeDeg: number, longitudeDeg: number): void;
   dispose(): void;
 }
 
@@ -830,6 +832,19 @@ export function createGlobe(
     setSelectedCell(cell): void {
       selectedCell = cell;
       setMarker(cell);
+    },
+    focusOn(latitudeDeg, longitudeDeg): void {
+      const latitude = (latitudeDeg * Math.PI) / 180;
+      const longitude = (longitudeDeg * Math.PI) / 180;
+      // Grid unit vector (z north) -> three.js (y up):
+      // (x, y, z) -> (x, z, -y), as in the vertex buffers.
+      const gx = Math.cos(latitude) * Math.cos(longitude);
+      const gy = Math.cos(latitude) * Math.sin(longitude);
+      const gz = Math.sin(latitude);
+      const distance = Math.max(camera.position.length(), 1.2);
+      camera.position.set(gx * distance, gz * distance, -gy * distance);
+      camera.lookAt(0, 0, 0);
+      controls.update();
     },
     setExaggeration(nextExaggeration): void {
       assertExaggeration(nextExaggeration);

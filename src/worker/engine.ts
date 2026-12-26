@@ -1,4 +1,4 @@
-// Simulation worker engine (spec 7.4/10.4, M6 stages A/B).
+// Simulation worker engine (spec 7.4/10.4, M6 stages A/B/C).
 // Owns the grid, initial state and SimState; the main thread
 // never holds calculation state. The engine is
 // transport-free: the worker entry point wires it to
@@ -18,11 +18,22 @@
 // state restored from the nearest retained checkpoint, so
 // the main computation state is never disturbed; stepping
 // forward one step at a time reuses the scratch state.
-// Recompute uses the checkpoint's saved config, so it is
-// exact unless a process edit landed inside the recomputed
-// interval (recording edits for exact replay is stage C).
 // loadCheckpoint replaces the main state with a serialized
 // checkpoint and discards later checkpoints.
+//
+// Stage C: every applied edit is recorded in an edit log
+// with the step at which it landed (spec 7.7); recompute
+// replays log entries as the scratch state reaches their
+// step, so a run edited midway reproduces exactly.
+// Discrete events are reported as eventLog deltas for the
+// timeline markers (spec 7.6). seek recompute is chunked
+// with seekProgress events and can be cancelled.
+// resumeFrom truncates the computed history after a step
+// (checkpoints, edit log, event log) and continues from
+// the recomputed state there. loadHistory restores a whole
+// history (branch switch, IndexedDB restore): the
+// checkpoint series and edit log are replaced and the main
+// state is recomputed to the history tip, replaying edits.
 
 import { PLAYBACK_DEFAULTS } from '../config/defaults.ts';
 import { createSphereGrid } from '../core/grid.ts';
@@ -52,8 +63,11 @@ import {
 } from '../playback/frame.ts';
 import type {
   ComputeStatus,
+  EditLogEntry,
+  SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
+  WorkerEdit,
   WorkerEvent,
   WorkerMetadata,
 } from './protocol.ts';
@@ -69,10 +83,18 @@ const defaultSchedule: WorkerSchedule = (callback) => {
   setTimeout(callback, 0);
 };
 
+interface SeekJob {
+  targetStep: number;
+  /** Scratch step when the job started (progress origin). */
+  startStep: number;
+  cancelled: boolean;
+}
+
 export class SimulationWorkerEngine {
   private requestId = 0;
   private sim: SimState | null = null;
   private process: SimulationProcessSettings | null = null;
+  private initialProcess: SimulationProcessSettings | null = null;
   private seed = 0;
   private subdivision = 0;
   private totalSteps = 0;
@@ -84,6 +106,17 @@ export class SimulationWorkerEngine {
     PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes;
   private scratch: SimState | null = null;
   private scratchCheckpointStep = -1;
+  private editLog: EditLogEntry[] = [];
+  /**
+   * Index of the first edit-log entry not yet applied in the
+   * current timeline. After resumeFrom, entries at/after the
+   * resume step are unapplied and replay as computation
+   * advances again; a new edit truncates that future.
+   */
+  private editPointer = 0;
+  private emittedEventCount = 0;
+  private seekJob: SeekJob | null = null;
+  private seekQueue: number[] = [];
   private status: ComputeStatus = 'ready';
   private running = false;
   private scheduled = false;
@@ -115,6 +148,11 @@ export class SimulationWorkerEngine {
     };
   }
 
+  /** Recorded edit log (copy), for tests and diagnostics. */
+  get editLogForDiagnostics(): EditLogEntry[] {
+    return this.editLog.map((entry) => ({ ...entry }));
+  }
+
   handle(command: WorkerCommand): void {
     try {
       switch (command.type) {
@@ -141,9 +179,21 @@ export class SimulationWorkerEngine {
           this.requireCurrent(command.requestId);
           this.seek(command.timeMyr);
           break;
+        case 'cancelSeek':
+          this.requireCurrent(command.requestId);
+          this.cancelSeek();
+          break;
         case 'loadCheckpoint':
           this.requireCurrent(command.requestId);
           this.loadCheckpoint(command.checkpoint);
+          break;
+        case 'resumeFrom':
+          this.requireCurrent(command.requestId);
+          this.resumeFrom(command.step);
+          break;
+        case 'loadHistory':
+          this.requireCurrent(command.requestId);
+          this.loadHistory(command);
           break;
       }
     } catch (caught) {
@@ -167,6 +217,8 @@ export class SimulationWorkerEngine {
 
   private init(command: Extract<WorkerCommand, { type: 'init' }>): void {
     this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
     this.requestId = command.requestId;
     if (!(command.durationMyr > 0)) {
       throw new RangeError('Duration must be positive');
@@ -208,10 +260,14 @@ export class SimulationWorkerEngine {
 
     this.sim = sim;
     this.process = { ...process };
+    this.initialProcess = { ...process };
     this.seed = command.seed;
     this.subdivision = command.subdivision;
     this.scratch = null;
     this.scratchCheckpointStep = -1;
+    this.editLog = [];
+    this.editPointer = 0;
+    this.emittedEventCount = 0;
     this.totalSteps = Math.max(
       1,
       Math.round(command.durationMyr / sim.config.dtMyr),
@@ -248,6 +304,7 @@ export class SimulationWorkerEngine {
       frameTransferables(frame),
     );
     this.captureAndEmitCheckpoint();
+    this.postEventLog(true);
     this.postProgress();
   }
 
@@ -279,18 +336,38 @@ export class SimulationWorkerEngine {
     this.postProgress();
   }
 
-  private edit(edit: Extract<WorkerCommand, { type: 'edit' }>['edit']): void {
-    const sim = this.sim!;
+  /**
+   * Applies one edit to a state. `previousProcess` is the
+   * process settings in force before the edit, needed to
+   * decide whether hotspots must be regenerated. Returns
+   * the process settings in force after the edit. Pure with
+   * respect to the engine: the same function drives the
+   * main state and recompute replay, which is what makes
+   * edited runs reproduce exactly.
+   */
+  private applyEdit(
+    sim: SimState,
+    edit: WorkerEdit,
+    previousProcess: SimulationProcessSettings,
+  ): SimulationProcessSettings {
     if (edit.kind === 'frameInterval') {
-      if (!Number.isInteger(edit.intervalSteps) || edit.intervalSteps < 1) {
-        throw new RangeError('Frame interval must be a positive integer');
+      // Display-only: no simulation state changes.
+      return previousProcess;
+    }
+    if (edit.kind === 'plateOmega') {
+      const slot = sim.plates.id.indexOf(edit.plateId);
+      if (slot < 0 || sim.plates.active[slot] !== 1) {
+        throw new RangeError(`Plate ${edit.plateId} is not active`);
       }
-      this.frameIntervalSteps = edit.intervalSteps;
-      this.postMetadata();
-      return;
+      if (!edit.omega.every((value) => Number.isFinite(value))) {
+        throw new RangeError('Plate omega must be finite');
+      }
+      sim.plates.omega[slot * 3] = edit.omega[0];
+      sim.plates.omega[slot * 3 + 1] = edit.omega[1];
+      sim.plates.omega[slot * 3 + 2] = edit.omega[2];
+      return previousProcess;
     }
     const settings = edit.settings;
-    const previous = this.process!;
     sim.config.motionAlpha = settings.motionAlpha;
     sim.config.motionRelaxationTauMyr = settings.motionRelaxationTauMyr;
     sim.config.seaLevelMode = settings.seaLevelMode;
@@ -309,15 +386,84 @@ export class SimulationWorkerEngine {
     sim.config.erosionEnabled = settings.erosionEnabled;
     sim.config.erosionCoefficientK = settings.erosionCoefficientK;
     if (
-      settings.hotspotCount !== previous.hotspotCount ||
-      settings.hotspotSeed !== previous.hotspotSeed
+      settings.hotspotCount !== previousProcess.hotspotCount ||
+      settings.hotspotSeed !== previousProcess.hotspotSeed
     ) {
       sim.config.hotspotCount = settings.hotspotCount;
       sim.config.hotspots = null;
       initializeHotspots(sim, settings.hotspotSeed);
-      this.postMetadata();
     }
-    this.process = { ...settings };
+    return { ...settings };
+  }
+
+  private edit(edit: WorkerEdit): void {
+    const sim = this.sim!;
+    if (edit.kind === 'frameInterval') {
+      if (!Number.isInteger(edit.intervalSteps) || edit.intervalSteps < 1) {
+        throw new RangeError('Frame interval must be a positive integer');
+      }
+      this.frameIntervalSteps = edit.intervalSteps;
+      this.postMetadata();
+    } else {
+      const previous = this.process!;
+      this.process = this.applyEdit(sim, edit, previous);
+      if (
+        edit.kind === 'process' &&
+        (edit.settings.hotspotCount !== previous.hotspotCount ||
+          edit.settings.hotspotSeed !== previous.hotspotSeed)
+      ) {
+        this.postMetadata();
+      }
+    }
+    // A new edit supersedes any not-yet-replayed future
+    // entries left over from before a resume.
+    this.editLog = this.editLog.filter(
+      (existing, index) => index < this.editPointer || existing.step < sim.step,
+    );
+    const entry: EditLogEntry = { step: sim.step, edit };
+    this.editLog.push(entry);
+    this.editPointer = this.editLog.length;
+    this.post({ type: 'editApplied', requestId: this.requestId, entry });
+  }
+
+  /**
+   * Process settings in force just before `step`, derived
+   * from the initial settings and the edit log. Recompute
+   * starting at a checkpoint uses this to replay later
+   * process edits (hotspot regeneration depends on it).
+   */
+  private processBeforeStep(step: number): SimulationProcessSettings {
+    let process = { ...this.initialProcess! };
+    for (const entry of this.editLog) {
+      if (entry.step >= step) break;
+      if (entry.edit.kind === 'process') {
+        process = { ...entry.edit.settings };
+      }
+    }
+    return process;
+  }
+
+  /**
+   * Steps a scratch/main state forward to targetStep,
+   * replaying edit-log entries as their step is reached.
+   * Entries before the state's current step are already
+   * reflected in a restored checkpoint and are skipped.
+   */
+  private stepWithEditLog(
+    sim: SimState,
+    targetStep: number,
+    process: SimulationProcessSettings,
+  ): SimulationProcessSettings {
+    let current = process;
+    while (sim.step < targetStep) {
+      for (const entry of this.editLog) {
+        if (entry.step === sim.step) {
+          current = this.applyEdit(sim, entry.edit, current);
+        }
+      }
+      stepSimulation(sim);
+    }
+    return current;
   }
 
   private metadata(): WorkerMetadata {
@@ -370,10 +516,42 @@ export class SimulationWorkerEngine {
     );
   }
 
+  /** Reports discrete events not yet sent (spec 7.6). */
+  private postEventLog(reset: boolean): void {
+    const log = this.sim!.eventLog;
+    const from = reset ? 0 : this.emittedEventCount;
+    const events: SimEventRecord[] = [];
+    for (let index = from; index < log.count; index += 1) {
+      events.push({
+        type: log.type[index]!,
+        timeMyr: log.timeMyr[index]!,
+        position: [
+          log.position[index * 3]!,
+          log.position[index * 3 + 1]!,
+          log.position[index * 3 + 2]!,
+        ],
+        plateA: log.plateA[index]!,
+        plateB: log.plateB[index]!,
+        plateNew: log.plateNew[index]!,
+      });
+    }
+    this.emittedEventCount = log.count;
+    if (reset || events.length > 0) {
+      this.post({
+        type: 'eventLog',
+        requestId: this.requestId,
+        reset,
+        events,
+      });
+    }
+  }
+
   /**
    * Recomputes the frame at an already-computed step from
-   * the nearest retained checkpoint, in a scratch state.
-   * The main computation state is not touched.
+   * the nearest retained checkpoint, in a scratch state,
+   * replaying the edit log. The main computation state is
+   * not touched. Runs in scheduled chunks with progress;
+   * cancelSeek stops it between chunks.
    */
   private seek(timeMyr: number): void {
     const sim = this.sim!;
@@ -387,23 +565,42 @@ export class SimulationWorkerEngine {
           `(computed to step ${sim.step})`,
       );
     }
-    const frame =
-      targetStep === sim.step
-        ? captureFrame(sim)
-        : this.recomputeFrame(targetStep);
-    this.post(
-      { type: 'seekFrame', requestId: this.requestId, frame },
-      frameTransferables(frame),
-    );
+    if (targetStep === sim.step && this.seekJob === null) {
+      const frame = captureFrame(sim);
+      this.post(
+        { type: 'seekFrame', requestId: this.requestId, frame },
+        frameTransferables(frame),
+      );
+      return;
+    }
+    // Seeks run one at a time through the shared scratch
+    // state; consecutive 1-step seeks queue in order.
+    this.seekQueue.push(targetStep);
+    this.startNextSeek();
   }
 
-  private recomputeFrame(targetStep: number) {
+  private startNextSeek(): void {
+    if (this.seekJob !== null || this.seekQueue.length === 0) return;
+    const targetStep = this.seekQueue.shift()!;
     const sim = this.sim!;
+    if (targetStep === sim.step) {
+      const frame = captureFrame(sim);
+      this.post(
+        { type: 'seekFrame', requestId: this.requestId, frame },
+        frameTransferables(frame),
+      );
+      this.startNextSeek();
+      return;
+    }
     const checkpoint = this.checkpoints!.atOrBefore(targetStep);
     if (checkpoint === null) {
-      throw new RangeError(
-        `No retained checkpoint at or before step ${targetStep}`,
-      );
+      this.post({
+        type: 'error',
+        requestId: this.requestId,
+        message: `No retained checkpoint at or before step ${targetStep}`,
+      });
+      this.startNextSeek();
+      return;
     }
     if (
       this.scratch === null ||
@@ -414,11 +611,84 @@ export class SimulationWorkerEngine {
       restoreCheckpoint(this.scratch, checkpoint);
       this.scratchCheckpointStep = checkpoint.step;
     }
-    while (this.scratch.step < targetStep) {
-      stepSimulation(this.scratch);
+    const job: SeekJob = {
+      targetStep,
+      startStep: this.scratch.step,
+      cancelled: false,
+    };
+    this.seekJob = job;
+    this.postSeekProgress(job);
+    this.scheduleSeekChunk(job);
+  }
+
+  private postSeekProgress(job: SeekJob): void {
+    this.post({
+      type: 'seekProgress',
+      requestId: this.requestId,
+      targetStep: job.targetStep,
+      recomputedSteps: this.scratch!.step - job.startStep,
+      totalRecomputeSteps: job.targetStep - job.startStep,
+    });
+  }
+
+  private scheduleSeekChunk(job: SeekJob): void {
+    const requestId = this.requestId;
+    this.schedule(() => {
+      if (requestId !== this.requestId || this.seekJob !== job) return;
+      if (job.cancelled) {
+        this.seekJob = null;
+        this.post({
+          type: 'seekCancelled',
+          requestId: this.requestId,
+          targetStep: job.targetStep,
+        });
+        return;
+      }
+      try {
+        const scratch = this.scratch!;
+        const startedAt = performance.now();
+        // Replay edits whose step the scratch state reaches,
+        // exactly as the original computation applied them.
+        let process = this.processBeforeStep(scratch.step);
+        while (scratch.step < job.targetStep) {
+          process = this.stepWithEditLog(scratch, scratch.step + 1, process);
+          if (
+            performance.now() - startedAt >=
+            PLAYBACK_DEFAULTS.workerYieldIntervalMs
+          ) {
+            break;
+          }
+        }
+      } catch (caught) {
+        this.seekJob = null;
+        this.post({
+          type: 'error',
+          requestId: this.requestId,
+          message: caught instanceof Error ? caught.message : String(caught),
+        });
+        this.startNextSeek();
+        return;
+      }
+      this.postSeekProgress(job);
+      if (this.scratch!.step >= job.targetStep) {
+        this.seekJob = null;
+        const frame = captureFrame(this.scratch!);
+        this.post(
+          { type: 'seekFrame', requestId: this.requestId, frame },
+          frameTransferables(frame),
+        );
+        this.startNextSeek();
+        return;
+      }
+      this.scheduleSeekChunk(job);
+    });
+  }
+
+  private cancelSeek(): void {
+    this.seekQueue = [];
+    if (this.seekJob !== null) {
+      this.seekJob.cancelled = true;
     }
-    void sim;
-    return captureFrame(this.scratch);
   }
 
   private createScratchState(checkpoint: CheckpointData): SimState {
@@ -461,6 +731,8 @@ export class SimulationWorkerEngine {
     const sim = this.sim!;
     const data = deserializeCheckpoint(buffer);
     this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
     restoreCheckpoint(sim, data);
     const store = this.checkpoints!;
     store.truncateAfter(data.step);
@@ -468,7 +740,26 @@ export class SimulationWorkerEngine {
     this.checkpointIntervalSteps = result.suggestedIntervalSteps;
     this.scratch = null;
     this.scratchCheckpointStep = -1;
+    this.editLog = this.editLog.filter((entry) => entry.step < data.step);
+    this.editPointer = this.editLog.length;
     this.status = data.step >= this.totalSteps ? 'complete' : 'paused';
+    this.syncProcessFromConfig();
+    const frame = captureFrame(sim);
+    this.post(
+      {
+        type: 'ready',
+        requestId: this.requestId,
+        metadata: this.metadata(),
+        frame,
+      },
+      frameTransferables(frame),
+    );
+    this.postEventLog(true);
+    this.postProgress();
+  }
+
+  private syncProcessFromConfig(): void {
+    const sim = this.sim!;
     if (this.process !== null) {
       this.process = {
         ...this.process,
@@ -487,16 +778,146 @@ export class SimulationWorkerEngine {
         hotspotCount: sim.config.hotspotCount,
       };
     }
+  }
+
+  /**
+   * "Resume from here" (spec 7.7): the main state is moved
+   * back to an already-computed step (recomputed from the
+   * nearest checkpoint, replaying edits before that step),
+   * and later checkpoints and event-log entries are
+   * discarded. Edit-log entries at/after the step are kept
+   * as unapplied future: advancing again replays them, so
+   * resume + recompute reproduces the edited run exactly,
+   * while a new edit truncates that future instead.
+   */
+  private resumeFrom(step: number): void {
+    const sim = this.sim!;
+    if (!Number.isInteger(step) || step < 0 || step > sim.step) {
+      throw new RangeError(
+        `Cannot resume from step ${step} (computed to step ${sim.step})`,
+      );
+    }
+    this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
+    if (step < sim.step) {
+      const checkpoint = this.checkpoints!.atOrBefore(step);
+      if (checkpoint === null) {
+        throw new RangeError(
+          `No retained checkpoint at or before step ${step}`,
+        );
+      }
+      const scratch = this.createScratchState(checkpoint);
+      restoreCheckpoint(scratch, checkpoint);
+      this.stepWithEditLog(
+        scratch,
+        step,
+        this.processBeforeStep(checkpoint.step),
+      );
+      // Move the recomputed state into the main state via a
+      // checkpoint round-trip (exact, all cross-step state).
+      restoreCheckpoint(sim, captureCheckpoint(scratch));
+      this.scratch = null;
+      this.scratchCheckpointStep = -1;
+    }
+    this.checkpoints!.truncateAfter(step);
+    this.editPointer = this.editLog.findIndex((entry) => entry.step >= step);
+    if (this.editPointer < 0) this.editPointer = this.editLog.length;
+    this.process = this.processBeforeStep(step);
+    this.syncProcessFromConfig();
+    this.status = step >= this.totalSteps ? 'complete' : 'paused';
     const frame = captureFrame(sim);
     this.post(
       {
-        type: 'ready',
+        type: 'historyReplaced',
         requestId: this.requestId,
+        reason: 'resume',
         metadata: this.metadata(),
         frame,
+        completedSteps: sim.step,
       },
       frameTransferables(frame),
     );
+    this.postEventLog(true);
+    this.postProgress();
+  }
+
+  /**
+   * Restores a whole history (branch switch / persistence
+   * restore): replaces the checkpoint series and edit log,
+   * recomputes the main state to the history tip replaying
+   * edits, and answers with historyReplaced. The caller
+   * (main thread) keeps the frames; only computation state
+   * is restored here. A corrupt checkpoint buffer throws
+   * before anything is replaced.
+   */
+  private loadHistory(
+    command: Extract<WorkerCommand, { type: 'loadHistory' }>,
+  ): void {
+    const sim = this.sim!;
+    if (command.checkpoints.length === 0) {
+      throw new RangeError('History has no checkpoints');
+    }
+    // Deserialize everything first: corrupt data must not
+    // disturb the running state.
+    const datas = command.checkpoints.map((buffer) =>
+      deserializeCheckpoint(buffer),
+    );
+    for (let index = 1; index < datas.length; index += 1) {
+      if (datas[index]!.step <= datas[index - 1]!.step) {
+        throw new RangeError('History checkpoints are not ascending');
+      }
+    }
+    const nearest = [...datas]
+      .reverse()
+      .find((data) => data.step <= command.targetStep);
+    if (nearest === undefined) {
+      throw new RangeError(
+        `No checkpoint at or before step ${command.targetStep}`,
+      );
+    }
+    this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
+    this.totalSteps = command.totalSteps;
+    this.frameIntervalSteps = command.frameIntervalSteps;
+    this.editLog = command.editLog.map((entry) => ({ ...entry }));
+    this.editPointer = this.editLog.findIndex(
+      (entry) => entry.step >= command.targetStep,
+    );
+    if (this.editPointer < 0) this.editPointer = this.editLog.length;
+    this.initialProcess = { ...command.process };
+    const store = new CheckpointStore(this.checkpointBudgetBytes);
+    store.clear(this.checkpointIntervalSteps);
+    for (const data of datas) {
+      if (data.step <= command.targetStep) {
+        const result = store.add(data);
+        this.checkpointIntervalSteps = result.suggestedIntervalSteps;
+      }
+    }
+    this.checkpoints = store;
+    restoreCheckpoint(sim, nearest);
+    this.process = this.stepWithEditLog(
+      sim,
+      command.targetStep,
+      this.processBeforeStep(nearest.step),
+    );
+    this.scratch = null;
+    this.scratchCheckpointStep = -1;
+    this.status = command.targetStep >= this.totalSteps ? 'complete' : 'paused';
+    const frame = captureFrame(sim);
+    this.post(
+      {
+        type: 'historyReplaced',
+        requestId: this.requestId,
+        reason: 'load',
+        metadata: this.metadata(),
+        frame,
+        completedSteps: sim.step,
+      },
+      frameTransferables(frame),
+    );
+    this.postEventLog(true);
     this.postProgress();
   }
 
@@ -530,6 +951,20 @@ export class SimulationWorkerEngine {
     const startedAt = performance.now();
     try {
       while (this.running && sim.step < this.totalSteps) {
+        // Replay unapplied edit-log entries (after a resume)
+        // exactly as they were originally applied.
+        while (
+          this.editPointer < this.editLog.length &&
+          this.editLog[this.editPointer]!.step === sim.step
+        ) {
+          const entry = this.editLog[this.editPointer]!;
+          const previous = this.process!;
+          this.process = this.applyEdit(sim, entry.edit, previous);
+          if (entry.edit.kind === 'frameInterval') {
+            this.frameIntervalSteps = entry.edit.intervalSteps;
+          }
+          this.editPointer += 1;
+        }
         stepSimulation(sim);
         if (
           sim.step % this.frameIntervalSteps === 0 ||
@@ -547,6 +982,7 @@ export class SimulationWorkerEngine {
         ) {
           this.captureAndEmitCheckpoint();
         }
+        this.postEventLog(false);
         if (
           sim.step % PLAYBACK_DEFAULTS.progressIntervalSteps === 0 ||
           sim.step === this.totalSteps

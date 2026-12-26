@@ -55,6 +55,13 @@ export const PLAYBACK_DEFAULTS = {
    * always advances by real elapsed time.
    */
   maxDisplayUpdatesPerSecond: 30,
+  /**
+   * IndexedDB storage budgets for a saved history (stage C).
+   * Frames and checkpoints are each thinned to fit; see
+   * src/io/history.ts for the measured sizes behind this.
+   */
+  historyFrameStorageBudgetBytes: 128_000_000,
+  historyCheckpointStorageBudgetBytes: 128_000_000,
 } as const;
 
 // Climate provider (spec 6.6): M4 ships only the uniform provider
