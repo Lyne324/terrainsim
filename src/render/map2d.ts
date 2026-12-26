@@ -367,6 +367,21 @@ function writeColor(
   target[offset + 3] = 255;
 }
 
+/**
+ * Writes one cell's display-layer colour as RGBA bytes.
+ * Shared by the 2D map and colour-image export (spec 9.4)
+ * so exported images match the on-screen layer colours.
+ */
+export function writeLayerColor(
+  layer: DisplayLayer,
+  cell: number,
+  state: GeneratedInitialState,
+  target: Uint8ClampedArray,
+  offset: number,
+): void {
+  writeColor(layer, cell, state, target, offset);
+}
+
 function projectToPixel(
   projection: MapProjection,
   latitude: number,

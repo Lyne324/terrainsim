@@ -91,6 +91,51 @@ export interface SimEventRecord {
   plateNew: number;
 }
 
+/**
+ * Full cell/plate state at one computed step, for exports
+ * (spec 9.4, M7 stage A). Frames do not retain thickness,
+ * age, volcanic body or sediment, so the worker recomputes
+ * the requested step from the nearest checkpoint (replaying
+ * the edit log, exactly like seek) and transfers these
+ * field copies; the main thread encodes files from them in
+ * chunks so the UI stays operable. Elevation is absolute
+ * (m); display/export heights are elevation - seaLevelM.
+ */
+export interface ExportPlateInfo {
+  plateId: number;
+  active: boolean;
+  /** Angular velocity, world frame, rad/Myr. */
+  omega: [number, number, number];
+  /** Cumulative rotation [x, y, z, w], local -> world. */
+  quaternion: [number, number, number, number];
+  /** Cell-area share of the globe, 0..1. */
+  areaFraction: number;
+  areaKm2: number;
+  /** Continental share of this plate's area, 0..1. */
+  continentFraction: number;
+  cellCount: number;
+}
+
+export interface ExportSnapshot {
+  step: number;
+  timeMyr: number;
+  seaLevelM: number;
+  radiusKm: number;
+  subdivision: number;
+  elevationM: Float32Array;
+  plateId: Uint16Array;
+  crustType: Uint8Array;
+  thicknessKm: Float32Array;
+  ageMyr: Float32Array;
+  volcanicKm: Float32Array;
+  sedimentKm: Float32Array;
+  boundaryType: Uint8Array;
+  plates: ExportPlateInfo[];
+  /** Discrete events up to this step (spec 7.6). */
+  events: SimEventRecord[];
+  hotspots: HotspotSnapshot;
+}
+
 export type WorkerCommand =
   | {
       type: 'init';
@@ -102,6 +147,18 @@ export type WorkerCommand =
       durationMyr: number;
       frameMemoryBudgetBytes: number;
       checkpointMemoryBudgetBytes: number;
+      /**
+       * Edit log to replay as computation advances (project
+       * file load, spec 9.2/7.7). Entries apply when the
+       * computation reaches their step, exactly as they were
+       * originally applied.
+       */
+      editLog?: EditLogEntry[];
+      /** Step length, Myr (project simulation.dtMyr). */
+      dtMyr?: number;
+      /** Planet radius / fixed sea level (project planet). */
+      radiusKm?: number;
+      seaLevelM?: number;
     }
   | { type: 'run'; requestId: number }
   | { type: 'pause'; requestId: number }
@@ -109,6 +166,13 @@ export type WorkerCommand =
   | { type: 'edit'; requestId: number; edit: WorkerEdit }
   | { type: 'seek'; requestId: number; timeMyr: number }
   | { type: 'cancelSeek'; requestId: number }
+  | {
+      type: 'exportState';
+      requestId: number;
+      /** Computed step to export (spec 9.4). */
+      step: number;
+    }
+  | { type: 'cancelExport'; requestId: number }
   | { type: 'loadCheckpoint'; requestId: number; checkpoint: ArrayBuffer }
   | { type: 'resumeFrom'; requestId: number; step: number }
   | {
@@ -182,6 +246,15 @@ export type WorkerEvent =
       totalRecomputeSteps: number;
     }
   | { type: 'seekCancelled'; requestId: number; targetStep: number }
+  | {
+      type: 'exportProgress';
+      requestId: number;
+      targetStep: number;
+      recomputedSteps: number;
+      totalRecomputeSteps: number;
+    }
+  | { type: 'exportReady'; requestId: number; snapshot: ExportSnapshot }
+  | { type: 'exportCancelled'; requestId: number; targetStep: number }
   | { type: 'editApplied'; requestId: number; entry: EditLogEntry }
   | {
       type: 'eventLog';

@@ -765,3 +765,37 @@ p {
     bottom: 26rem;
   }
 }
+
+/* M7 stage A: project files, autosave, exports. */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(16, 24, 32, 0.72);
+  color: #e8f2f8;
+  font-size: 1.1rem;
+  pointer-events: none;
+}
+
+.io-warnings {
+  margin: 0.5rem 0;
+  padding-left: 1.1rem;
+  color: #f0c674;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.export-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.export-progress progress {
+  flex: 1;
+}

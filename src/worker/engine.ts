@@ -65,6 +65,8 @@ import {
 import type {
   ComputeStatus,
   EditLogEntry,
+  ExportPlateInfo,
+  ExportSnapshot,
   SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
@@ -84,11 +86,27 @@ const defaultSchedule: WorkerSchedule = (callback) => {
   setTimeout(callback, 0);
 };
 
-interface SeekJob {
+interface RecomputeJob {
+  kind: 'seek' | 'export';
   targetStep: number;
   /** Scratch step when the job started (progress origin). */
   startStep: number;
   cancelled: boolean;
+}
+
+function exportSnapshotTransferables(snapshot: ExportSnapshot): ArrayBuffer[] {
+  return [
+    snapshot.elevationM.buffer as ArrayBuffer,
+    snapshot.plateId.buffer as ArrayBuffer,
+    snapshot.crustType.buffer as ArrayBuffer,
+    snapshot.thicknessKm.buffer as ArrayBuffer,
+    snapshot.ageMyr.buffer as ArrayBuffer,
+    snapshot.volcanicKm.buffer as ArrayBuffer,
+    snapshot.sedimentKm.buffer as ArrayBuffer,
+    snapshot.boundaryType.buffer as ArrayBuffer,
+    snapshot.hotspots.position.buffer as ArrayBuffer,
+    snapshot.hotspots.strength.buffer as ArrayBuffer,
+  ];
 }
 
 export class SimulationWorkerEngine {
@@ -116,8 +134,8 @@ export class SimulationWorkerEngine {
    */
   private editPointer = 0;
   private emittedEventCount = 0;
-  private seekJob: SeekJob | null = null;
-  private seekQueue: number[] = [];
+  private seekJob: RecomputeJob | null = null;
+  private seekQueue: { kind: 'seek' | 'export'; targetStep: number }[] = [];
   private status: ComputeStatus = 'ready';
   private running = false;
   private scheduled = false;
@@ -184,6 +202,14 @@ export class SimulationWorkerEngine {
           this.requireCurrent(command.requestId);
           this.cancelSeek();
           break;
+        case 'exportState':
+          this.requireCurrent(command.requestId);
+          this.exportState(command.step);
+          break;
+        case 'cancelExport':
+          this.requireCurrent(command.requestId);
+          this.cancelExport();
+          break;
         case 'loadCheckpoint':
           this.requireCurrent(command.requestId);
           this.loadCheckpoint(command.checkpoint);
@@ -239,6 +265,13 @@ export class SimulationWorkerEngine {
       initial,
       grid,
       {
+        ...(command.dtMyr !== undefined ? { dtMyr: command.dtMyr } : {}),
+        ...(command.radiusKm !== undefined
+          ? { radiusKm: command.radiusKm }
+          : {}),
+        ...(command.seaLevelM !== undefined
+          ? { seaLevelM: command.seaLevelM }
+          : {}),
         motionAlpha: process.motionAlpha,
         motionRelaxationTauMyr: process.motionRelaxationTauMyr,
         seaLevelMode: process.seaLevelMode,
@@ -270,7 +303,14 @@ export class SimulationWorkerEngine {
     this.subdivision = command.subdivision;
     this.scratch = null;
     this.scratchCheckpointStep = -1;
-    this.editLog = [];
+    // Project-file load (spec 9.2): the recorded edit log
+    // replays as computation advances (pump), reproducing
+    // the original edited run. Entries are copied so the
+    // caller's array is never mutated.
+    this.editLog = (command.editLog ?? []).map((entry) => ({
+      step: entry.step,
+      edit: structuredClone(entry.edit),
+    }));
     this.editPointer = 0;
     this.emittedEventCount = 0;
     this.totalSteps = Math.max(
@@ -604,15 +644,15 @@ export class SimulationWorkerEngine {
     }
     // Seeks run one at a time through the shared scratch
     // state; consecutive 1-step seeks queue in order.
-    this.seekQueue.push(targetStep);
+    this.seekQueue.push({ kind: 'seek', targetStep });
     this.startNextSeek();
   }
 
   private startNextSeek(): void {
     if (this.seekJob !== null || this.seekQueue.length === 0) return;
-    const targetStep = this.seekQueue.shift()!;
+    const { kind, targetStep } = this.seekQueue.shift()!;
     const sim = this.sim!;
-    if (targetStep === sim.step) {
+    if (kind === 'seek' && targetStep === sim.step) {
       const frame = captureFrame(sim);
       this.post(
         { type: 'seekFrame', requestId: this.requestId, frame },
@@ -640,7 +680,8 @@ export class SimulationWorkerEngine {
       restoreCheckpoint(this.scratch, checkpoint);
       this.scratchCheckpointStep = checkpoint.step;
     }
-    const job: SeekJob = {
+    const job: RecomputeJob = {
+      kind,
       targetStep,
       startStep: this.scratch.step,
       cancelled: false,
@@ -650,9 +691,9 @@ export class SimulationWorkerEngine {
     this.scheduleSeekChunk(job);
   }
 
-  private postSeekProgress(job: SeekJob): void {
+  private postSeekProgress(job: RecomputeJob): void {
     this.post({
-      type: 'seekProgress',
+      type: job.kind === 'export' ? 'exportProgress' : 'seekProgress',
       requestId: this.requestId,
       targetStep: job.targetStep,
       recomputedSteps: this.scratch!.step - job.startStep,
@@ -660,17 +701,18 @@ export class SimulationWorkerEngine {
     });
   }
 
-  private scheduleSeekChunk(job: SeekJob): void {
+  private scheduleSeekChunk(job: RecomputeJob): void {
     const requestId = this.requestId;
     this.schedule(() => {
       if (requestId !== this.requestId || this.seekJob !== job) return;
       if (job.cancelled) {
         this.seekJob = null;
         this.post({
-          type: 'seekCancelled',
+          type: job.kind === 'export' ? 'exportCancelled' : 'seekCancelled',
           requestId: this.requestId,
           targetStep: job.targetStep,
         });
+        this.startNextSeek();
         return;
       }
       try {
@@ -701,11 +743,19 @@ export class SimulationWorkerEngine {
       this.postSeekProgress(job);
       if (this.scratch!.step >= job.targetStep) {
         this.seekJob = null;
-        const frame = captureFrame(this.scratch!);
-        this.post(
-          { type: 'seekFrame', requestId: this.requestId, frame },
-          frameTransferables(frame),
-        );
+        if (job.kind === 'export') {
+          const snapshot = this.captureExportSnapshot(this.scratch!);
+          this.post(
+            { type: 'exportReady', requestId: this.requestId, snapshot },
+            exportSnapshotTransferables(snapshot),
+          );
+        } else {
+          const frame = captureFrame(this.scratch!);
+          this.post(
+            { type: 'seekFrame', requestId: this.requestId, frame },
+            frameTransferables(frame),
+          );
+        }
         this.startNextSeek();
         return;
       }
@@ -714,10 +764,114 @@ export class SimulationWorkerEngine {
   }
 
   private cancelSeek(): void {
-    this.seekQueue = [];
-    if (this.seekJob !== null) {
+    this.seekQueue = this.seekQueue.filter((job) => job.kind !== 'seek');
+    if (this.seekJob !== null && this.seekJob.kind === 'seek') {
       this.seekJob.cancelled = true;
     }
+  }
+
+  /**
+   * Export state at a computed step (spec 9.4, M7 stage
+   * A): recomputed from the nearest checkpoint in the
+   * scratch state, replaying the edit log, exactly like
+   * seek, because frames do not retain thickness/age/etc.
+   * Always recomputes (even at the computation tip) so an
+   * edit applied at the export step itself is not included,
+   * matching the retained frame at that step. The main
+   * computation state is never touched.
+   */
+  private exportState(step: number): void {
+    const sim = this.sim!;
+    if (!Number.isInteger(step) || step < 0 || step > sim.step) {
+      throw new RangeError(
+        `Step ${step} has not been computed yet (computed to step ${sim.step})`,
+      );
+    }
+    this.seekQueue.push({ kind: 'export', targetStep: step });
+    this.startNextSeek();
+  }
+
+  private cancelExport(): void {
+    this.seekQueue = this.seekQueue.filter((job) => job.kind !== 'export');
+    if (this.seekJob !== null && this.seekJob.kind === 'export') {
+      this.seekJob.cancelled = true;
+    }
+  }
+
+  private captureExportSnapshot(sim: SimState): ExportSnapshot {
+    const { grid, fields, plates } = sim;
+    const radiusSquared = sim.config.radiusKm * sim.config.radiusKm;
+    const areaByPlate = new Float64Array(plates.capacity);
+    const continentByPlate = new Float64Array(plates.capacity);
+    const cellsByPlate = new Uint32Array(plates.capacity);
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const plate = fields.plateId[cell]!;
+      if (plate >= plates.capacity) continue;
+      const area = grid.areas[cell]! * radiusSquared;
+      areaByPlate[plate] = areaByPlate[plate]! + area;
+      if (fields.crustType[cell] === 1) {
+        continentByPlate[plate] = continentByPlate[plate]! + area;
+      }
+      cellsByPlate[plate] = cellsByPlate[plate]! + 1;
+    }
+    const plateInfos: ExportPlateInfo[] = [];
+    for (let plate = 0; plate < plates.count; plate += 1) {
+      if (plates.active[plate] !== 1 && cellsByPlate[plate] === 0) continue;
+      const areaKm2 = areaByPlate[plate]!;
+      plateInfos.push({
+        plateId: plate,
+        active: plates.active[plate] === 1,
+        omega: [
+          plates.omega[plate * 3]!,
+          plates.omega[plate * 3 + 1]!,
+          plates.omega[plate * 3 + 2]!,
+        ],
+        quaternion: [
+          plates.quaternion[plate * 4]!,
+          plates.quaternion[plate * 4 + 1]!,
+          plates.quaternion[plate * 4 + 2]!,
+          plates.quaternion[plate * 4 + 3]!,
+        ],
+        areaFraction: areaKm2 / (4 * Math.PI * radiusSquared),
+        areaKm2,
+        continentFraction: areaKm2 > 0 ? continentByPlate[plate]! / areaKm2 : 0,
+        cellCount: cellsByPlate[plate]!,
+      });
+    }
+    const events: SimEventRecord[] = [];
+    const log = sim.eventLog;
+    for (let index = 0; index < log.count; index += 1) {
+      events.push({
+        type: log.type[index]!,
+        timeMyr: log.timeMyr[index]!,
+        position: [
+          log.position[index * 3]!,
+          log.position[index * 3 + 1]!,
+          log.position[index * 3 + 2]!,
+        ],
+        plateA: log.plateA[index]!,
+        plateB: log.plateB[index]!,
+        plateNew: log.plateNew[index]!,
+      });
+    }
+    return {
+      step: sim.step,
+      timeMyr: sim.timeMyr,
+      seaLevelM: sim.seaLevelM,
+      radiusKm: sim.config.radiusKm,
+      subdivision: this.subdivision,
+      elevationM: fields.elevation.slice(),
+      plateId: fields.plateId.slice(),
+      crustType: fields.crustType.slice(),
+      thicknessKm: fields.thickness.slice(),
+      ageMyr: fields.age.slice(),
+      volcanicKm: fields.volcanic.slice(),
+      sedimentKm: fields.sediment.slice(),
+      boundaryType: fields.boundaryType.slice(),
+      plates: plateInfos,
+      events,
+      hotspots: captureHotspots(sim),
+    };
   }
 
   private createScratchState(checkpoint: CheckpointData): SimState {

@@ -1,8 +1,36 @@
-import { PARAMETER_RANGES } from './defaults.ts';
+// Project-file validation (spec 9.2, 9.7b/d; M7 stage A).
+//
+// Contract: unknown fields are preserved verbatim; known
+// fields that are out of range are clamped, and known
+// fields of the wrong type are replaced with defaults,
+// each with a warning naming the JSON path. Missing known
+// fields are filled with defaults silently (a preset file
+// legitimately carries only part of the schema, spec 9.1).
+// Only a non-object, a wrong `format`, or an unusable
+// `schemaVersion` is an error; everything else degrades to
+// a runnable project so a broken value never stops the app
+// or disturbs the running state (callers apply nothing
+// until validation returns a project).
+//
+// The JSON Schema in project-schema.ts describes the same
+// shape for external tools; this validator is hand-written
+// because clamping/preservation semantics are not JSON
+// Schema semantics (AGENTS.md allows either).
+
+import {
+  CLIMATE_DEFAULTS,
+  INITIAL_GENERATION_DEFAULTS,
+  PARAMETER_RANGES,
+  PLANET_DEFAULTS,
+  PLAYBACK_DEFAULTS,
+  RENDER_DEFAULTS,
+  SIMULATION_DEFAULTS,
+  SIMULATION_PROCESS_DEFAULTS,
+} from './defaults.ts';
 import { migrateProject } from './migrations/index.ts';
 import type { JsonRecord, ProjectFile } from './types.ts';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
 export interface ValidationIssue {
   path: string;
@@ -19,24 +47,458 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function clampNumber(
+interface NumberSpec {
+  min: number;
+  max: number;
+  fallback: number;
+  integer?: boolean;
+}
+
+function numberField(
   record: JsonRecord,
   key: string,
   path: string,
-  range: { min: number; max: number },
+  spec: NumberSpec,
   warnings: ValidationIssue[],
-): void {
+): number {
   const value = record[key];
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return;
+  if (value === undefined) {
+    record[key] = spec.fallback;
+    return spec.fallback;
   }
-  const clamped = Math.min(range.max, Math.max(range.min, value));
-  if (clamped !== value) {
-    record[key] = clamped;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    warnings.push({
+      path,
+      message: `Expected a number, got ${typeof value}; using default ${spec.fallback}`,
+    });
+    record[key] = spec.fallback;
+    return spec.fallback;
+  }
+  let result = value;
+  if (spec.integer === true && !Number.isInteger(result)) {
+    result = Math.round(result);
+    warnings.push({
+      path,
+      message: `Value ${value} was rounded to integer ${result}`,
+    });
+  }
+  const clamped = Math.min(spec.max, Math.max(spec.min, result));
+  if (clamped !== result) {
     warnings.push({
       path,
       message: `Value ${value} was clamped to ${clamped}`,
     });
+    result = clamped;
+  }
+  record[key] = result;
+  return result;
+}
+
+function booleanField(
+  record: JsonRecord,
+  key: string,
+  path: string,
+  fallback: boolean,
+  warnings: ValidationIssue[],
+): boolean {
+  const value = record[key];
+  if (value === undefined) {
+    record[key] = fallback;
+    return fallback;
+  }
+  if (typeof value !== 'boolean') {
+    warnings.push({
+      path,
+      message: `Expected a boolean, got ${typeof value}; using default ${fallback}`,
+    });
+    record[key] = fallback;
+    return fallback;
+  }
+  return value;
+}
+
+function stringField(
+  record: JsonRecord,
+  key: string,
+  path: string,
+  fallback: string | undefined,
+  warnings: ValidationIssue[],
+): void {
+  const value = record[key];
+  if (value === undefined) {
+    if (fallback !== undefined) record[key] = fallback;
+    return;
+  }
+  if (typeof value !== 'string') {
+    warnings.push({
+      path,
+      message:
+        fallback === undefined
+          ? `Expected a string, got ${typeof value}; removing the field`
+          : `Expected a string, got ${typeof value}; using default "${fallback}"`,
+    });
+    if (fallback === undefined) delete record[key];
+    else record[key] = fallback;
+  }
+}
+
+function ensureRecord(
+  parent: JsonRecord,
+  key: string,
+  path: string,
+  warnings: ValidationIssue[],
+): JsonRecord {
+  const value = parent[key];
+  if (value === undefined) {
+    const created: JsonRecord = {};
+    parent[key] = created;
+    return created;
+  }
+  if (!isRecord(value)) {
+    warnings.push({
+      path,
+      message: `Expected an object, got ${Array.isArray(value) ? 'array' : typeof value}; using defaults`,
+    });
+    const created: JsonRecord = {};
+    parent[key] = created;
+    return created;
+  }
+  return value;
+}
+
+/** Process settings block, shared by simulation.process and
+ * process edit-log entries. */
+function validateProcessSettings(
+  process: JsonRecord,
+  path: string,
+  warnings: ValidationIssue[],
+  alphaSeed: number | undefined,
+  tauSeed: number | undefined,
+): void {
+  numberField(
+    process,
+    'motionAlpha',
+    `${path}.motionAlpha`,
+    {
+      ...PARAMETER_RANGES.motionAlpha,
+      fallback: alphaSeed ?? SIMULATION_PROCESS_DEFAULTS.motionAlpha,
+    },
+    warnings,
+  );
+  numberField(
+    process,
+    'motionRelaxationTauMyr',
+    `${path}.motionRelaxationTauMyr`,
+    {
+      ...PARAMETER_RANGES.motionTauMyr,
+      fallback: tauSeed ?? SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
+    },
+    warnings,
+  );
+  const seaLevelMode = process.seaLevelMode;
+  if (seaLevelMode === undefined) {
+    process.seaLevelMode = SIMULATION_PROCESS_DEFAULTS.seaLevelMode;
+  } else if (seaLevelMode !== 'fixed' && seaLevelMode !== 'keepLandFraction') {
+    warnings.push({
+      path: `${path}.seaLevelMode`,
+      message: `Unknown sea level mode ${JSON.stringify(seaLevelMode)}; using "${SIMULATION_PROCESS_DEFAULTS.seaLevelMode}"`,
+    });
+    process.seaLevelMode = SIMULATION_PROCESS_DEFAULTS.seaLevelMode;
+  }
+  const toggles = [
+    'eventCollisionLockEnabled',
+    'eventSlabBreakoffEnabled',
+    'eventSmallPlateMergeEnabled',
+    'eventSubductionInitiationEnabled',
+    'eventContinentalRiftEnabled',
+    'volcanoEnabled',
+    'erosionEnabled',
+  ] as const;
+  for (const key of toggles) {
+    booleanField(
+      process,
+      key,
+      `${path}.${key}`,
+      SIMULATION_PROCESS_DEFAULTS[key],
+      warnings,
+    );
+  }
+  numberField(
+    process,
+    'erosionCoefficientK',
+    `${path}.erosionCoefficientK`,
+    {
+      ...PARAMETER_RANGES.erosionCoefficientK,
+      fallback: SIMULATION_PROCESS_DEFAULTS.erosionCoefficientK,
+    },
+    warnings,
+  );
+  numberField(
+    process,
+    'hotspotCount',
+    `${path}.hotspotCount`,
+    {
+      ...PARAMETER_RANGES.hotspotCount,
+      fallback: SIMULATION_PROCESS_DEFAULTS.hotspotCount,
+      integer: true,
+    },
+    warnings,
+  );
+  numberField(
+    process,
+    'hotspotSeed',
+    `${path}.hotspotSeed`,
+    { min: 0, max: 0xffff_ffff, fallback: 1, integer: true },
+    warnings,
+  );
+}
+
+function validateManualCenters(
+  params: JsonRecord,
+  key: string,
+  path: string,
+  warnings: ValidationIssue[],
+): void {
+  const value = params[key];
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    warnings.push({
+      path,
+      message: 'Expected an array; removing the field',
+    });
+    delete params[key];
+    return;
+  }
+  const kept: JsonRecord[] = [];
+  value.forEach((entry, index) => {
+    if (!isRecord(entry)) {
+      warnings.push({
+        path: `${path}[${index}]`,
+        message: 'Expected an object; dropping the entry',
+      });
+      return;
+    }
+    const copy = { ...entry };
+    numberField(
+      copy,
+      'latDeg',
+      `${path}[${index}].latDeg`,
+      { min: -90, max: 90, fallback: 0 },
+      warnings,
+    );
+    numberField(
+      copy,
+      'lonDeg',
+      `${path}[${index}].lonDeg`,
+      { min: -180, max: 180, fallback: 0 },
+      warnings,
+    );
+    const weightKey = key === 'manualCenters' ? 'size' : 'weight';
+    numberField(
+      copy,
+      weightKey,
+      `${path}[${index}].${weightKey}`,
+      { min: 0.001, max: 1000, fallback: 1 },
+      warnings,
+    );
+    kept.push(copy);
+  });
+  params[key] = kept;
+}
+
+function validateInitialLayer(
+  initial: JsonRecord,
+  layer: 'crust' | 'plates' | 'motion',
+  warnings: ValidationIssue[],
+): JsonRecord {
+  const path = `$.initial.${layer}`;
+  const entry = ensureRecord(initial, layer, path, warnings);
+  const mode = entry.mode;
+  if (mode === undefined) {
+    entry.mode = 'auto';
+  } else if (mode !== 'auto' && mode !== 'manual') {
+    warnings.push({
+      path: `${path}.mode`,
+      message: `Unknown mode ${JSON.stringify(mode)}; using "auto"`,
+    });
+    entry.mode = 'auto';
+  } else if (mode === 'manual') {
+    // Hand-drawn/manual initial state is M7 stage B/C. The
+    // data (including layers) is preserved; generation
+    // falls back to the auto params so the file still opens.
+    warnings.push({
+      path: `${path}.mode`,
+      message:
+        'Manual initial state is not applied in this version; auto parameters are used and the manual data is preserved',
+    });
+  }
+  return ensureRecord(entry, 'params', `${path}.params`, warnings);
+}
+
+function validateEditLog(
+  project: JsonRecord,
+  warnings: ValidationIssue[],
+): void {
+  const value = project.editLog;
+  if (value === undefined) {
+    project.editLog = [];
+    return;
+  }
+  if (!Array.isArray(value)) {
+    warnings.push({
+      path: '$.editLog',
+      message: 'Expected an array; using an empty edit log',
+    });
+    project.editLog = [];
+    return;
+  }
+  const kept: JsonRecord[] = [];
+  value.forEach((entry, index) => {
+    const path = `$.editLog[${index}]`;
+    if (!isRecord(entry) || !isRecord(entry.edit)) {
+      warnings.push({
+        path,
+        message: 'Malformed edit-log entry; dropping it',
+      });
+      return;
+    }
+    numberField(
+      entry,
+      'step',
+      `${path}.step`,
+      { min: 0, max: 1_000_000, fallback: 0, integer: true },
+      warnings,
+    );
+    const edit = entry.edit;
+    if (edit.kind === 'process') {
+      const settings = ensureRecord(
+        edit,
+        'settings',
+        `${path}.edit.settings`,
+        warnings,
+      );
+      validateProcessSettings(
+        settings,
+        `${path}.edit.settings`,
+        warnings,
+        undefined,
+        undefined,
+      );
+    } else if (edit.kind === 'frameInterval') {
+      numberField(
+        edit,
+        'intervalSteps',
+        `${path}.edit.intervalSteps`,
+        {
+          ...PARAMETER_RANGES.frameIntervalSteps,
+          fallback: 1,
+          integer: true,
+        },
+        warnings,
+      );
+    } else if (edit.kind === 'plateOmega') {
+      numberField(
+        edit,
+        'plateId',
+        `${path}.edit.plateId`,
+        { min: 0, max: 100_000, fallback: 0, integer: true },
+        warnings,
+      );
+      const omega = edit.omega;
+      if (
+        !Array.isArray(omega) ||
+        omega.length !== 3 ||
+        !omega.every(
+          (component) =>
+            typeof component === 'number' && Number.isFinite(component),
+        )
+      ) {
+        warnings.push({
+          path: `${path}.edit.omega`,
+          message: 'Expected [x, y, z] finite numbers; dropping the entry',
+        });
+        return;
+      }
+    } else {
+      warnings.push({
+        path: `${path}.edit.kind`,
+        message: `Unknown edit kind ${JSON.stringify(edit.kind)}; the entry is preserved but not applied`,
+      });
+    }
+    kept.push(entry);
+  });
+  // Replay assumes ascending steps (stable within a step).
+  const sorted = [...kept].sort(
+    (a, b) => (a.step as number) - (b.step as number),
+  );
+  if (sorted.some((entry, index) => entry !== kept[index])) {
+    warnings.push({
+      path: '$.editLog',
+      message: 'Edit-log entries were reordered into ascending step order',
+    });
+  }
+  project.editLog = sorted;
+}
+
+function validateLayers(
+  project: JsonRecord,
+  warnings: ValidationIssue[],
+): void {
+  const value = project.layers;
+  if (value === undefined) {
+    project.layers = {};
+    return;
+  }
+  if (!isRecord(value)) {
+    warnings.push({
+      path: '$.layers',
+      message: 'Expected an object; using no layers',
+    });
+    project.layers = {};
+    return;
+  }
+  for (const [name, layer] of Object.entries(value)) {
+    const path = `$.layers.${name}`;
+    if (!isRecord(layer)) {
+      warnings.push({
+        path,
+        message: 'Expected a layer object; it is preserved but not usable',
+      });
+      continue;
+    }
+    if (
+      layer.type !== 'int16' &&
+      layer.type !== 'uint8' &&
+      layer.type !== 'uint16' &&
+      layer.type !== 'float32'
+    ) {
+      warnings.push({
+        path: `${path}.type`,
+        message: `Unknown layer type ${JSON.stringify(layer.type)}; the layer is preserved but not usable`,
+      });
+    }
+    if (
+      typeof layer.length !== 'number' ||
+      !Number.isInteger(layer.length) ||
+      layer.length < 0
+    ) {
+      warnings.push({
+        path: `${path}.length`,
+        message: 'Expected a non-negative integer length',
+      });
+    }
+    if (layer.encoding !== 'deflate+base64') {
+      warnings.push({
+        path: `${path}.encoding`,
+        message: `Unknown layer encoding ${JSON.stringify(layer.encoding)}; the layer is preserved but not usable`,
+      });
+    }
+    if (typeof layer.data !== 'string') {
+      warnings.push({
+        path: `${path}.data`,
+        message: 'Expected base64 string data',
+      });
+    }
   }
 }
 
@@ -50,7 +512,15 @@ export function validateProject(input: unknown): ValidationResult {
     };
   }
 
-  const project = { ...input } as JsonRecord;
+  let project: JsonRecord;
+  try {
+    project = structuredClone(input);
+  } catch {
+    return {
+      warnings,
+      errors: [{ path: '$', message: 'Project is not JSON-compatible data' }],
+    };
+  }
   if (project.format !== 'tectosim') {
     errors.push({ path: '$.format', message: 'Expected format "tectosim"' });
   }
@@ -63,6 +533,11 @@ export function validateProject(input: unknown): ValidationResult {
       path: '$.schemaVersion',
       message: 'Expected a positive integer schema version',
     });
+  } else if (project.schemaVersion > CURRENT_SCHEMA_VERSION) {
+    errors.push({
+      path: '$.schemaVersion',
+      message: `Schema version ${project.schemaVersion} is newer than this app supports (${CURRENT_SCHEMA_VERSION})`,
+    });
   }
   if (errors.length > 0) {
     return { warnings, errors };
@@ -71,13 +546,10 @@ export function validateProject(input: unknown): ValidationResult {
   const version = project.schemaVersion as number;
   if (version < CURRENT_SCHEMA_VERSION) {
     try {
-      Object.assign(
-        project,
-        migrateProject(
-          project as unknown as ProjectFile,
-          CURRENT_SCHEMA_VERSION,
-        ),
-      );
+      project = migrateProject(
+        project as unknown as ProjectFile,
+        CURRENT_SCHEMA_VERSION,
+      ) as unknown as JsonRecord;
     } catch (error) {
       errors.push({
         path: '$.schemaVersion',
@@ -87,50 +559,489 @@ export function validateProject(input: unknown): ValidationResult {
     }
   }
 
-  if (isRecord(project.planet)) {
-    const planet = { ...project.planet };
-    project.planet = planet;
-    clampNumber(
-      planet,
-      'radiusKm',
-      '$.planet.radiusKm',
-      PARAMETER_RANGES.radiusKm,
+  stringField(project, 'appVersion', '$.appVersion', undefined, warnings);
+  const meta = ensureRecord(project, 'meta', '$.meta', warnings);
+  stringField(meta, 'name', '$.meta.name', 'my-world', warnings);
+  stringField(meta, 'description', '$.meta.description', undefined, warnings);
+  stringField(meta, 'createdAt', '$.meta.createdAt', undefined, warnings);
+  stringField(meta, 'updatedAt', '$.meta.updatedAt', undefined, warnings);
+
+  numberField(
+    project,
+    'seed',
+    '$.seed',
+    { min: 0, max: 0xffff_ffff, fallback: 1, integer: true },
+    warnings,
+  );
+
+  const planet = ensureRecord(project, 'planet', '$.planet', warnings);
+  numberField(
+    planet,
+    'radiusKm',
+    '$.planet.radiusKm',
+    { ...PARAMETER_RANGES.radiusKm, fallback: PLANET_DEFAULTS.radiusKm },
+    warnings,
+  );
+  numberField(
+    planet,
+    'seaLevelM',
+    '$.planet.seaLevelM',
+    { ...PARAMETER_RANGES.seaLevelM, fallback: PLANET_DEFAULTS.seaLevelM },
+    warnings,
+  );
+  numberField(
+    planet,
+    'axialTiltDeg',
+    '$.planet.axialTiltDeg',
+    {
+      ...PARAMETER_RANGES.axialTiltDeg,
+      fallback: PLANET_DEFAULTS.axialTiltDeg,
+    },
+    warnings,
+  );
+  numberField(
+    planet,
+    'rotationPeriodHours',
+    '$.planet.rotationPeriodHours',
+    {
+      ...PARAMETER_RANGES.rotationPeriodHours,
+      fallback: PLANET_DEFAULTS.rotationPeriodHours,
+    },
+    warnings,
+  );
+  const densities = ensureRecord(
+    planet,
+    'densitiesKgM3',
+    '$.planet.densitiesKgM3',
+    warnings,
+  );
+  for (const key of [
+    'continentalCrust',
+    'oceanicCrust',
+    'mantle',
+    'seawater',
+  ] as const) {
+    const applied = numberField(
+      densities,
+      key,
+      `$.planet.densitiesKgM3.${key}`,
+      { min: 100, max: 20_000, fallback: PLANET_DEFAULTS.densitiesKgM3[key] },
       warnings,
     );
-    clampNumber(
-      planet,
-      'axialTiltDeg',
-      '$.planet.axialTiltDeg',
-      PARAMETER_RANGES.axialTiltDeg,
+    if (applied !== PLANET_DEFAULTS.densitiesKgM3[key]) {
+      warnings.push({
+        path: `$.planet.densitiesKgM3.${key}`,
+        message:
+          'Density overrides are preserved but not applied in this version',
+      });
+    }
+  }
+  const thickness = ensureRecord(
+    planet,
+    'crustThicknessKm',
+    '$.planet.crustThicknessKm',
+    warnings,
+  );
+  for (const key of [
+    'continental',
+    'oceanic',
+    'continentalMin',
+    'continentalMax',
+  ] as const) {
+    numberField(
+      thickness,
+      key,
+      `$.planet.crustThicknessKm.${key}`,
+      { min: 1, max: 200, fallback: PLANET_DEFAULTS.crustThicknessKm[key] },
       warnings,
     );
   }
-  if (isRecord(project.simulation)) {
-    const simulation = { ...project.simulation };
-    project.simulation = simulation;
-    clampNumber(
-      simulation,
-      'dtMyr',
-      '$.simulation.dtMyr',
-      PARAMETER_RANGES.dtMyr,
-      warnings,
-    );
-    clampNumber(
-      simulation,
-      'durationMyr',
-      '$.simulation.durationMyr',
-      PARAMETER_RANGES.durationMyr,
+
+  const grid = ensureRecord(project, 'grid', '$.grid', warnings);
+  numberField(
+    grid,
+    'subdivision',
+    '$.grid.subdivision',
+    {
+      ...PARAMETER_RANGES.subdivision,
+      fallback: SIMULATION_DEFAULTS.subdivision,
+      integer: true,
+    },
+    warnings,
+  );
+
+  const initial = ensureRecord(project, 'initial', '$.initial', warnings);
+  const crustParams = validateInitialLayer(initial, 'crust', warnings);
+  numberField(
+    crustParams,
+    'landFraction',
+    '$.initial.crust.params.landFraction',
+    {
+      ...PARAMETER_RANGES.landFraction,
+      fallback: INITIAL_GENERATION_DEFAULTS.crust.landFraction,
+    },
+    warnings,
+  );
+  numberField(
+    crustParams,
+    'continentCount',
+    '$.initial.crust.params.continentCount',
+    {
+      ...PARAMETER_RANGES.continentCount,
+      fallback: INITIAL_GENERATION_DEFAULTS.crust.continentCount,
+      integer: true,
+    },
+    warnings,
+  );
+  numberField(
+    crustParams,
+    'sizeVariation',
+    '$.initial.crust.params.sizeVariation',
+    {
+      ...PARAMETER_RANGES.crustVariation,
+      fallback: INITIAL_GENERATION_DEFAULTS.crust.sizeVariation,
+    },
+    warnings,
+  );
+  numberField(
+    crustParams,
+    'coastRoughness',
+    '$.initial.crust.params.coastRoughness',
+    {
+      ...PARAMETER_RANGES.crustVariation,
+      fallback: INITIAL_GENERATION_DEFAULTS.crust.coastRoughness,
+    },
+    warnings,
+  );
+  validateManualCenters(
+    crustParams,
+    'manualCenters',
+    '$.initial.crust.params.manualCenters',
+    warnings,
+  );
+
+  const plateParams = validateInitialLayer(initial, 'plates', warnings);
+  const plateCountMin = numberField(
+    plateParams,
+    'plateCountMin',
+    '$.initial.plates.params.plateCountMin',
+    {
+      ...PARAMETER_RANGES.plateCount,
+      fallback: INITIAL_GENERATION_DEFAULTS.plates.plateCountMin,
+      integer: true,
+    },
+    warnings,
+  );
+  const plateCountMax = numberField(
+    plateParams,
+    'plateCountMax',
+    '$.initial.plates.params.plateCountMax',
+    {
+      ...PARAMETER_RANGES.plateCount,
+      fallback: INITIAL_GENERATION_DEFAULTS.plates.plateCountMax,
+      integer: true,
+    },
+    warnings,
+  );
+  if (plateCountMin > plateCountMax) {
+    plateParams.plateCountMin = plateCountMax;
+    plateParams.plateCountMax = plateCountMin;
+    warnings.push({
+      path: '$.initial.plates.params.plateCountMin',
+      message: 'plateCountMin exceeded plateCountMax; the values were swapped',
+    });
+  }
+  numberField(
+    plateParams,
+    'sizeVariation',
+    '$.initial.plates.params.sizeVariation',
+    {
+      ...PARAMETER_RANGES.plateSizeVariation,
+      fallback: INITIAL_GENERATION_DEFAULTS.plates.sizeVariation,
+    },
+    warnings,
+  );
+  numberField(
+    plateParams,
+    'minFraction',
+    '$.initial.plates.params.minFraction',
+    {
+      ...PARAMETER_RANGES.plateMinFraction,
+      fallback: INITIAL_GENERATION_DEFAULTS.plates.minFraction,
+    },
+    warnings,
+  );
+  numberField(
+    plateParams,
+    'maxFraction',
+    '$.initial.plates.params.maxFraction',
+    {
+      ...PARAMETER_RANGES.plateMaxFraction,
+      fallback: INITIAL_GENERATION_DEFAULTS.plates.maxFraction,
+    },
+    warnings,
+  );
+  numberField(
+    plateParams,
+    'continentIntegrity',
+    '$.initial.plates.params.continentIntegrity',
+    {
+      ...PARAMETER_RANGES.continentIntegrity,
+      fallback: INITIAL_GENERATION_DEFAULTS.plates.continentIntegrity,
+    },
+    warnings,
+  );
+  validateManualCenters(
+    plateParams,
+    'manualSeeds',
+    '$.initial.plates.params.manualSeeds',
+    warnings,
+  );
+
+  const motionParams = validateInitialLayer(initial, 'motion', warnings);
+  const minSpeed = numberField(
+    motionParams,
+    'minSpeedCmYr',
+    '$.initial.motion.params.minSpeedCmYr',
+    {
+      ...PARAMETER_RANGES.plateSpeed,
+      fallback: INITIAL_GENERATION_DEFAULTS.motion.minSpeedCmYr,
+    },
+    warnings,
+  );
+  const maxSpeed = numberField(
+    motionParams,
+    'maxSpeedCmYr',
+    '$.initial.motion.params.maxSpeedCmYr',
+    {
+      ...PARAMETER_RANGES.plateSpeed,
+      fallback: INITIAL_GENERATION_DEFAULTS.motion.maxSpeedCmYr,
+    },
+    warnings,
+  );
+  if (minSpeed > maxSpeed) {
+    motionParams.minSpeedCmYr = maxSpeed;
+    motionParams.maxSpeedCmYr = minSpeed;
+    warnings.push({
+      path: '$.initial.motion.params.minSpeedCmYr',
+      message: 'minSpeedCmYr exceeded maxSpeedCmYr; the values were swapped',
+    });
+  }
+  if (initial.hotspots !== undefined && !Array.isArray(initial.hotspots)) {
+    warnings.push({
+      path: '$.initial.hotspots',
+      message: 'Expected an array; removing the field',
+    });
+    delete initial.hotspots;
+  }
+
+  const simulation = ensureRecord(
+    project,
+    'simulation',
+    '$.simulation',
+    warnings,
+  );
+  numberField(
+    simulation,
+    'dtMyr',
+    '$.simulation.dtMyr',
+    { ...PARAMETER_RANGES.dtMyr, fallback: SIMULATION_DEFAULTS.dtMyr },
+    warnings,
+  );
+  numberField(
+    simulation,
+    'durationMyr',
+    '$.simulation.durationMyr',
+    {
+      ...PARAMETER_RANGES.durationMyr,
+      fallback: SIMULATION_DEFAULTS.durationMyr,
+    },
+    warnings,
+  );
+  const alpha = numberField(
+    simulation,
+    'alpha',
+    '$.simulation.alpha',
+    {
+      ...PARAMETER_RANGES.motionAlpha,
+      fallback: SIMULATION_PROCESS_DEFAULTS.motionAlpha,
+    },
+    warnings,
+  );
+  const tau = numberField(
+    simulation,
+    'tau',
+    '$.simulation.tau',
+    {
+      ...PARAMETER_RANGES.motionTauMyr,
+      fallback: SIMULATION_PROCESS_DEFAULTS.motionRelaxationTauMyr,
+    },
+    warnings,
+  );
+  const process = ensureRecord(
+    simulation,
+    'process',
+    '$.simulation.process',
+    warnings,
+  );
+  validateProcessSettings(
+    process,
+    '$.simulation.process',
+    warnings,
+    alpha,
+    tau,
+  );
+  // alpha/tau mirror the process block (spec 9.2 example);
+  // the process block is authoritative when both are given.
+  simulation.alpha = process.motionAlpha;
+  simulation.tau = process.motionRelaxationTauMyr;
+
+  const climate = ensureRecord(project, 'climate', '$.climate', warnings);
+  if (climate.type === undefined) {
+    climate.type = CLIMATE_DEFAULTS.type;
+  } else if (climate.type !== 'uniform') {
+    warnings.push({
+      path: '$.climate.type',
+      message: `Climate provider ${JSON.stringify(climate.type)} is preserved but not applied; uniform climate is used`,
+    });
+  }
+  numberField(
+    climate,
+    'uniformPrecipitation',
+    '$.climate.uniformPrecipitation',
+    { min: 0, max: 10, fallback: CLIMATE_DEFAULTS.uniformPrecipitation },
+    warnings,
+  );
+  numberField(
+    climate,
+    'uniformTemperatureC',
+    '$.climate.uniformTemperatureC',
+    { min: -100, max: 100, fallback: CLIMATE_DEFAULTS.uniformTemperatureC },
+    warnings,
+  );
+
+  const playback = ensureRecord(project, 'playback', '$.playback', warnings);
+  numberField(
+    playback,
+    'frameIntervalSteps',
+    '$.playback.frameIntervalSteps',
+    { ...PARAMETER_RANGES.frameIntervalSteps, fallback: 1, integer: true },
+    warnings,
+  );
+  numberField(
+    playback,
+    'checkpointIntervalSteps',
+    '$.playback.checkpointIntervalSteps',
+    {
+      ...PARAMETER_RANGES.checkpointIntervalSteps,
+      fallback: PLAYBACK_DEFAULTS.checkpointIntervalSteps,
+      integer: true,
+    },
+    warnings,
+  );
+  numberField(
+    playback,
+    'frameMemoryBudgetBytes',
+    '$.playback.frameMemoryBudgetBytes',
+    {
+      ...PARAMETER_RANGES.memoryBudgetBytes,
+      fallback: PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
+      integer: true,
+    },
+    warnings,
+  );
+  numberField(
+    playback,
+    'checkpointMemoryBudgetBytes',
+    '$.playback.checkpointMemoryBudgetBytes',
+    {
+      ...PARAMETER_RANGES.memoryBudgetBytes,
+      fallback: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      integer: true,
+    },
+    warnings,
+  );
+  numberField(
+    playback,
+    'historyMemoryBudgetBytes',
+    '$.playback.historyMemoryBudgetBytes',
+    {
+      ...PARAMETER_RANGES.memoryBudgetBytes,
+      fallback: PLAYBACK_DEFAULTS.historyMemoryBudgetBytes,
+      integer: true,
+    },
+    warnings,
+  );
+  numberField(
+    playback,
+    'positionMyr',
+    '$.playback.positionMyr',
+    { min: 0, max: PARAMETER_RANGES.durationMyr.max, fallback: 0 },
+    warnings,
+  );
+  numberField(
+    playback,
+    'completedSteps',
+    '$.playback.completedSteps',
+    { min: 0, max: 1_000_000, fallback: 0, integer: true },
+    warnings,
+  );
+
+  validateEditLog(project, warnings);
+  validateLayers(project, warnings);
+
+  const view = ensureRecord(project, 'view', '$.view', warnings);
+  const viewEnums: Record<string, readonly string[]> = {
+    mode: ['3d', '2d'],
+    layer: [
+      'elevation',
+      'plateId',
+      'crustType',
+      'thickness',
+      'age',
+      'boundaryType',
+      'volcanic',
+      'sediment',
+    ],
+    projection: ['equirectangular', 'robinson', 'mollweide', 'orthographic'],
+  };
+  for (const [key, allowed] of Object.entries(viewEnums)) {
+    const value = view[key];
+    if (value !== undefined && !allowed.includes(value as string)) {
+      warnings.push({
+        path: `$.view.${key}`,
+        message: `Unknown value ${JSON.stringify(value)}; removing the field`,
+      });
+      delete view[key];
+    }
+  }
+  if (view.exaggeration !== undefined) {
+    numberField(
+      view,
+      'exaggeration',
+      '$.view.exaggeration',
+      {
+        ...PARAMETER_RANGES.elevationExaggeration,
+        fallback: RENDER_DEFAULTS.elevationExaggeration,
+      },
       warnings,
     );
   }
-  if (isRecord(project.grid)) {
-    const grid = { ...project.grid };
-    project.grid = grid;
-    clampNumber(
-      grid,
-      'subdivision',
-      '$.grid.subdivision',
-      PARAMETER_RANGES.subdivision,
+  if (view.centerLatitudeDeg !== undefined) {
+    numberField(
+      view,
+      'centerLatitudeDeg',
+      '$.view.centerLatitudeDeg',
+      { min: -90, max: 90, fallback: 0 },
+      warnings,
+    );
+  }
+  if (view.centerLongitudeDeg !== undefined) {
+    numberField(
+      view,
+      'centerLongitudeDeg',
+      '$.view.centerLongitudeDeg',
+      { min: -180, max: 180, fallback: 0 },
       warnings,
     );
   }

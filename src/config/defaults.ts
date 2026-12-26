@@ -800,6 +800,63 @@ export const PARAMETER_RANGES = {
   hotspotCount: { min: 0, max: 20 },
   erosionCoefficientK: { min: 0, max: 2000 },
   frameMemoryBudgetMb: { min: 16, max: 2000 },
+  // Project-file validation ranges (spec 9.2, M7 stage A).
+  // Values outside a range are clamped with a warning that
+  // names the JSON path; wrong types fall back to defaults.
+  seaLevelM: { min: -2000, max: 2000 },
+  rotationPeriodHours: { min: 1, max: 1000 },
+  motionAlpha: { min: 0, max: 1 },
+  motionTauMyr: { min: 0.1, max: 100 },
+  memoryBudgetBytes: { min: 1_000_000, max: 4_000_000_000 },
+  frameIntervalSteps: { min: 1, max: 1024 },
+  checkpointIntervalSteps: { min: 1, max: 1000 },
+  exportImageWidth: { min: 64, max: 16384 },
+  exportImageHeight: { min: 32, max: 8192 },
+  exportElevationM: { min: -20000, max: 20000 },
+} as const;
+
+// Project files, autosave and exports (spec chapter 9,
+// M7 stage A). The project file is the reproducible source
+// (settings + edit log); autosave keeps the most recent
+// project states in IndexedDB; exports are derived views of
+// one computed step and never feed back into the simulation.
+export const IO_DEFAULTS = {
+  /** App version stamped into project files (meta/appVersion). */
+  appVersion: '0.1.0',
+  /** Autosave debounce after an edit, ms (spec 9.3). */
+  autosaveDebounceMs: 2000,
+  /** Autosave generations retained (spec 9.3). */
+  autosaveKeepVersions: 10,
+  /** Default project name when the user has not named one. */
+  defaultProjectName: 'my-world',
+} as const;
+
+export const EXPORT_DEFAULTS = {
+  /** Heightmap / RAW image size (spec 9.4: 2:1 equirectangular). */
+  heightmapWidth: 4096,
+  heightmapHeight: 2048,
+  /** Colour image size; projections keep the 2:1 canvas. */
+  colorWidth: 2048,
+  colorHeight: 1024,
+  /** Elevation range mapped to 0..65535 in 16-bit PNG (spec 9.4). */
+  elevationMinM: -11000,
+  elevationMaxM: 9000,
+  /**
+   * Inverse-distance weighting exponent for grid -> image
+   * sampling (spec 9.4: nearest 3 cells). Measured at
+   * n=7, 4096x2048 (M7 stage A): power 2 gave a 16-bit PNG
+   * round-trip max error of 0.5 m on smooth synthetic
+   * terrain but 140 m on generated initial terrain (sharp
+   * coasts); power 4 gave 0.15 m smooth and 3.3 m actual,
+   * comfortably within the 50 m target (spec 9.7e), while
+   * still interpolating between cells away from centres.
+   */
+  idwPower: 4,
+  /** Rows encoded between yields to the event loop, so the
+   * UI stays operable during a large export. */
+  chunkRows: 64,
+  /** Cells formatted between yields for CSV/JSON/OBJ text. */
+  chunkCells: 8192,
 } as const;
 
 export const DEFAULTS = {

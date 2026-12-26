@@ -6,12 +6,17 @@ import {
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import {
+  EXPORT_DEFAULTS,
+  IO_DEFAULTS,
   PARAMETER_RANGES,
   PLAYBACK_DEFAULTS,
+  PLANET_DEFAULTS,
   RENDER_DEFAULTS,
   SIMULATION_DEFAULTS,
   SIMULATION_PROCESS_DEFAULTS,
 } from '../config/defaults.ts';
+import type { LayerData, ProjectFile } from '../config/types.ts';
+import type { ValidationIssue } from '../config/validate.ts';
 import {
   FrameStore,
   createDisplayBuffers,
@@ -31,11 +36,47 @@ import {
 import type {
   ComputeStatus,
   EditLogEntry,
+  ExportSnapshot,
   SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
   WorkerEvent,
 } from '../worker/protocol.ts';
+import {
+  buildProject,
+  encodeLayer,
+  parseProject,
+  parseProjectValue,
+  serializeProject,
+  type ParsedProject,
+} from '../io/project.ts';
+import {
+  DebouncedAutosaver,
+  listAutosaves,
+  loadAutosave,
+  type AutosaveSummary,
+} from '../io/autosave.ts';
+import { exportHistoryFile, importHistoryFile } from '../io/historyFile.ts';
+import {
+  ExportCancelledError,
+  exportCellsCsv,
+  exportCellsJson,
+  exportColorImage,
+  exportGlb,
+  exportHeightmapPng16,
+  exportHeightmapRaw,
+  exportObj,
+  exportPlateInfoJson,
+  type ExportControl,
+} from '../io/export.ts';
+import {
+  downloadBytes,
+  downloadText,
+  fileSystemAccessAvailable,
+  pickSaveFile,
+  writeToHandle,
+  type SaveFileHandleLike,
+} from '../io/download.ts';
 import PlaybackBar, { EVENT_LABELS } from './PlaybackBar.tsx';
 import {
   createGlobe,
@@ -63,6 +104,12 @@ interface GenerationRequest {
   process: ProcessSettings;
   durationMyr: number;
   frameMemoryBudgetBytes: number;
+  checkpointMemoryBudgetBytes: number;
+  /** Edit log to replay (project load, spec 9.2). */
+  editLog: EditLogEntry[];
+  dtMyr: number;
+  radiusKm: number;
+  seaLevelM: number;
 }
 
 interface WorldState {
@@ -117,6 +164,15 @@ const TAB_LABELS: Record<SettingsTab, string> = {
 
 const INITIAL_CONFIG = DEFAULT_INITIAL_GENERATION_CONFIG;
 
+interface RequestOptions {
+  planet?: InitialGenerationConfig['planet'];
+  checkpointMemoryBudgetBytes?: number;
+  editLog?: EditLogEntry[];
+  dtMyr?: number;
+  radiusKm?: number;
+  seaLevelM?: number;
+}
+
 function makeRequest(
   generation: number,
   subdivision: number,
@@ -127,20 +183,53 @@ function makeRequest(
   process: ProcessSettings,
   durationMyr: number,
   frameMemoryBudgetBytes: number,
+  options: RequestOptions = {},
 ): GenerationRequest {
   return {
     generation,
     subdivision,
     seed,
     config: {
-      planet: INITIAL_CONFIG.planet,
+      planet: options.planet ?? INITIAL_CONFIG.planet,
       initial: { crust, plates, motion },
     },
     process,
     durationMyr,
     frameMemoryBudgetBytes,
+    checkpointMemoryBudgetBytes:
+      options.checkpointMemoryBudgetBytes ??
+      PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+    editLog: options.editLog ?? [],
+    dtMyr: options.dtMyr ?? SIMULATION_DEFAULTS.dtMyr,
+    radiusKm: options.radiusKm ?? PLANET_DEFAULTS.radiusKm,
+    seaLevelM: options.seaLevelM ?? PLANET_DEFAULTS.seaLevelM,
   };
 }
+
+type ExportFormat =
+  | 'png16'
+  | 'raw-int16'
+  | 'raw-float32'
+  | 'color-png'
+  | 'color-jpeg'
+  | 'glb'
+  | 'obj'
+  | 'cells-csv'
+  | 'cells-json'
+  | 'plate-json';
+
+const EXPORT_FORMAT_LABELS: Record<ExportFormat, string> = {
+  png16: '標高画像 16bit PNG',
+  'raw-int16': '標高RAW Int16',
+  'raw-float32': '標高RAW Float32',
+  'color-png': 'カラー画像 PNG',
+  'color-jpeg': 'カラー画像 JPEG',
+  glb: '球面メッシュ GLB',
+  obj: '球面メッシュ OBJ',
+  'cells-csv': 'セルデータ CSV',
+  'cells-json': 'セルデータ JSON',
+  'plate-json': 'プレート情報 JSON',
+};
 
 function defaultProcessSettings(): ProcessSettings {
   return {
@@ -303,8 +392,28 @@ export default function App() {
     initialProcess: SimulationProcessSettings;
     frameBudgetBytes: number;
     checkpointBudgetBytes: number;
+    dtMyr: number;
+    radiusKm: number;
+    seaLevelM: number;
   } | null>(null);
   const pendingLoadRef = useRef<HistorySnapshot | null>(null);
+  // M7 stage A: project file / autosave / export state.
+  const preservedProjectRef = useRef<ProjectFile | null>(null);
+  const pendingProjectEditLogRef = useRef<EditLogEntry[] | null>(null);
+  const pendingPositionRef = useRef<number | null>(null);
+  const saveHandleRef = useRef<SaveFileHandleLike | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const layersCacheRef = useRef<{
+    frame: PlaybackFrame;
+    layers: Record<string, LayerData>;
+  } | null>(null);
+  const pendingExportStateRef = useRef<{
+    resolve: (snapshot: ExportSnapshot) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
+  const exportSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const autosaverRef = useRef<DebouncedAutosaver | null>(null);
+  const autosaveStartedRef = useRef(false);
   const branchCounterRef = useRef(1);
   // Recomputed frame at an unsaved step (worker seek),
   // displayed until playback moves away from that step.
@@ -455,6 +564,34 @@ export default function App() {
   const [storageMessage, setStorageMessage] = useState<string | null>(null);
   const [omegaPlateId, setOmegaPlateId] = useState(0);
   const [omegaFactor, setOmegaFactor] = useState(0.5);
+  const [projectName, setProjectName] = useState<string>(
+    IO_DEFAULTS.defaultProjectName,
+  );
+  const [ioMessage, setIoMessage] = useState<string | null>(null);
+  const [ioWarnings, setIoWarnings] = useState<ValidationIssue[]>([]);
+  const [autosaves, setAutosaves] = useState<AutosaveSummary[]>([]);
+  const [lastAutosaveAt, setLastAutosaveAt] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('png16');
+  const [exportLayer, setExportLayer] = useState<DisplayLayer>('elevation');
+  const [exportProjection, setExportProjection] =
+    useState<MapProjection>('equirectangular');
+  const [exportWidth, setExportWidth] = useState<number>(
+    EXPORT_DEFAULTS.heightmapWidth,
+  );
+  const [exportHeight, setExportHeight] = useState<number>(
+    EXPORT_DEFAULTS.heightmapHeight,
+  );
+  const [exportElevationMin, setExportElevationMin] = useState<number>(
+    EXPORT_DEFAULTS.elevationMinM,
+  );
+  const [exportElevationMax, setExportElevationMax] = useState<number>(
+    EXPORT_DEFAULTS.elevationMaxM,
+  );
+  const [exportProgress, setExportProgress] = useState<{
+    fraction: number;
+    message: string;
+  } | null>(null);
 
   const parsedSeed = Number(seedText);
   const seedIsValid =
@@ -579,10 +716,13 @@ export default function App() {
           transientFrameRef.current = null;
           checkpointBytesRef.current = 0;
           if (pendingLoadRef.current === null) {
-            editLogRef.current = [];
+            // Project load: the recorded edit log is the
+            // history being reproduced, not a fresh run.
+            editLogRef.current = pendingProjectEditLogRef.current ?? [];
+            pendingProjectEditLogRef.current = null;
             eventsRef.current = [];
             setEvents([]);
-            setEditLogCount(0);
+            setEditLogCount(editLogRef.current.length);
           }
           completedStepsRef.current = frame.step;
           positionRef.current = frame.timeMyr;
@@ -678,6 +818,20 @@ export default function App() {
           setCheckpointIntervalSteps(event.intervalSteps);
           setCheckpointCount(event.retainedCount);
           setCheckpointBytes(event.retainedBytes);
+        } else if (event.type === 'exportProgress') {
+          setExportProgress({
+            fraction:
+              event.totalRecomputeSteps > 0
+                ? event.recomputedSteps / event.totalRecomputeSteps / 2
+                : 0,
+            message: `書き出し用に再計算しています（${event.recomputedSteps}/${event.totalRecomputeSteps} ステップ）`,
+          });
+        } else if (event.type === 'exportReady') {
+          pendingExportStateRef.current?.resolve(event.snapshot);
+          pendingExportStateRef.current = null;
+        } else if (event.type === 'exportCancelled') {
+          pendingExportStateRef.current?.reject(new ExportCancelledError());
+          pendingExportStateRef.current = null;
         } else if (event.type === 'checkpointsExported') {
           checkpointBytesRef.current = event.retainedBytes;
           setCheckpointCount(event.retainedCount);
@@ -701,6 +855,8 @@ export default function App() {
         } else if (event.type === 'error') {
           pendingExportRef.current?.reject(new Error(event.message));
           pendingExportRef.current = null;
+          pendingExportStateRef.current?.reject(new Error(event.message));
+          pendingExportStateRef.current = null;
           setSeekProgress(null);
           setError(event.message);
           setIsGenerating(false);
@@ -763,7 +919,10 @@ export default function App() {
         initialConfig: request.config,
         initialProcess: request.process,
         frameBudgetBytes: request.frameMemoryBudgetBytes,
-        checkpointBudgetBytes: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+        checkpointBudgetBytes: request.checkpointMemoryBudgetBytes,
+        dtMyr: request.dtMyr,
+        radiusKm: request.radiusKm,
+        seaLevelM: request.seaLevelM,
       };
     }
     const worker = ensureWorker();
@@ -776,8 +935,11 @@ export default function App() {
       process: request.process,
       durationMyr: request.durationMyr,
       frameMemoryBudgetBytes: request.frameMemoryBudgetBytes,
-      checkpointMemoryBudgetBytes:
-        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      checkpointMemoryBudgetBytes: request.checkpointMemoryBudgetBytes,
+      editLog: request.editLog,
+      dtMyr: request.dtMyr,
+      radiusKm: request.radiusKm,
+      seaLevelM: request.seaLevelM,
     } satisfies WorkerCommand);
   }, [request, ensureWorker]);
 
@@ -1061,6 +1223,11 @@ export default function App() {
   const handleGenerate = (): void => {
     if (!seedIsValid || !durationIsValid || !frameBudgetIsValid || isGenerating)
       return;
+    // A fresh generation is a new project: unknown fields
+    // preserved from a loaded file no longer apply.
+    preservedProjectRef.current = null;
+    saveHandleRef.current = null;
+    setIoWarnings([]);
     const nextSeed = parsedSeed;
     setRequest(
       makeRequest(
@@ -1214,10 +1381,7 @@ export default function App() {
       checkpointBytesRef.current;
     const maxBytes = Math.max(
       0,
-      Math.min(
-        PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes,
-        headroom,
-      ),
+      Math.min(PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes, headroom),
     );
     return new Promise((resolve, reject) => {
       pendingExportRef.current = { resolve, reject };
@@ -1329,6 +1493,9 @@ export default function App() {
       initialProcess: { ...snapshot.initialProcess },
       frameBudgetBytes: snapshot.frameBudgetBytes,
       checkpointBudgetBytes: snapshot.checkpointBudgetBytes,
+      dtMyr: snapshot.dtMyr,
+      radiusKm: snapshot.initialConfig.planet.radiusKm,
+      seaLevelM: PLANET_DEFAULTS.seaLevelM,
     };
     checkpointBytesRef.current = snapshot.checkpoints.reduce(
       (sum, checkpoint) => sum + checkpoint.buffer.byteLength,
@@ -1341,6 +1508,7 @@ export default function App() {
     setEvents(eventsRef.current);
     setEditLogCount(editLogRef.current.length);
     setActiveHistoryName(snapshot.name);
+    setProjectName(snapshot.name);
     applyProcessToUi(snapshot.process);
     setSeedText(String(snapshot.seed));
     setSubdivision(snapshot.subdivision);
@@ -1397,6 +1565,12 @@ export default function App() {
         snapshot.initialProcess,
         snapshot.durationMyr,
         snapshot.frameBudgetBytes,
+        {
+          planet: snapshot.initialConfig.planet,
+          checkpointMemoryBudgetBytes: snapshot.checkpointBudgetBytes,
+          dtMyr: snapshot.dtMyr,
+          radiusKm: snapshot.initialConfig.planet.radiusKm,
+        },
       ),
     );
   };
@@ -1548,11 +1722,7 @@ export default function App() {
     if (meta === null) return;
     setStorageMessage('保存中…');
     void (async () => {
-      const snapshot = await snapshotCurrentAsync(
-        meta.id,
-        meta.name,
-        'saved',
-      );
+      const snapshot = await snapshotCurrentAsync(meta.id, meta.name, 'saved');
       if (snapshot === null) return;
       const result = await saveHistory(snapshot);
       setStorageMessage(
@@ -1650,6 +1820,554 @@ export default function App() {
     );
   };
 
+  // ---- M7 stage A: project files, autosave, exports ----
+
+  const currentView = (): Record<string, unknown> => ({
+    mode: viewMode,
+    layer,
+    projection,
+    exaggeration,
+    centerLatitudeDeg: centerLatitude,
+    centerLongitudeDeg: centerLongitude,
+    overlays: { ...overlays },
+  });
+
+  /**
+   * Initial-state layers from the retained step-0 frame
+   * (spec 9.2 layers): the large arrays a future manual
+   * edit (stage B/C) starts from. Cached per frame so
+   * autosave does not re-deflate on every edit.
+   */
+  const initialLayers = (): Record<string, LayerData> | undefined => {
+    const frame = worldRef.current?.frameStore.first ?? null;
+    if (frame === null || frame.step !== 0) return undefined;
+    if (layersCacheRef.current?.frame === frame) {
+      return layersCacheRef.current.layers;
+    }
+    const cellCount = frame.elevationM.length;
+    const plateId = new Uint16Array(cellCount);
+    const crustType = new Uint8Array(cellCount);
+    for (let cell = 0; cell < cellCount; cell += 1) {
+      plateId[cell] = frame.plateIds[frame.plateIndex[cell]!]!;
+      crustType[cell] = frame.packedTypes[cell]! & 1;
+    }
+    const layers = {
+      initialElevationM: encodeLayer(frame.elevationM),
+      initialPlateId: encodeLayer(plateId),
+      initialCrustType: encodeLayer(crustType),
+    };
+    layersCacheRef.current = { frame, layers };
+    return layers;
+  };
+
+  /**
+   * The project describing the current run (or, before any
+   * generation, the current form settings). When a history
+   * is active its initial config/process are authoritative:
+   * sliders moved since generation belong to the next run,
+   * and later process changes are already in the edit log.
+   */
+  const buildCurrentProject = (): ProjectFile => {
+    const currentWorld = worldRef.current;
+    const meta = historyMetaRef.current;
+    if (currentWorld !== null && meta !== null) {
+      return buildProject({
+        name: projectName,
+        seed: currentWorld.seed,
+        subdivision: currentWorld.subdivision,
+        initialConfig: meta.initialConfig,
+        initialProcess: meta.initialProcess,
+        durationMyr: currentWorld.durationMyr,
+        dtMyr: meta.dtMyr,
+        radiusKm: meta.radiusKm,
+        seaLevelM: meta.seaLevelM,
+        frameMemoryBudgetBytes: meta.frameBudgetBytes,
+        checkpointMemoryBudgetBytes: meta.checkpointBudgetBytes,
+        editLog: editLogRef.current,
+        positionMyr: positionRef.current,
+        completedSteps: completedStepsRef.current,
+        view: currentView(),
+        layers: initialLayers(),
+        preserveFrom: preservedProjectRef.current,
+      });
+    }
+    return buildProject({
+      name: projectName,
+      seed: seedIsValid ? parsedSeed : 1,
+      subdivision,
+      initialConfig: {
+        planet: INITIAL_CONFIG.planet,
+        initial: {
+          crust: {
+            landFraction,
+            continentCount,
+            sizeVariation: continentVariation,
+            coastRoughness,
+          },
+          plates: {
+            plateCountMin,
+            plateCountMax,
+            sizeVariation: plateVariation,
+            minFraction: plateMinFraction,
+            maxFraction: plateMaxFraction,
+            continentIntegrity,
+          },
+          motion: { minSpeedCmYr, maxSpeedCmYr },
+        },
+      },
+      initialProcess: currentProcessSettings(),
+      durationMyr,
+      dtMyr: SIMULATION_DEFAULTS.dtMyr,
+      radiusKm: PLANET_DEFAULTS.radiusKm,
+      seaLevelM: PLANET_DEFAULTS.seaLevelM,
+      frameMemoryBudgetBytes: Math.round(
+        frameBudgetMb * PLAYBACK_DEFAULTS.bytesPerMegabyte,
+      ),
+      checkpointMemoryBudgetBytes:
+        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      editLog: [],
+      positionMyr: 0,
+      completedSteps: 0,
+      view: currentView(),
+      preserveFrom: preservedProjectRef.current,
+    });
+  };
+
+  const refreshAutosaves = useCallback((): void => {
+    listAutosaves()
+      .then(setAutosaves)
+      .catch(() => {
+        // Autosave listing is best-effort; saving reports
+        // its own errors.
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshAutosaves();
+  }, [refreshAutosaves]);
+
+  // Autosave (spec 9.3): 2 s debounce after an edit,
+  // keeping the most recent 10 versions. The first render
+  // is not an edit, so it does not write a version.
+  useEffect(() => {
+    if (autosaverRef.current === null) {
+      autosaverRef.current = new DebouncedAutosaver({
+        onSaved: (record) => {
+          setLastAutosaveAt(record.savedAt);
+          refreshAutosaves();
+        },
+        onError: (error) => setIoMessage(error.message),
+      });
+    }
+    if (!autosaveStartedRef.current) {
+      autosaveStartedRef.current = true;
+      return;
+    }
+    autosaverRef.current.schedule(() => buildCurrentProject());
+    // buildCurrentProject reads the states listed below.
+  }, [
+    projectName,
+    seedText,
+    subdivision,
+    landFraction,
+    continentCount,
+    continentVariation,
+    coastRoughness,
+    plateCountMin,
+    plateCountMax,
+    plateVariation,
+    plateMinFraction,
+    plateMaxFraction,
+    continentIntegrity,
+    minSpeedCmYr,
+    maxSpeedCmYr,
+    durationMyr,
+    frameBudgetMb,
+    motionAlpha,
+    motionTau,
+    seaLevelMode,
+    eventToggles,
+    volcanoEnabled,
+    erosionEnabled,
+    erosionCoefficientK,
+    hotspotCount,
+    hotspotSeed,
+    editLogCount,
+    viewMode,
+    layer,
+    projection,
+    exaggeration,
+    refreshAutosaves,
+  ]);
+
+  const applyParsedProject = (parsed: ParsedProject): void => {
+    const { runtime } = parsed;
+    preservedProjectRef.current = parsed.project;
+    saveHandleRef.current = null;
+    setProjectName(runtime.name);
+    setIoWarnings(parsed.warnings);
+    setSeedText(String(runtime.seed));
+    setSubdivision(runtime.subdivision);
+    const crust = runtime.initialConfig.initial.crust;
+    setLandFraction(crust.landFraction);
+    setContinentCount(crust.continentCount);
+    setContinentVariation(crust.sizeVariation);
+    setCoastRoughness(crust.coastRoughness);
+    const plates = runtime.initialConfig.initial.plates;
+    setPlateCountMin(plates.plateCountMin);
+    setPlateCountMax(plates.plateCountMax);
+    setPlateVariation(plates.sizeVariation);
+    setPlateMinFraction(plates.minFraction);
+    setPlateMaxFraction(plates.maxFraction);
+    setContinentIntegrity(plates.continentIntegrity);
+    const motion = runtime.initialConfig.initial.motion;
+    setMinSpeedCmYr(motion.minSpeedCmYr);
+    setMaxSpeedCmYr(motion.maxSpeedCmYr);
+    applyProcessToUi(runtime.initialProcess);
+    setDurationMyr(runtime.durationMyr);
+    setFrameBudgetMb(
+      runtime.frameMemoryBudgetBytes / PLAYBACK_DEFAULTS.bytesPerMegabyte,
+    );
+    const view = runtime.view;
+    if (view.mode === '2d' || view.mode === '3d') setViewMode(view.mode);
+    if (typeof view.layer === 'string') {
+      setLayer(view.layer as DisplayLayer);
+    }
+    if (typeof view.projection === 'string') {
+      setProjection(view.projection as MapProjection);
+    }
+    if (typeof view.exaggeration === 'number') {
+      setExaggeration(view.exaggeration);
+    }
+    if (typeof view.centerLatitudeDeg === 'number') {
+      setCenterLatitude(view.centerLatitudeDeg);
+    }
+    if (typeof view.centerLongitudeDeg === 'number') {
+      setCenterLongitude(view.centerLongitudeDeg);
+    }
+    if (
+      typeof view.overlays === 'object' &&
+      view.overlays !== null &&
+      !Array.isArray(view.overlays)
+    ) {
+      setOverlays({
+        ...INITIAL_OVERLAYS,
+        ...(view.overlays as Partial<MapOverlays>),
+      });
+    }
+    pendingProjectEditLogRef.current = runtime.editLog;
+    pendingPositionRef.current =
+      runtime.positionMyr > 0 ? runtime.positionMyr : null;
+    setRequest(
+      makeRequest(
+        request.generation + 1,
+        runtime.subdivision,
+        runtime.seed,
+        crust,
+        plates,
+        motion,
+        runtime.initialProcess,
+        runtime.durationMyr,
+        runtime.frameMemoryBudgetBytes,
+        {
+          planet: runtime.initialConfig.planet,
+          checkpointMemoryBudgetBytes: runtime.checkpointMemoryBudgetBytes,
+          editLog: runtime.editLog,
+          dtMyr: runtime.dtMyr,
+          radiusKm: runtime.radiusKm,
+          seaLevelM: runtime.seaLevelM,
+        },
+      ),
+    );
+    setIoMessage(
+      `プロジェクト「${runtime.name}」を読み込みました（編集ログ ${runtime.editLog.length} 件）。「計算開始」で同じ実行を再現します。`,
+    );
+  };
+
+  // Restore the saved playback position once computation
+  // has reached it again after a project load.
+  useEffect(() => {
+    const target = pendingPositionRef.current;
+    if (target !== null && computedTimeMyr >= target) {
+      pendingPositionRef.current = null;
+      seekTo(target);
+    }
+  }, [computedTimeMyr, seekTo]);
+
+  const handleSaveProjectDownload = (): void => {
+    try {
+      const project = buildCurrentProject();
+      downloadText(
+        serializeProject(project),
+        `${projectName || IO_DEFAULTS.defaultProjectName}.tectosim.json`,
+      );
+      setIoMessage('プロジェクトファイルをダウンロードしました');
+    } catch (caught) {
+      setIoMessage(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
+  const handleSaveProjectOverwrite = (): void => {
+    void (async () => {
+      const project = buildCurrentProject();
+      const blob = new Blob([serializeProject(project)], {
+        type: 'application/json',
+      });
+      let handle = saveHandleRef.current;
+      if (handle === null) {
+        handle = await pickSaveFile(
+          `${projectName || IO_DEFAULTS.defaultProjectName}.tectosim.json`,
+          'tectosim project',
+          { 'application/json': ['.tectosim.json', '.json'] },
+        );
+        if (handle === null) {
+          setIoMessage(
+            '上書き保存先を選べませんでした。ダウンロード保存を使ってください',
+          );
+          return;
+        }
+        saveHandleRef.current = handle;
+      }
+      await writeToHandle(handle, blob);
+      setIoMessage(`「${handle.name}」に上書き保存しました`);
+    })().catch((caught: unknown) => {
+      setIoMessage(caught instanceof Error ? caught.message : String(caught));
+    });
+  };
+
+  const handleOpenFile = (file: File): void => {
+    void (async () => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const isZip = bytes.length > 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+      if (file.name.endsWith('.tectohist') || isZip) {
+        // Fully validated before anything is applied, so a
+        // corrupt history file leaves the running state
+        // untouched.
+        const imported = await importHistoryFile(bytes);
+        preservedProjectRef.current = imported.project;
+        setProjectName(
+          typeof imported.project.meta.name === 'string'
+            ? imported.project.meta.name
+            : imported.snapshot.name,
+        );
+        setIoWarnings(imported.warnings);
+        restoreSnapshot(imported.snapshot);
+        setIoMessage(
+          `履歴ファイル「${file.name}」を読み込みました（${imported.snapshot.completedSteps} ステップ計算済み）`,
+        );
+        return;
+      }
+      const parsed = parseProject(new TextDecoder().decode(bytes));
+      applyParsedProject(parsed);
+    })().catch((caught: unknown) => {
+      setIoMessage(
+        `読み込めませんでした: ${caught instanceof Error ? caught.message : String(caught)}`,
+      );
+    });
+  };
+
+  const handleRestoreAutosave = (summary: AutosaveSummary): void => {
+    loadAutosave(summary.id)
+      .then((project) => {
+        applyParsedProject(parseProjectValue(project));
+      })
+      .catch((caught: unknown) => {
+        setIoMessage(caught instanceof Error ? caught.message : String(caught));
+      });
+  };
+
+  const handleExportHistoryFile = (): void => {
+    const meta = historyMetaRef.current;
+    if (meta === null) return;
+    setIoMessage('履歴ファイルを書き出しています…');
+    void (async () => {
+      const snapshot = await snapshotCurrentAsync(meta.id, meta.name, 'saved');
+      if (snapshot === null) return;
+      const exported = await exportHistoryFile(
+        snapshot,
+        buildCurrentProject(),
+        (message) => setIoMessage(message),
+      );
+      downloadBytes(
+        exported.bytes,
+        `${projectName || IO_DEFAULTS.defaultProjectName}.tectohist`,
+        'application/zip',
+      );
+      setIoMessage(
+        `履歴ファイルを書き出しました（${(exported.bytes.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte).toFixed(1)} MB、フレーム${exported.storedFrames}件・チェックポイント${exported.storedCheckpoints}件${exported.thinnedFrames || exported.thinnedCheckpoints ? '、容量のため間引きあり' : ''}）`,
+      );
+    })().catch((caught: unknown) => {
+      setIoMessage(caught instanceof Error ? caught.message : String(caught));
+    });
+  };
+
+  const requestExportState = (step: number): Promise<ExportSnapshot> =>
+    new Promise((resolve, reject) => {
+      pendingExportStateRef.current = { resolve, reject };
+      sendCommand({
+        type: 'exportState',
+        requestId: requestIdRef.current,
+        step,
+      });
+    });
+
+  const handleExport = (): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null || exportProgress !== null) return;
+    const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    if (step > completedStepsRef.current) {
+      setIoMessage(
+        `ステップ ${step} はまだ計算されていません（計算済み ${completedStepsRef.current}）`,
+      );
+      return;
+    }
+    const signal = { cancelled: false };
+    exportSignalRef.current = signal;
+    const control: ExportControl = {
+      signal,
+      onProgress: (fraction, message) =>
+        setExportProgress({ fraction: 0.5 + fraction / 2, message }),
+    };
+    setExportProgress({ fraction: 0, message: '書き出しを準備しています' });
+    void (async () => {
+      const snapshot = await requestExportState(step);
+      const grid = currentWorld.grid;
+      const baseName = `${projectName || IO_DEFAULTS.defaultProjectName}-step${step}`;
+      const raster = {
+        width: Math.min(
+          PARAMETER_RANGES.exportImageWidth.max,
+          Math.max(2, Math.round(exportWidth) || 2),
+        ),
+        height: Math.min(
+          PARAMETER_RANGES.exportImageHeight.max,
+          Math.max(2, Math.round(exportHeight) || 2),
+        ),
+      };
+      if (exportFormat === 'png16') {
+        const { png, metadata } = await exportHeightmapPng16(
+          grid,
+          snapshot,
+          {
+            ...raster,
+            elevationMinM: exportElevationMin,
+            elevationMaxM: exportElevationMax,
+          },
+          control,
+        );
+        downloadBytes(png, `${baseName}-heightmap.png`, 'image/png');
+        downloadText(
+          `${JSON.stringify(metadata, null, 2)}\n`,
+          `${baseName}-heightmap.json`,
+        );
+      } else if (
+        exportFormat === 'raw-int16' ||
+        exportFormat === 'raw-float32'
+      ) {
+        const { raw, metadata } = await exportHeightmapRaw(
+          grid,
+          snapshot,
+          {
+            ...raster,
+            dataType: exportFormat === 'raw-int16' ? 'int16' : 'float32',
+          },
+          control,
+        );
+        downloadBytes(
+          raw,
+          `${baseName}-heightmap.raw`,
+          'application/octet-stream',
+        );
+        downloadText(
+          `${JSON.stringify(metadata, null, 2)}\n`,
+          `${baseName}-heightmap.json`,
+        );
+      } else if (
+        exportFormat === 'color-png' ||
+        exportFormat === 'color-jpeg'
+      ) {
+        const { rgba, png } = await exportColorImage(
+          grid,
+          snapshot,
+          {
+            ...raster,
+            layer: exportLayer,
+            projection: exportProjection,
+            centerLatitudeDeg: centerLatitude,
+            centerLongitudeDeg: centerLongitude,
+          },
+          control,
+        );
+        if (exportFormat === 'color-png') {
+          downloadBytes(png, `${baseName}-${exportLayer}.png`, 'image/png');
+        } else {
+          const canvas = document.createElement('canvas');
+          canvas.width = raster.width;
+          canvas.height = raster.height;
+          const context = canvas.getContext('2d');
+          if (context === null) throw new Error('canvasが使えません');
+          context.putImageData(
+            new ImageData(rgba, raster.width, raster.height),
+            0,
+            0,
+          );
+          const blob = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob(resolve, 'image/jpeg', 0.92),
+          );
+          if (blob === null) throw new Error('JPEGを生成できませんでした');
+          downloadBytes(
+            new Uint8Array(await blob.arrayBuffer()),
+            `${baseName}-${exportLayer}.jpg`,
+            'image/jpeg',
+          );
+        }
+      } else if (exportFormat === 'glb') {
+        const glb = await exportGlb(grid, snapshot, { exaggeration }, control);
+        downloadBytes(glb, `${baseName}.glb`, 'model/gltf-binary');
+      } else if (exportFormat === 'obj') {
+        const obj = await exportObj(grid, snapshot, { exaggeration }, control);
+        downloadText(obj, `${baseName}.obj`, 'text/plain');
+      } else if (exportFormat === 'cells-csv') {
+        downloadText(
+          await exportCellsCsv(grid, snapshot, control),
+          `${baseName}-cells.csv`,
+          'text/csv',
+        );
+      } else if (exportFormat === 'cells-json') {
+        downloadText(
+          await exportCellsJson(grid, snapshot, control),
+          `${baseName}-cells.json`,
+        );
+      } else {
+        downloadText(
+          await exportPlateInfoJson(
+            grid,
+            snapshot,
+            currentWorld.frameStore.allFrames(),
+            eventsRef.current,
+            control,
+          ),
+          `${baseName}-plates.json`,
+        );
+      }
+      setIoMessage(
+        `${EXPORT_FORMAT_LABELS[exportFormat]}を書き出しました（ステップ ${step}、${snapshot.timeMyr.toFixed(0)} Myr）`,
+      );
+    })()
+      .catch((caught: unknown) => {
+        setIoMessage(
+          caught instanceof ExportCancelledError
+            ? '書き出しを中止しました'
+            : `書き出しに失敗しました: ${caught instanceof Error ? caught.message : String(caught)}`,
+        );
+      })
+      .finally(() => setExportProgress(null));
+  };
+
+  const handleCancelExport = (): void => {
+    exportSignalRef.current.cancelled = true;
+    sendCommand({ type: 'cancelExport', requestId: requestIdRef.current });
+  };
+
   // Debug/verification hook for browser checks.
   useEffect(() => {
     const hook = {
@@ -1662,10 +2380,22 @@ export default function App() {
         checkpoints: checkpointCount,
         branches: branches.length,
         activeHistoryName,
+        projectName,
+        autosaves: autosaves.length,
+        exporting: exportProgress !== null,
+        ioMessage,
       }),
     };
     (window as unknown as { __tectosim?: typeof hook }).__tectosim = hook;
-  }, [branches, activeHistoryName, checkpointCount]);
+  }, [
+    branches,
+    activeHistoryName,
+    checkpointCount,
+    projectName,
+    autosaves,
+    exportProgress,
+    ioMessage,
+  ]);
 
   const activeCell =
     world !== null && selectedCell !== null
@@ -1683,7 +2413,25 @@ export default function App() {
       : null;
 
   return (
-    <main className="globe-app">
+    <main
+      className="globe-app"
+      onDragOver={(event) => {
+        event.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragOver(false);
+        const file = event.dataTransfer.files?.[0];
+        if (file) handleOpenFile(file);
+      }}
+    >
+      {dragOver && (
+        <div className="drop-overlay" aria-hidden="true">
+          プロジェクト／履歴ファイルをドロップして開く
+        </div>
+      )}
       <div
         className={`viewer-surface ${viewMode === '3d' ? 'viewer-active' : 'viewer-hidden'}`}
         ref={globeContainerRef}
@@ -1697,8 +2445,8 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M6</span>
-          <h1>時間管理と再生</h1>
+          <span className="eyebrow">TECTOSIM · M7-A</span>
+          <h1>保存・読込と書き出し</h1>
         </div>
 
         <div className="view-switch" role="group" aria-label="表示モード">
@@ -1779,7 +2527,7 @@ export default function App() {
           <div className="mode-indicators">
             <span className="mode-auto">自動</span>
             <span className="mode-manual" aria-disabled="true">
-              手動 · M7
+              手動 · M7-B/C
             </span>
           </div>
 
@@ -2203,6 +2951,264 @@ export default function App() {
               {storageMessage}
             </p>
           )}
+        </section>
+
+        <section
+          className="simulation-section"
+          aria-label="プロジェクトファイル"
+        >
+          <div className="section-heading">
+            <h2>プロジェクト</h2>
+            <span>M7-A</span>
+          </div>
+          <label className="compact-field">
+            <span>プロジェクト名</span>
+            <input
+              type="text"
+              value={projectName}
+              onChange={(event) => setProjectName(event.target.value)}
+            />
+          </label>
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={handleSaveProjectDownload}
+            >
+              プロジェクトを保存
+            </button>
+            {fileSystemAccessAvailable() && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleSaveProjectOverwrite}
+              >
+                上書き保存
+              </button>
+            )}
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              ファイルを開く
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleExportHistoryFile}
+            >
+              履歴ファイル .tectohist を書き出し
+            </button>
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".tectosim.json,.json,.tectohist"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) handleOpenFile(file);
+            }}
+          />
+          <p className="field-note">
+            .tectosim.json（設定＋編集ログ）または .tectohist（履歴zip）を
+            ドラッグ＆ドロップでも開けます。編集は2秒後に自動保存され、
+            直近10版を保持します。
+            {lastAutosaveAt !== null &&
+              ` 最終自動保存 ${new Date(lastAutosaveAt).toLocaleTimeString()}`}
+          </p>
+          {autosaves.length > 0 && (
+            <ul className="history-list" aria-label="自動保存">
+              {autosaves.slice(0, 3).map((summary) => (
+                <li key={summary.id}>
+                  <span className="history-name">{summary.name}</span>
+                  <span>
+                    {new Date(summary.savedAt).toLocaleString()} · seed{' '}
+                    {summary.seed} · n={summary.subdivision}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleRestoreAutosave(summary)}
+                  >
+                    復元
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {ioWarnings.length > 0 && (
+            <ul className="io-warnings" aria-label="読み込み警告">
+              {ioWarnings.map((warning, index) => (
+                <li key={index}>
+                  {warning.path}: {warning.message}
+                </li>
+              ))}
+            </ul>
+          )}
+          {ioMessage !== null && (
+            <p className="field-note" role="status">
+              {ioMessage}
+            </p>
+          )}
+        </section>
+
+        <section className="simulation-section" aria-label="書き出し">
+          <div className="section-heading">
+            <h2>書き出し</h2>
+            <span>
+              ステップ{' '}
+              {world === null
+                ? '-'
+                : Math.round(playbackPositionMyr / world.dtMyr)}{' '}
+              / 計算済み {completedSteps}
+            </span>
+          </div>
+          <label className="compact-field">
+            <span>形式</span>
+            <select
+              value={exportFormat}
+              onChange={(event) =>
+                setExportFormat(event.target.value as ExportFormat)
+              }
+            >
+              {(Object.keys(EXPORT_FORMAT_LABELS) as ExportFormat[]).map(
+                (format) => (
+                  <option key={format} value={format}>
+                    {EXPORT_FORMAT_LABELS[format]}
+                  </option>
+                ),
+              )}
+            </select>
+          </label>
+          {(exportFormat === 'color-png' || exportFormat === 'color-jpeg') && (
+            <>
+              <label className="compact-field">
+                <span>レイヤー</span>
+                <select
+                  value={exportLayer}
+                  onChange={(event) =>
+                    setExportLayer(event.target.value as DisplayLayer)
+                  }
+                >
+                  {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map((item) => (
+                    <option key={item} value={item}>
+                      {LAYER_LABELS[item]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="compact-field">
+                <span>図法</span>
+                <select
+                  value={exportProjection}
+                  onChange={(event) =>
+                    setExportProjection(event.target.value as MapProjection)
+                  }
+                >
+                  {(Object.keys(PROJECTION_LABELS) as MapProjection[]).map(
+                    (item) => (
+                      <option key={item} value={item}>
+                        {PROJECTION_LABELS[item]}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </label>
+            </>
+          )}
+          {(exportFormat === 'png16' ||
+            exportFormat === 'raw-int16' ||
+            exportFormat === 'raw-float32' ||
+            exportFormat === 'color-png' ||
+            exportFormat === 'color-jpeg') && (
+            <div className="map-center-fields">
+              <label className="compact-field">
+                <span>幅 px</span>
+                <input
+                  type="number"
+                  min={64}
+                  max={16384}
+                  step={64}
+                  value={exportWidth}
+                  onChange={(event) =>
+                    setExportWidth(Number(event.target.value))
+                  }
+                />
+              </label>
+              <label className="compact-field">
+                <span>高さ px</span>
+                <input
+                  type="number"
+                  min={32}
+                  max={8192}
+                  step={64}
+                  value={exportHeight}
+                  onChange={(event) =>
+                    setExportHeight(Number(event.target.value))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {exportFormat === 'png16' && (
+            <div className="map-center-fields">
+              <label className="compact-field">
+                <span>標高下限 m</span>
+                <input
+                  type="number"
+                  step={500}
+                  value={exportElevationMin}
+                  onChange={(event) =>
+                    setExportElevationMin(Number(event.target.value))
+                  }
+                />
+              </label>
+              <label className="compact-field">
+                <span>標高上限 m</span>
+                <input
+                  type="number"
+                  step={500}
+                  value={exportElevationMax}
+                  onChange={(event) =>
+                    setExportElevationMax(Number(event.target.value))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null || exportProgress !== null}
+              onClick={handleExport}
+            >
+              現在の再生位置を書き出し
+            </button>
+            {exportProgress !== null && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleCancelExport}
+              >
+                中止
+              </button>
+            )}
+          </div>
+          {exportProgress !== null && (
+            <div className="export-progress" role="status">
+              <progress value={exportProgress.fraction} max={1} />
+              <span>{exportProgress.message}</span>
+            </div>
+          )}
+          <p className="field-note">
+            フレームにない厚さ・年齢などは、チェックポイントから
+            再計算して書き出します。書き出し中も再生・表示操作ができます。
+          </p>
         </section>
 
         <section className="display-section" aria-label="表示設定">
