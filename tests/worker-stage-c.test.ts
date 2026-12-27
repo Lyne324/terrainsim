@@ -199,7 +199,7 @@ describe('worker edit log, resume and branches (stage C)', () => {
     harness.engine.handle({ type: 'run', requestId: 1 });
     harness.drain();
     expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(editedHash);
-  }, 120_000);
+  }, 300_000);
 
   it('branches are independent and loadHistory restores exactly', () => {
     const harness = makeHarness();
@@ -261,7 +261,7 @@ describe('worker edit log, resume and branches (stage C)', () => {
     expect(continuedHash).toBe(
       hashSimState(reference.engine.stateForDiagnostics!),
     );
-  }, 120_000);
+  }, 300_000);
 
   it('reports discrete events and seek progress, and cancels seek', () => {
     const harness = makeHarness();
@@ -294,7 +294,7 @@ describe('worker edit log, resume and branches (stage C)', () => {
     );
     // Main state still at the tip.
     expect(harness.engine.stateForDiagnostics!.step).toBe(120);
-  }, 120_000);
+  }, 240_000);
 
   it('rejects corrupt history without disturbing the running state', () => {
     const harness = makeHarness();

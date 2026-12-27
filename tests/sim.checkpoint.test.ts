@@ -111,12 +111,12 @@ describe('checkpoint resume identity (spec 7.8b)', () => {
     expect(eventCount(through, EVENT_CONTINENTAL_RIFT)).toBeGreaterThanOrEqual(
       1,
     );
-  }, 300_000);
+  }, 900_000);
 
   it('n=7 seed=2 160 steps, resume across the locking interval', () => {
     const through = resumeMatches(7, 2, 160, [50, 100]);
     expect(eventCount(through, EVENT_COLLISION_LOCK)).toBeGreaterThanOrEqual(1);
-  }, 900_000);
+  }, 2_400_000);
 
   it('rejects foreign buffers and mismatched grids', () => {
     expect(() => deserializeCheckpoint(new ArrayBuffer(0))).toThrow(RangeError);

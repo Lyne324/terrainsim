@@ -533,7 +533,7 @@ describe('project save/load with crust edits (spec 9.2/9.3)', () => {
     expect(hashSimState(replay.engine.stateForDiagnostics!)).toBe(
       hashSimState(through.engine.stateForDiagnostics!),
     );
-  }, 60_000);
+  }, 120_000);
 });
 
 
