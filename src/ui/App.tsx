@@ -154,6 +154,107 @@ interface WorldState {
 type SettingsTab = 'crust' | 'plates' | 'motion';
 type ViewMode = '3d' | '2d';
 
+type PanelTab = 'generate' | 'edit' | 'plate' | 'compute' | 'display' | 'file';
+
+const PANEL_TABS: readonly { id: PanelTab; label: string }[] = [
+  { id: 'generate', label: '生成' },
+  { id: 'edit', label: '編集' },
+  { id: 'plate', label: 'プレート' },
+  { id: 'compute', label: '計算' },
+  { id: 'display', label: '表示' },
+  { id: 'file', label: 'ファイル' },
+];
+
+const PANEL_TITLES: Record<PanelTab, string> = {
+  generate: '初期状態を生成',
+  edit: '地形を編集',
+  plate: 'プレート',
+  compute: '計算',
+  display: '表示',
+  file: 'ファイル',
+};
+
+type PaintTool =
+  | 'select'
+  | 'elevation'
+  | 'crustType'
+  | 'eraser'
+  | 'fill'
+  | 'smooth'
+  | 'plateId'
+  | 'crustLock'
+  | 'seedPoint'
+  | 'polePoint';
+
+const PAINT_TOOL_LABELS: Record<PaintTool, string> = {
+  select: '選択',
+  elevation: '標高ブラシ',
+  crustType: '地殻タイプブラシ',
+  eraser: '消しゴム',
+  fill: '塗りつぶし',
+  smooth: '平滑化',
+  plateId: 'プレートID塗り',
+  crustLock: '地殻ロック塗り',
+  seedPoint: 'シード点',
+  polePoint: '回転軸',
+};
+
+/** Panel that holds a tool's settings (for the painting badge). */
+function editPanelTabForTool(tool: PaintTool): PanelTab {
+  return tool === 'plateId' ||
+    tool === 'crustLock' ||
+    tool === 'seedPoint' ||
+    tool === 'polePoint'
+    ? 'plate'
+    : 'edit';
+}
+
+// UI layout state (open/closed panels, selected tab) is a
+// per-browser preference, not project data: it lives in
+// localStorage so the project file schema and goldens are
+// unaffected. There was no existing UI-settings store.
+const UI_LAYOUT_STORAGE_KEY = 'tectosim.ui-layout.v1';
+
+interface UiLayoutState {
+  panelTab: PanelTab | null;
+  lastPanelTab: PanelTab;
+  bottomExpanded: boolean;
+  bottomHidden: boolean;
+  allHidden: boolean;
+}
+
+const DEFAULT_UI_LAYOUT: UiLayoutState = {
+  panelTab: 'generate',
+  lastPanelTab: 'generate',
+  bottomExpanded: false,
+  bottomHidden: false,
+  allHidden: false,
+};
+
+function loadUiLayout(): UiLayoutState {
+  try {
+    const raw = window.localStorage.getItem(UI_LAYOUT_STORAGE_KEY);
+    if (raw === null) return DEFAULT_UI_LAYOUT;
+    const parsed = JSON.parse(raw) as Partial<UiLayoutState>;
+    const isTab = (value: unknown): value is PanelTab =>
+      PANEL_TABS.some((tab) => tab.id === value);
+    return {
+      panelTab:
+        parsed.panelTab === null || isTab(parsed.panelTab)
+          ? parsed.panelTab
+          : DEFAULT_UI_LAYOUT.panelTab,
+      lastPanelTab: isTab(parsed.lastPanelTab)
+        ? parsed.lastPanelTab
+        : DEFAULT_UI_LAYOUT.lastPanelTab,
+      bottomExpanded: parsed.bottomExpanded === true,
+      bottomHidden: parsed.bottomHidden === true,
+      allHidden: parsed.allHidden === true,
+    };
+  } catch {
+    return DEFAULT_UI_LAYOUT;
+  }
+}
+
 const INITIAL_OVERLAYS: MapOverlays = {
   boundaries: true,
   velocity: true,
@@ -642,18 +743,42 @@ export default function App() {
     message: string;
   } | null>(null);
   // M7 stage B: hand-drawing / undo-redo / image import.
-  const [paintTool, setPaintTool] = useState<
-    | 'select'
-    | 'elevation'
-    | 'crustType'
-    | 'eraser'
-    | 'fill'
-    | 'smooth'
-    | 'plateId'
-    | 'crustLock'
-    | 'seedPoint'
-    | 'polePoint'
-  >('select');
+  const [paintTool, setPaintTool] = useState<PaintTool>('select');
+  const [brushContent, setBrushContent] = useState<'elevation' | 'crustType'>(
+    'elevation',
+  );
+  const [uiLayout, setUiLayout] = useState<UiLayoutState>(loadUiLayout);
+  const { panelTab, bottomExpanded, bottomHidden, allHidden } = uiLayout;
+  const setPanelTab = (next: PanelTab | null): void =>
+    setUiLayout((current) => ({
+      ...current,
+      panelTab: next,
+      lastPanelTab: next ?? current.lastPanelTab,
+    }));
+  const openPanelTab = (next: PanelTab): void => setPanelTab(next);
+  const setBottomExpanded = (
+    next: boolean | ((value: boolean) => boolean),
+  ): void =>
+    setUiLayout((current) => ({
+      ...current,
+      bottomExpanded:
+        typeof next === 'function' ? next(current.bottomExpanded) : next,
+    }));
+  const setBottomHidden = (next: boolean): void =>
+    setUiLayout((current) => ({ ...current, bottomHidden: next }));
+  const setAllHidden = (next: boolean): void =>
+    setUiLayout((current) => ({ ...current, allHidden: next }));
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        UI_LAYOUT_STORAGE_KEY,
+        JSON.stringify(uiLayout),
+      );
+    } catch {
+      // Storage unavailable (private mode etc.): layout
+      // simply is not restored next time.
+    }
+  }, [uiLayout]);
   // M7 stage C2: presets, manual plate shape/motion, locks.
   const [presetId, setPresetId] = useState<PresetId>('earth');
   const [manualSeeds, setManualSeeds] = useState<ManualPlateSeed[]>([]);
@@ -688,9 +813,9 @@ export default function App() {
       ) => void)
     | null
   >(null);
-  const [fillAttribute, setFillAttribute] = useState<
-    'elevation' | 'crustType'
-  >('crustType');
+  const [fillAttribute, setFillAttribute] = useState<'elevation' | 'crustType'>(
+    'crustType',
+  );
   const [recomputeProgress, setRecomputeProgress] = useState<{
     reason: 'edit' | 'undo' | 'redo';
     recomputedSteps: number;
@@ -851,9 +976,11 @@ export default function App() {
       .sort(([a], [b]) => a - b)
       .map(([id, entry]) => {
         const length = Math.hypot(...entry.centroid) || 1;
-        const centroid = entry.centroid.map(
-          (value) => value / length,
-        ) as [number, number, number];
+        const centroid = entry.centroid.map((value) => value / length) as [
+          number,
+          number,
+          number,
+        ];
         const omegaIndex = frame.plateIds.indexOf(id);
         const omega =
           omegaIndex >= 0
@@ -867,8 +994,7 @@ export default function App() {
         return {
           id,
           areaFraction: entry.area / totalArea,
-          continentFraction:
-            entry.area > 0 ? entry.continent / entry.area : 0,
+          continentFraction: entry.area > 0 ? entry.continent / entry.area : 0,
           poleLatDeg: pole.latDeg,
           poleLonDeg: pole.lonDeg,
           maxSpeedCmYr: pole.maxSpeedCmYr,
@@ -1030,13 +1156,9 @@ export default function App() {
               radiusKm: settings.radiusKm,
               strength: settings.strength,
               elevationM:
-                settings.tool === 'elevation'
-                  ? settings.elevationM
-                  : undefined,
+                settings.tool === 'elevation' ? settings.elevationM : undefined,
               crustType:
-                settings.tool === 'crustType'
-                  ? settings.crustType
-                  : undefined,
+                settings.tool === 'crustType' ? settings.crustType : undefined,
             };
     const edit: WorkerEdit = { kind: 'crust', strokeId, crust };
     const stroke = strokeRef.current;
@@ -1058,7 +1180,11 @@ export default function App() {
   const finishStroke = (): void => {
     const stroke = strokeRef.current;
     strokeRef.current = null;
-    if (stroke !== null && stroke.buffered !== null && stroke.buffered.length > 0) {
+    if (
+      stroke !== null &&
+      stroke.buffered !== null &&
+      stroke.buffered.length > 0
+    ) {
       sendCommand({
         type: 'editBatch',
         requestId: requestIdRef.current,
@@ -1171,6 +1297,25 @@ export default function App() {
           keyboardActionRef.current?.setViewMode('3d');
         } else if (event.key === '2') {
           keyboardActionRef.current?.setViewMode('2d');
+        } else if (!event.altKey && event.key.toLowerCase() === 'l') {
+          // L: left panel (reopens the last selected tab).
+          setUiLayout((current) => ({
+            ...current,
+            allHidden: false,
+            panelTab: current.panelTab === null ? current.lastPanelTab : null,
+          }));
+        } else if (!event.altKey && event.key.toLowerCase() === 'b') {
+          // B: bottom bar (minimal restore controls remain).
+          setUiLayout((current) => ({
+            ...current,
+            bottomHidden: !current.bottomHidden,
+          }));
+        } else if (!event.altKey && event.key.toLowerCase() === 'h') {
+          // H: hide/show all panels.
+          setUiLayout((current) => ({
+            ...current,
+            allHidden: !current.allHidden,
+          }));
         }
         return;
       }
@@ -1224,7 +1369,8 @@ export default function App() {
         const index = currentWorld.frameStore.indexAtOrBefore(
           step * currentWorld.dtMyr,
         );
-        const frame = index >= 0 ? currentWorld.frameStore.frameAt(index) : null;
+        const frame =
+          index >= 0 ? currentWorld.frameStore.frameAt(index) : null;
         const seaLevelM = frame?.seaLevelM ?? 0;
         layerValues = Int16Array.from(values, (value) =>
           Math.min(32767, Math.max(-32768, value + Math.round(seaLevelM))),
@@ -1301,9 +1447,7 @@ export default function App() {
             eventsRef.current = [];
             setEvents([]);
             setEditLogCount(editLogRef.current.length);
-            setCanUndo(
-              editLogRef.current.at(-1)?.edit.kind === 'crust',
-            );
+            setCanUndo(editLogRef.current.at(-1)?.edit.kind === 'crust');
             setCanRedo(false);
           }
           completedStepsRef.current = frame.step;
@@ -1588,7 +1732,8 @@ export default function App() {
       setError(null);
       setFps(null);
       globe = createGlobe(globeContainerRef.current, world.grid, {
-        radiusKm: historyMetaRef.current?.radiusKm ?? INITIAL_CONFIG.planet.radiusKm,
+        radiusKm:
+          historyMetaRef.current?.radiusKm ?? INITIAL_CONFIG.planet.radiusKm,
         exaggeration,
         onFps: setFps,
         onSelectCell,
@@ -2025,16 +2170,13 @@ export default function App() {
       lockedPlateId: meta?.lockedPlateId,
       shapeLockedPlateIds: shapeLockedIds,
       velocityLockedPlateIds: velocityLockedIds,
-      crustLockMask:
-        crustLockDraftRef.current?.mask ?? meta?.crustLockMask,
+      crustLockMask: crustLockDraftRef.current?.mask ?? meta?.crustLockMask,
       crustLockElevationM:
-        crustLockDraftRef.current?.elevationM ??
-        meta?.crustLockElevationM,
+        crustLockDraftRef.current?.elevationM ?? meta?.crustLockElevationM,
       // Callers of currentManualSpec regenerate the initial
       // state, which applies the crust lock region.
       crustLockApplied:
-        crustLockDraftRef.current !== null ||
-        meta?.crustLockMask !== undefined
+        crustLockDraftRef.current !== null || meta?.crustLockMask !== undefined
           ? true
           : undefined,
       ...overrides,
@@ -2068,7 +2210,10 @@ export default function App() {
     regenerateWith({
       seeds: manualSeeds,
       motionEntries: manualMotion,
-      manualInitial: currentManualSpec({ plateId: undefined, lockedPlateId: undefined }),
+      manualInitial: currentManualSpec({
+        plateId: undefined,
+        lockedPlateId: undefined,
+      }),
     });
   };
 
@@ -2097,7 +2242,9 @@ export default function App() {
         radiusKm,
       );
       if (factor < 1e-6) {
-        setIoMessage('極がプレート重心に近すぎるため重心速度から換算できません');
+        setIoMessage(
+          '極がプレート重心に近すぎるため重心速度から換算できません',
+        );
         return;
       }
       maxSpeed = speedValueCmYr / factor;
@@ -2273,9 +2420,7 @@ export default function App() {
     const lockedShape = step0PlateIds();
     const frame0 = step0Frame();
     const entries = velocityLockedIds.flatMap((plateId) => {
-      const existing = manualMotion.find(
-        (entry) => entry.plateId === plateId,
-      );
+      const existing = manualMotion.find((entry) => entry.plateId === plateId);
       if (existing !== undefined) {
         return [{ ...existing, velocityLocked: true }];
       }
@@ -2317,8 +2462,7 @@ export default function App() {
           historyMetaRef.current?.manualInitial?.crustLockElevationM,
         crustLockApplied:
           crustLockDraftRef.current !== null ||
-          historyMetaRef.current?.manualInitial?.crustLockMask !==
-            undefined
+          historyMetaRef.current?.manualInitial?.crustLockMask !== undefined
             ? true
             : undefined,
       },
@@ -2620,8 +2764,7 @@ export default function App() {
         subdivision: snapshot.subdivision,
         initialConfig: structuredClone(snapshot.initialConfig),
         dtMyr: snapshot.dtMyr,
-        radiusKm:
-          snapshot.radiusKm ?? snapshot.initialConfig.planet.radiusKm,
+        radiusKm: snapshot.radiusKm ?? snapshot.initialConfig.planet.radiusKm,
         seaLevelM: snapshot.seaLevelM ?? PLANET_DEFAULTS.seaLevelM,
         manualCrustLayer: snapshot.manualCrustLayer,
         manualInitial: snapshot.manualInitial,
@@ -2914,7 +3057,6 @@ export default function App() {
       `プレート ${omegaPlateId} のωを ${omegaFactor} 倍にしました（編集ログに記録）`,
     );
   };
-
 
   // ---- M7 stage A: project files, autosave, exports ----
 
@@ -3266,7 +3408,9 @@ export default function App() {
             '分岐・保存した履歴と自動保存は残ります。',
           )
         ) {
-          setIoMessage('読み込みをキャンセルしました（現在の履歴はそのままです）');
+          setIoMessage(
+            '読み込みをキャンセルしました（現在の履歴はそのままです）',
+          );
           return;
         }
         preservedProjectRef.current = imported.project;
@@ -3296,7 +3440,9 @@ export default function App() {
           '分岐・保存した履歴と自動保存は残ります。',
         )
       ) {
-        setIoMessage('読み込みをキャンセルしました（現在の履歴はそのままです）');
+        setIoMessage(
+          '読み込みをキャンセルしました（現在の履歴はそのままです）',
+        );
         return;
       }
       applyParsedProject(parsed);
@@ -3574,7 +3720,8 @@ export default function App() {
   manualToolActionRef.current = (center, phase) => {
     const currentWorld = worldRef.current;
     if (currentWorld === null) return;
-    const latDeg = (Math.asin(Math.min(1, Math.max(-1, center[2]))) * 180) / Math.PI;
+    const latDeg =
+      (Math.asin(Math.min(1, Math.max(-1, center[2]))) * 180) / Math.PI;
     const lonDeg = (Math.atan2(center[1], center[0]) * 180) / Math.PI;
     if (paintTool === 'seedPoint') {
       if (phase !== 'start') return;
@@ -3657,19 +3804,13 @@ export default function App() {
     manualPlateCount:
       idDraftRef.current === null
         ? undefined
-        : idDraftRef.current.reduce(
-            (max, id) => Math.max(max, id),
-            0,
-          ) + 1,
+        : idDraftRef.current.reduce((max, id) => Math.max(max, id), 0) + 1,
     shapeLockedPlateIds: shapeLockedIds,
     velocityLockedPlateIds: velocityLockedIds,
     crustLockCellCount:
       crustLockDraftRef.current === null
         ? undefined
-        : crustLockDraftRef.current.mask.reduce(
-            (sum, value) => sum + value,
-            0,
-          ),
+        : crustLockDraftRef.current.mask.reduce((sum, value) => sum + value, 0),
   });
   const rows = plateRows();
   void idDraftVersion;
@@ -3720,1575 +3861,1883 @@ export default function App() {
         ref={mapContainerRef}
         aria-hidden={viewMode !== '2d'}
       />
-
-      <aside className="control-panel">
-        <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M7-C2</span>
-          <h1>プレート手動指定・ロックと再生成</h1>
-        </div>
-
-        <div className="view-switch" role="group" aria-label="表示モード">
-          <button
-            type="button"
-            className={viewMode === '3d' ? 'selected' : ''}
-            onClick={() => setViewMode('3d')}
-          >
-            3D
-          </button>
-          <button
-            type="button"
-            className={viewMode === '2d' ? 'selected' : ''}
-            onClick={() => setViewMode('2d')}
-          >
-            2D
-          </button>
-        </div>
-
-        <section className="generation-section" aria-label="初期状態の自動生成">
-          <div className="section-heading">
-            <h2>初期状態</h2>
-            <span>
-              {isGenerating ? '生成中…' : world ? '生成済み' : '未生成'}
+      {!allHidden && (
+        <header className="top-bar">
+          <div className="top-bar-title">
+            <strong>TectoSim</strong>
+            <span className="top-bar-status" role="status">
+              {projectName}
+              {world
+                ? ` · seed ${world.seed} · n=${world.grid.n}`
+                : ' · 準備中'}
+              {` · ${fps === null ? '--' : fps} FPS`}
             </span>
           </div>
-          <label className="compact-field">
-            <span>細分割 n</span>
-            <select
-              value={subdivision}
-              onChange={(event) => setSubdivision(Number(event.target.value))}
-            >
-              <option value={6}>6 · 40,962 セル</option>
-              <option value={7}>7 · 163,842 セル</option>
-              <option value={8}>8 · 655,362 セル</option>
-            </select>
-          </label>
-          <label className="compact-field seed-field">
-            <span>シード</span>
-            <div className="seed-input-row">
-              <input
-                type="number"
-                min="0"
-                max="4294967295"
-                step="1"
-                value={seedText}
-                aria-invalid={!seedIsValid}
-                onChange={(event) => setSeedText(event.target.value)}
-              />
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleRerollSeed}
-              >
-                再抽選
-              </button>
-            </div>
-          </label>
-
-          <label className="compact-field">
-            <span>プリセット</span>
-            <div className="seed-input-row">
-              <select
-                value={presetId}
-                onChange={(event) =>
-                  setPresetId(event.target.value as PresetId)
-                }
-              >
-                {(Object.keys(PRESET_DEFAULTS) as PresetId[]).map((id) => (
-                  <option key={id} value={id}>
-                    {PRESET_DEFAULTS[id].label}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleApplyPreset}
-              >
-                フォームへ反映
-              </button>
-            </div>
-          </label>
-
-          <div
-            className="settings-tabs"
-            role="tablist"
-            aria-label="自動生成レイヤー"
-          >
-            {(Object.keys(TAB_LABELS) as SettingsTab[]).map((item) => (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === item}
-                className={tab === item ? 'selected' : ''}
-                key={item}
-                onClick={() => setTab(item)}
-              >
-                {TAB_LABELS[item]}
-              </button>
-            ))}
-          </div>
-          <div className="mode-indicators">
-            <span className="mode-auto">自動</span>
-            <span className="mode-manual">
-              地殻・プレート形状・運動とも手動指定可
-            </span>
-          </div>
-
-          <div className="tab-content">
-            {tab === 'crust' && (
-              <>
-                <Slider
-                  label="陸地比率"
-                  min={PARAMETER_RANGES.landFraction.min}
-                  max={PARAMETER_RANGES.landFraction.max}
-                  step={0.01}
-                  value={landFraction}
-                  formatValue={(value) => `${Math.round(value * 100)}%`}
-                  onChange={setLandFraction}
-                />
-                <Slider
-                  label="大陸の数"
-                  min={PARAMETER_RANGES.continentCount.min}
-                  max={PARAMETER_RANGES.continentCount.max}
-                  step={1}
-                  value={continentCount}
-                  onChange={setContinentCount}
-                />
-                <Slider
-                  label="大陸サイズのばらつき"
-                  min={PARAMETER_RANGES.crustVariation.min}
-                  max={PARAMETER_RANGES.crustVariation.max}
-                  step={0.01}
-                  value={continentVariation}
-                  onChange={setContinentVariation}
-                />
-                <Slider
-                  label="海岸線の粗さ"
-                  min={PARAMETER_RANGES.crustVariation.min}
-                  max={PARAMETER_RANGES.crustVariation.max}
-                  step={0.01}
-                  value={coastRoughness}
-                  onChange={setCoastRoughness}
-                />
-              </>
-            )}
-            {tab === 'plates' && (
-              <>
-                <Slider
-                  label="プレート数の最小"
-                  min={PARAMETER_RANGES.plateCount.min}
-                  max={Math.min(PARAMETER_RANGES.plateCount.max, plateCountMax)}
-                  step={1}
-                  value={plateCountMin}
-                  onChange={setPlateCountMin}
-                />
-                <Slider
-                  label="プレート数の最大"
-                  min={Math.max(PARAMETER_RANGES.plateCount.min, plateCountMin)}
-                  max={PARAMETER_RANGES.plateCount.max}
-                  step={1}
-                  value={plateCountMax}
-                  onChange={setPlateCountMax}
-                />
-                <Slider
-                  label="サイズのばらつき σ"
-                  min={PARAMETER_RANGES.plateSizeVariation.min}
-                  max={PARAMETER_RANGES.plateSizeVariation.max}
-                  step={0.05}
-                  value={plateVariation}
-                  onChange={setPlateVariation}
-                />
-                <Slider
-                  label="最小面積比"
-                  min={PARAMETER_RANGES.plateMinFraction.min}
-                  max={Math.min(
-                    PARAMETER_RANGES.plateMinFraction.max,
-                    1 / plateCountMax,
-                  )}
-                  step={0.005}
-                  value={plateMinFraction}
-                  onChange={setPlateMinFraction}
-                />
-                <Slider
-                  label="大陸の一体性"
-                  min={PARAMETER_RANGES.continentIntegrity.min}
-                  max={PARAMETER_RANGES.continentIntegrity.max}
-                  step={0.05}
-                  value={continentIntegrity}
-                  formatValue={(value) => `${Math.round(value * 100)}%`}
-                  onChange={setContinentIntegrity}
-                />
-                <Slider
-                  label="最大面積比"
-                  min={Math.max(
-                    PARAMETER_RANGES.plateMaxFraction.min,
-                    1 / plateCountMin,
-                  )}
-                  max={PARAMETER_RANGES.plateMaxFraction.max}
-                  step={0.01}
-                  value={plateMaxFraction}
-                  onChange={setPlateMaxFraction}
-                />
-              </>
-            )}
-            {tab === 'motion' && (
-              <>
-                <Slider
-                  label="最小表面速度"
-                  min={PARAMETER_RANGES.plateSpeed.min}
-                  max={maxSpeedCmYr}
-                  step={0.1}
-                  value={minSpeedCmYr}
-                  unit=" cm/yr"
-                  onChange={setMinSpeedCmYr}
-                />
-                <Slider
-                  label="最大表面速度"
-                  min={minSpeedCmYr}
-                  max={PARAMETER_RANGES.plateSpeed.max}
-                  step={0.1}
-                  value={maxSpeedCmYr}
-                  unit=" cm/yr"
-                  onChange={setMaxSpeedCmYr}
-                />
-                <p className="field-note">
-                  極は球面上で一様に選び、速度は対数一様で抽選します。
-                </p>
-              </>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="generate-button"
-            disabled={
-              !seedIsValid ||
-              !durationIsValid ||
-              !frameBudgetIsValid ||
-              isGenerating
-            }
-            onClick={handleGenerate}
-          >
-            {isGenerating ? '生成中…' : '初期状態を生成'}
-          </button>
-          {generationWarnings.length > 0 && (
-            <div className="validation-warnings" role="alert">
-              <strong>実行前検証</strong>
-              <ul>
-                {generationWarnings.map((warning) => (
-                  <li key={warning}>{warning}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </section>
-
-        <section className="simulation-section" aria-label="プレート手動指定とロック">
-          <div className="section-heading">
-            <h2>プレート手動指定・ロック</h2>
-            <span>M7-C2</span>
-          </div>
-          <p className="field-note">
-            初期状態（ステップ0）への指定です。適用すると初期状態から再生成されます（計算済みの履歴や編集が失われる場合は実行前に確認します）。ID塗りは保存されるIDレイヤーが正で、シード点は作成の補助です。
-          </p>
-          <h3>シード点</h3>
-          {manualSeeds.map((seed, index) => (
-            <div className="seed-input-row" key={index}>
-              <button
-                type="button"
-                className={selectedSeed === index ? 'selected' : ''}
-                onClick={() => setSelectedSeed(index)}
-              >
-                {index + 1}
-              </button>
-              <input
-                type="number"
-                aria-label={`シード点${index + 1} 緯度`}
-                value={Math.round(seed.latDeg * 10) / 10}
-                onChange={(event) =>
-                  setManualSeeds(
-                    manualSeeds.map((entry, i) =>
-                      i === index
-                        ? { ...entry, latDeg: Number(event.target.value) }
-                        : entry,
-                    ),
-                  )
-                }
-              />
-              <input
-                type="number"
-                aria-label={`シード点${index + 1} 経度`}
-                value={Math.round(seed.lonDeg * 10) / 10}
-                onChange={(event) =>
-                  setManualSeeds(
-                    manualSeeds.map((entry, i) =>
-                      i === index
-                        ? { ...entry, lonDeg: Number(event.target.value) }
-                        : entry,
-                    ),
-                  )
-                }
-              />
-              <input
-                type="number"
-                aria-label={`シード点${index + 1} 重み`}
-                step="0.1"
-                min="0.1"
-                value={seed.weight}
-                onChange={(event) =>
-                  setManualSeeds(
-                    manualSeeds.map((entry, i) =>
-                      i === index
-                        ? { ...entry, weight: Number(event.target.value) }
-                        : entry,
-                    ),
-                  )
-                }
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  setManualSeeds(
-                    manualSeeds.filter((_, i) => i !== index),
-                  )
-                }
-              >
-                削除
-              </button>
-            </div>
-          ))}
-          <div className="seed-input-row">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => {
-                setManualSeeds([
-                  ...manualSeeds,
-                  { latDeg: 0, lonDeg: 0, weight: 1 },
-                ]);
-                setSelectedSeed(manualSeeds.length);
-              }}
-            >
-              シード点を追加
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={manualSeeds.length < 2}
-              onClick={handleApplySeeds}
-            >
-              シード点で生成
-            </button>
-          </div>
-          <p className="field-note">
-            ツール「シード点」で地図をクリックすると選択中の点が移動します。
-          </p>
-          <h3>ID塗り</h3>
-          <label className="compact-field">
-            <span>塗るプレートID</span>
-            <input
-              type="number"
-              min="0"
-              value={plateIdTarget}
-              onChange={(event) =>
-                setPlateIdTarget(Math.max(0, Math.round(Number(event.target.value))))
-              }
-            />
-          </label>
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={idDraftRef.current === null}
-            onClick={handleApplyIdDraft}
-          >
-            ID塗りを適用（連結性補正つき）
-          </button>
-          <h3>プレート一覧（初期状態）</h3>
-          <table className="plate-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>面積</th>
-                <th>大陸</th>
-                <th>極 lat/lon</th>
-                <th>最大速度</th>
-                <th>重心速度</th>
-                <th>形状🔒</th>
-                <th>運動🔒</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={row.id}>
-                  <td>{row.id}</td>
-                  <td>{(row.areaFraction * 100).toFixed(1)}%</td>
-                  <td>{(row.continentFraction * 100).toFixed(0)}%</td>
-                  <td>
-                    {row.poleLatDeg.toFixed(0)}°/{row.poleLonDeg.toFixed(0)}°
-                  </td>
-                  <td>{row.maxSpeedCmYr.toFixed(1)}</td>
-                  <td>{row.centroidSpeedCmYr.toFixed(1)}</td>
-                  <td>
-                    <input
-                      type="checkbox"
-                      aria-label={`プレート${row.id} 形状ロック`}
-                      checked={shapeLockedIds.includes(row.id)}
-                      onChange={() => toggleLock('shape', row.id)}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      type="checkbox"
-                      aria-label={`プレート${row.id} 運動ロック`}
-                      checked={velocityLockedIds.includes(row.id)}
-                      onChange={() => toggleLock('velocity', row.id)}
-                    />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="field-note">
-            速度は cm/yr。ロック切替は再生成しません（形状ロックは次回の再生成から、運動ロックは現在のステップから効きます）。計算済みの履歴と編集は保持されます。
-          </p>
-          <h3>運動の手動指定</h3>
-          <label className="compact-field">
-            <span>プレート</span>
-            <select
-              value={motionPlateId}
-              onChange={(event) => {
-                const id = Number(event.target.value);
-                setMotionPlateId(id);
-                const row = rows.find((entry) => entry.id === id);
-                if (row !== undefined) {
-                  setPoleLatDeg(Math.round(row.poleLatDeg * 10) / 10);
-                  setPoleLonDeg(Math.round(row.poleLonDeg * 10) / 10);
-                  setPoleClockwise(false);
-                  setSpeedValueCmYr(
-                    Math.round(
-                      (speedMode === 'max'
-                        ? row.maxSpeedCmYr
-                        : row.centroidSpeedCmYr) * 10,
-                    ) / 10,
-                  );
-                }
-              }}
-            >
-              {rows.map((row) => (
-                <option key={row.id} value={row.id}>
-                  プレート {row.id}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="seed-input-row">
-            <input
-              type="number"
-              aria-label="極 緯度"
-              value={poleLatDeg}
-              onChange={(event) => setPoleLatDeg(Number(event.target.value))}
-            />
-            <input
-              type="number"
-              aria-label="極 経度"
-              value={poleLonDeg}
-              onChange={(event) => setPoleLonDeg(Number(event.target.value))}
-            />
-            <select
-              aria-label="回転方向"
-              value={poleClockwise ? 'cw' : 'ccw'}
-              onChange={(event) =>
-                setPoleClockwise(event.target.value === 'cw')
-              }
-            >
-              <option value="ccw">反時計回り</option>
-              <option value="cw">時計回り</option>
-            </select>
-          </div>
-          <div className="seed-input-row">
-            <select
-              aria-label="速度の指定方法"
-              value={speedMode}
-              onChange={(event) =>
-                setSpeedMode(event.target.value as 'max' | 'centroid')
-              }
-            >
-              <option value="max">最大表面速度</option>
-              <option value="centroid">重心の表面速度</option>
-            </select>
-            <input
-              type="number"
-              aria-label="速度 cm/yr"
-              step="0.1"
-              min="0"
-              value={speedValueCmYr}
-              onChange={(event) =>
-                setSpeedValueCmYr(Number(event.target.value))
-              }
-            />
-            <span>cm/yr</span>
-          </div>
-          <p className="field-note">
-            ツール「回転軸」で地図をクリックすると極が移動します。最大・重心の両速度は一覧表に表示されます。
-          </p>
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={handleApplyMotion}
-          >
-            運動を適用
-          </button>
-          <h3>地殻ロック・再生成</h3>
-          <p className="field-note">
-            ツール「地殻ロック」で塗った領域（
-            {crustLockDraftRef.current === null
-              ? 0
-              : crustLockDraftRef.current.mask.reduce(
-                  (sum, value) => sum + value,
-                  0,
-                )}
-            セル）はマスクとして保存され、再生成でも標高が保持されます。
-          </p>
-          <div className="seed-input-row">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={handleApplyCrustLock}
-            >
-              地殻ロックを適用
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={handleClearCrustLock}
-            >
-              地殻ロックを解除
-            </button>
-          </div>
-          <button
-            type="button"
-            className="generate-button"
-            onClick={handleRegenerateUnlocked}
-          >
-            ロックした要素以外を再生成
-          </button>
-        </section>
-
-
-        <section className="simulation-section" aria-label="プレート手動指定・ロックと再生成">
-          <div className="section-heading">
-            <h2>手描き・取り込み</h2>
-            <span>M7-C2</span>
-          </div>
-          <label className="compact-field">
-            <span>ツール</span>
-            <select
-              value={paintTool}
-              onChange={(event) =>
-                setPaintTool(
-                  event.target.value as
-                    | 'select'
-                    | 'elevation'
-                    | 'crustType'
-                    | 'eraser'
-                    | 'fill'
-                    | 'smooth'
-                    | 'plateId'
-                    | 'crustLock'
-                    | 'seedPoint'
-                    | 'polePoint',
-                )
-              }
-            >
-              <option value="select">選択（回転・移動）</option>
-              <option value="elevation">標高ブラシ</option>
-              <option value="crustType">地殻タイプブラシ</option>
-              <option value="eraser">消しゴム（海洋に戻す）</option>
-              <option value="fill">塗りつぶし（連結した同地殻タイプ）</option>
-              <option value="smooth">平滑化（近傍平均へ寄せる）</option>
-              <option value="plateId">プレートID塗り（初期状態）</option>
-              <option value="crustLock">地殻ロック塗り（初期状態）</option>
-              <option value="seedPoint">シード点（クリックで移動）</option>
-              <option value="polePoint">回転軸（クリックで極を設定）</option>
-            </select>
-          </label>
-          {paintTool !== 'fill' && (
-            <Slider
-              label="ブラシ半径"
-            min={PARAMETER_RANGES.brushRadiusKm.min}
-            max={PARAMETER_RANGES.brushRadiusKm.max}
-            step={10}
-            value={brushRadiusKm}
-              unit=" km"
-              onChange={setBrushRadiusKm}
-            />
-          )}
-          <Slider
-            label="強さ"
-            min={PARAMETER_RANGES.brushStrength.min}
-            max={PARAMETER_RANGES.brushStrength.max}
-            step={0.05}
-            value={brushStrength}
-            onChange={setBrushStrength}
-          />
-          {paintTool === 'fill' && (
-            <label className="compact-field">
-              <span>塗りつぶす属性</span>
-              <select
-                value={fillAttribute}
-                onChange={(event) =>
-                  setFillAttribute(
-                    event.target.value as 'elevation' | 'crustType',
-                  )
-                }
-              >
-                <option value="crustType">地殻タイプ</option>
-                <option value="elevation">標高</option>
-              </select>
-            </label>
-          )}
-          {(paintTool === 'elevation' ||
-            (paintTool === 'fill' && fillAttribute === 'elevation')) && (
-            <Slider
-              label="目標標高（海面基準）"
-              min={PARAMETER_RANGES.brushElevationM.min}
-              max={PARAMETER_RANGES.brushElevationM.max}
-              step={100}
-              value={brushElevationM}
-              unit=" m"
-              onChange={setBrushElevationM}
-            />
-          )}
-          {(paintTool === 'crustType' ||
-            (paintTool === 'fill' && fillAttribute === 'crustType')) && (
-            <label className="compact-field">
-              <span>塗る地殻</span>
-              <select
-                value={brushCrustType}
-                onChange={(event) =>
-                  setBrushCrustType(Number(event.target.value))
-                }
-              >
-                <option value={1}>大陸地殻</option>
-                <option value={0}>海洋地殻</option>
-              </select>
-            </label>
-          )}
-          <div className="history-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={!canUndo}
-              onClick={handleUndo}
-            >
-              取り消し (Ctrl+Z)
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={!canRedo}
-              onClick={handleRedo}
-            >
-              やり直し (Ctrl+Y)
-            </button>
-          </div>
-          {recomputeProgress !== null && (
-            <div className="export-progress" role="status">
-              <progress
-                value={
-                  recomputeProgress.totalSteps > 0
-                    ? recomputeProgress.recomputedSteps /
-                      recomputeProgress.totalSteps
-                    : 0
-                }
-                max={1}
-              />
-              <span>
-                {recomputeProgress.reason === 'undo'
-                  ? '取り消し'
-                  : recomputeProgress.reason === 'redo'
-                    ? 'やり直し'
-                    : '途中編集'}
-                の再計算中 {recomputeProgress.recomputedSteps}/
-                {recomputeProgress.totalSteps} ステップ
-              </span>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleCancelRecompute}
-              >
-                キャンセル（操作前に戻す）
-              </button>
-            </div>
-          )}
-          <p className="field-note">
-            表示中のステップに塗ります。塗った内容はサンプル（地殻）に
-            反映され、プレートと一緒に動き、編集ログに記録されます。
-            消しゴムは海洋（未塗装）に戻し、塗りつぶしはクリック点と
-            連結した同じ地殻タイプの領域を塗り、平滑化は標高を近傍
-            平均へ寄せます。途中のステップを編集すると、それ以降の
-            フレームとチェックポイントは無効になります。陸地目標は
-            塗った後の陸地割合に合わせ直します。取り消し・やり直し・
-            途中編集の再計算は進捗表示つきで、キャンセルすると
-            編集ログも状態も操作前に戻ります。
-          </p>
-          <label className="compact-field">
-            <span>画像の取り込み方</span>
-            <select
-              value={importMode}
-              onChange={(event) =>
-                setImportMode(
-                  event.target.value as 'elevation' | 'landSeaMask',
-                )
-              }
-            >
-              <option value="elevation">標高（線形変換）</option>
-              <option value="landSeaMask">陸海マスク（しきい値）</option>
-            </select>
-          </label>
-          {importMode === 'elevation' ? (
-            <>
-              <label className="compact-field">
-                <span>最小標高 m</span>
-                <input
-                  type="number"
-                  step={100}
-                  value={importMinM}
-                  onChange={(event) =>
-                    setImportMinM(Number(event.target.value))
-                  }
-                />
-              </label>
-              <label className="compact-field">
-                <span>最大標高 m</span>
-                <input
-                  type="number"
-                  step={100}
-                  value={importMaxM}
-                  onChange={(event) =>
-                    setImportMaxM(Number(event.target.value))
-                  }
-                />
-              </label>
-            </>
-          ) : (
-            <Slider
-              label="陸海しきい値"
-              min={0}
-              max={1}
-              step={0.01}
-              value={importThreshold}
-              onChange={setImportThreshold}
-            />
-          )}
-          <label>
-            <input
-              type="checkbox"
-              checked={importInvert}
-              onChange={(event) => setImportInvert(event.target.checked)}
-            />
-            明暗を反転
-          </label>
-          <label className="compact-field">
-            <span>RAW幅</span>
-            <input
-              type="number"
-              min={2}
-              step={1}
-              value={importRawWidth}
-              onChange={(event) =>
-                setImportRawWidth(Number(event.target.value))
-              }
-            />
-          </label>
-          <label className="compact-field">
-            <span>RAW高さ</span>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              value={importRawHeight}
-              onChange={(event) =>
-                setImportRawHeight(Number(event.target.value))
-              }
-            />
-          </label>
-          <label className="compact-field">
-            <span>RAW形式</span>
-            <select
-              value={importRawFormat}
-              onChange={(event) =>
-                setImportRawFormat(
-                  event.target.value as 'int16' | 'float32',
-                )
-              }
-            >
-              <option value="int16">Int16</option>
-              <option value="float32">Float32</option>
-            </select>
-          </label>
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={world === null}
-            onClick={() => importFileRef.current?.click()}
-          >
-            画像を取り込む（PNG/JPEG/RAW、正距円筒2:1）
-          </button>
-          <input
-            ref={importFileRef}
-            type="file"
-            accept=".png,.jpg,.jpeg,.raw,image/png,image/jpeg"
-            hidden
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              event.target.value = '';
-              if (file) handleImportImage(file);
-            }}
-          />
-          <p className="field-note">
-            表示中のステップに取り込みます。16bit PNGは精度を保って
-            読みます。JPEGは8bitです。
-          </p>
-        </section>
-
-        <section className="simulation-section" aria-label="計算と再生">
-          <div className="section-heading">
-            <h2>計算と再生</h2>
-            <span>
-              {completedSteps} ステップ · 計算済み {computedTimeMyr.toFixed(0)}{' '}
-              Myr
-            </span>
-          </div>
-          <label className="compact-field">
-            <span>期間 Myr</span>
-            <input
-              type="number"
-              min={PARAMETER_RANGES.durationMyr.min}
-              max={PARAMETER_RANGES.durationMyr.max}
-              step={10}
-              value={durationMyr}
-              aria-invalid={!durationIsValid}
-              onChange={(event) => setDurationMyr(Number(event.target.value))}
-            />
-          </label>
-          <label className="compact-field">
-            <span>フレーム予算 MB</span>
-            <input
-              type="number"
-              min={PARAMETER_RANGES.frameMemoryBudgetMb.min}
-              max={PARAMETER_RANGES.frameMemoryBudgetMb.max}
-              step={10}
-              value={frameBudgetMb}
-              aria-invalid={!frameBudgetIsValid}
-              onChange={(event) => setFrameBudgetMb(Number(event.target.value))}
-            />
-          </label>
-          <p className="field-note">
-            期間と予算は初期状態の生成時に反映されます。計算はWeb
-            Workerで進み、下部の再生バーで計算しながら再生できます。予算を超えそうな場合はフレーム保存間隔が自動で広がります。
-          </p>
-        </section>
-
-        <section
-          className="simulation-section"
-          aria-label="力のつり合い・イベント設定"
-        >
-          <div className="section-heading">
-            <h2>力のつり合い・イベント</h2>
-            <span>M5</span>
-          </div>
-          <Slider
-            label="α（力のつり合いへの追随）"
-            min={0}
-            max={1}
-            step={0.05}
-            value={motionAlpha}
-            onChange={handleMotionAlpha}
-          />
-          <Slider
-            label="τ（緩和時間）"
-            min={1}
-            max={50}
-            step={1}
-            value={motionTau}
-            unit=" Myr"
-            onChange={handleMotionTau}
-          />
-          <div className="overlay-options">
-            {(
-              [
-                ['eventCollisionLockEnabled', '衝突による固着'],
-                ['eventSlabBreakoffEnabled', 'スラブ切断'],
-                ['eventSmallPlateMergeEnabled', '小プレートの統合'],
-                ['eventSubductionInitiationEnabled', '沈み込み開始'],
-                ['eventContinentalRiftEnabled', '大陸リフト'],
-              ] as const
-            ).map(([key, label]) => (
-              <label key={key}>
-                <input
-                  type="checkbox"
-                  checked={eventToggles[key]}
-                  onChange={(event) =>
-                    handleEventToggle(key, event.target.checked)
-                  }
-                />
-                {label}
-              </label>
-            ))}
-          </div>
-          <label>
-            海面モード
-            <select
-              value={seaLevelMode}
-              onChange={(event) =>
-                handleSeaLevelMode(
-                  event.target.value as 'fixed' | 'keepLandFraction',
-                )
-              }
-            >
-              <option value="keepLandFraction">
-                陸地割合を維持（自動調整）
-              </option>
-              <option value="fixed">固定（0 m）</option>
-            </select>
-          </label>
-          <p className="field-note">
-            α=0ではωが凍結します。設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
-          </p>
-        </section>
-
-        <section className="simulation-section" aria-label="火山・侵食設定">
-          <div className="section-heading">
-            <h2>火山・侵食</h2>
-            <span>M4</span>
-          </div>
-          <div className="overlay-options">
-            <label>
-              <input
-                type="checkbox"
-                checked={volcanoEnabled}
-                onChange={(event) => handleVolcanoEnabled(event.target.checked)}
-              />
-              火山・ホットスポット
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={erosionEnabled}
-                onChange={(event) => handleErosionEnabled(event.target.checked)}
-              />
-              侵食・堆積
-            </label>
-          </div>
-          <Slider
-            label="ホットスポットの個数"
-            min={PARAMETER_RANGES.hotspotCount.min}
-            max={PARAMETER_RANGES.hotspotCount.max}
-            step={1}
-            value={hotspotCount}
-            onChange={handleHotspotCount}
-          />
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={handleRegenerateHotspots}
-          >
-            ホットスポットを再生成
-          </button>
-          <Slider
-            label="侵食係数 K"
-            min={PARAMETER_RANGES.erosionCoefficientK.min}
-            max={PARAMETER_RANGES.erosionCoefficientK.max}
-            step={10}
-            value={erosionCoefficientK}
-            onChange={handleErosionCoefficientK}
-          />
-          <p className="field-note">
-            設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
-          </p>
-        </section>
-
-        <section className="simulation-section" aria-label="履歴・分岐・保存">
-          <div className="section-heading">
-            <h2>履歴・分岐・保存</h2>
-            <span>{activeHistoryName}</span>
-          </div>
-          <p className="field-note">
-            編集ログ {editLogCount} 件 · イベント {events.length} 件。
-            編集（α・海面・イベントON/OFF・ωなど）はステップ番号つきで記録され、再計算で再適用されます。
-          </p>
-          <div className="history-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={world === null}
-              onClick={handleResumeFromHere}
-            >
-              ここから再開
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={world === null}
-              onClick={handleBranch}
-            >
-              分岐して保存
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={world === null}
-              onClick={handleSaveHistory}
-            >
-              IndexedDBに保存
-            </button>
-          </div>
-          {branches.length > 0 && (
-            <ul className="history-list" aria-label="分岐した履歴">
-              {branches.map((branch) => (
-                <li key={branch.id}>
-                  <span className="history-name">{branch.name}</span>
-                  <span>
-                    {branch.completedSteps}/{branch.totalSteps} ステップ
-                  </span>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => handleSwitchBranch(branch)}
-                  >
-                    この履歴に切り替え
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => handleDeleteBranch(branch)}
-                  >
-                    削除
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {savedHistories.length > 0 && (
-            <ul className="history-list" aria-label="保存済み履歴">
-              {savedHistories.map((summary) => (
-                <li key={summary.id}>
-                  <span className="history-name">{summary.name}</span>
-                  <span>
-                    seed {summary.seed} · n={summary.subdivision} ·{' '}
-                    {summary.completedSteps}/{summary.totalSteps} ステップ ·{' '}
-                    {(
-                      summary.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte
-                    ).toFixed(1)}{' '}
-                    MB
-                  </span>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => handleRestoreHistory(summary)}
-                  >
-                    復元
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => handleDeleteHistory(summary)}
-                  >
-                    削除
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <label className="compact-field">
-            <span>プレートω編集: プレートID</span>
-            <input
-              type="number"
-              min={0}
-              step={1}
-              value={omegaPlateId}
-              onChange={(event) => setOmegaPlateId(Number(event.target.value))}
-            />
-          </label>
-          <label className="compact-field">
-            <span>ωの倍率</span>
-            <input
-              type="number"
-              step={0.1}
-              value={omegaFactor}
-              onChange={(event) => setOmegaFactor(Number(event.target.value))}
-            />
-          </label>
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={world === null}
-            onClick={handlePlateOmegaEdit}
-          >
-            ωを適用（次ステップから）
-          </button>
-          {storageMessage !== null && (
-            <p className="field-note" role="status">
-              {storageMessage}
-            </p>
-          )}
-        </section>
-
-        <section
-          className="simulation-section"
-          aria-label="プロジェクトファイル"
-        >
-          <div className="section-heading">
-            <h2>プロジェクト</h2>
-            <span>M7-A</span>
-          </div>
-          <label className="compact-field">
-            <span>プロジェクト名</span>
-            <input
-              type="text"
-              value={projectName}
-              onChange={(event) => setProjectName(event.target.value)}
-            />
-          </label>
-          <div className="history-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={handleSaveProjectDownload}
-            >
-              プロジェクトを保存
-            </button>
-            {fileSystemAccessAvailable() && (
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleSaveProjectOverwrite}
-              >
-                上書き保存
-              </button>
-            )}
+          <div className="top-bar-actions">
             <button
               type="button"
               className="secondary-button"
               onClick={() => fileInputRef.current?.click()}
             >
-              ファイルを開く
+              開く
             </button>
             <button
               type="button"
               className="secondary-button"
-              disabled={world === null}
-              onClick={handleExportHistoryFile}
+              onClick={handleSaveProjectDownload}
             >
-              履歴ファイル .tectohist を書き出し
+              保存
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => openPanelTab('file')}
+            >
+              書き出し
+            </button>
+            <div className="view-switch" role="group" aria-label="表示モード">
+              <button
+                type="button"
+                className={viewMode === '3d' ? 'selected' : ''}
+                aria-pressed={viewMode === '3d'}
+                onClick={() => setViewMode('3d')}
+              >
+                3D
+              </button>
+              <button
+                type="button"
+                className={viewMode === '2d' ? 'selected' : ''}
+                aria-pressed={viewMode === '2d'}
+                onClick={() => setViewMode('2d')}
+              >
+                2D
+              </button>
+            </div>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => setAllHidden(true)}
+            >
+              パネルを隠す H
             </button>
           </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".tectosim.json,.json,.tectohist"
-            hidden
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              event.target.value = '';
-              if (file) handleOpenFile(file);
-            }}
-          />
-          <p className="field-note">
-            .tectosim.json（設定＋編集ログ）または .tectohist（履歴zip）を
-            ドラッグ＆ドロップでも開けます。編集は2秒後に自動保存され、
-            直近10版を保持します。
-            {lastAutosaveAt !== null &&
-              ` 最終自動保存 ${new Date(lastAutosaveAt).toLocaleTimeString()}`}
-          </p>
-          {autosaves.length > 0 && (
-            <ul className="history-list" aria-label="自動保存">
-              {autosaves.slice(0, 3).map((summary) => (
-                <li key={summary.id}>
-                  <span className="history-name">{summary.name}</span>
-                  <span>
-                    {new Date(summary.savedAt).toLocaleString()} · seed{' '}
-                    {summary.seed} · n={summary.subdivision}
-                  </span>
+        </header>
+      )}
+
+      {allHidden && (
+        <button
+          type="button"
+          className="restore-panels-button"
+          onClick={() => setAllHidden(false)}
+        >
+          ≡ パネルを表示 H
+        </button>
+      )}
+
+      {!allHidden && (
+        <nav className="panel-tabs" aria-label="パネル">
+          {PANEL_TABS.map(({ id, label }) => (
+            <button
+              type="button"
+              key={id}
+              className={panelTab === id ? 'selected' : ''}
+              aria-pressed={panelTab === id}
+              onClick={() =>
+                panelTab === id ? setPanelTab(null) : openPanelTab(id)
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+      )}
+
+      {!allHidden && panelTab !== null && (
+        <aside className="control-panel" aria-label={PANEL_TITLES[panelTab]}>
+          <div className="panel-header">
+            <h1>{PANEL_TITLES[panelTab]}</h1>
+            <button
+              type="button"
+              className="secondary-button panel-close"
+              aria-label="左パネルを閉じる (L)"
+              onClick={() => setPanelTab(null)}
+            >
+              ‹ L
+            </button>
+          </div>
+          <div className="panel-scroll">
+            {panelTab === 'generate' && (
+              <>
+                <section
+                  className="generation-section"
+                  aria-label="初期状態の自動生成"
+                >
+                  <div className="section-heading">
+                    <h2>初期状態</h2>
+                    <span>
+                      {isGenerating ? '生成中…' : world ? '生成済み' : '未生成'}
+                    </span>
+                  </div>
+                  <label className="compact-field">
+                    <span>細分割 n</span>
+                    <select
+                      value={subdivision}
+                      onChange={(event) =>
+                        setSubdivision(Number(event.target.value))
+                      }
+                    >
+                      <option value={6}>6 · 40,962 セル</option>
+                      <option value={7}>7 · 163,842 セル</option>
+                      <option value={8}>8 · 655,362 セル</option>
+                    </select>
+                  </label>
+                  <label className="compact-field seed-field">
+                    <span>シード</span>
+                    <div className="seed-input-row">
+                      <input
+                        type="number"
+                        min="0"
+                        max="4294967295"
+                        step="1"
+                        value={seedText}
+                        aria-invalid={!seedIsValid}
+                        onChange={(event) => setSeedText(event.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={handleRerollSeed}
+                      >
+                        再抽選
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="compact-field preset-field">
+                    <span>プリセット</span>
+                    <div className="seed-input-row">
+                      <select
+                        value={presetId}
+                        onChange={(event) =>
+                          setPresetId(event.target.value as PresetId)
+                        }
+                      >
+                        {(Object.keys(PRESET_DEFAULTS) as PresetId[]).map(
+                          (id) => (
+                            <option key={id} value={id}>
+                              {PRESET_DEFAULTS[id].label}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={handleApplyPreset}
+                      >
+                        フォームへ反映
+                      </button>
+                    </div>
+                  </label>
+
+                  <div
+                    className="settings-tabs"
+                    role="tablist"
+                    aria-label="自動生成レイヤー"
+                  >
+                    {(Object.keys(TAB_LABELS) as SettingsTab[]).map((item) => (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={tab === item}
+                        className={tab === item ? 'selected' : ''}
+                        key={item}
+                        onClick={() => setTab(item)}
+                      >
+                        {TAB_LABELS[item]}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mode-indicators">
+                    <span className="mode-auto">自動</span>
+                    <span className="mode-manual">
+                      地殻・プレート形状・運動とも手動指定可
+                    </span>
+                  </div>
+
+                  <div className="tab-content">
+                    {tab === 'crust' && (
+                      <>
+                        <Slider
+                          label="陸地比率"
+                          min={PARAMETER_RANGES.landFraction.min}
+                          max={PARAMETER_RANGES.landFraction.max}
+                          step={0.01}
+                          value={landFraction}
+                          formatValue={(value) => `${Math.round(value * 100)}%`}
+                          onChange={setLandFraction}
+                        />
+                        <Slider
+                          label="大陸の数"
+                          min={PARAMETER_RANGES.continentCount.min}
+                          max={PARAMETER_RANGES.continentCount.max}
+                          step={1}
+                          value={continentCount}
+                          onChange={setContinentCount}
+                        />
+                        <Slider
+                          label="大陸サイズのばらつき"
+                          min={PARAMETER_RANGES.crustVariation.min}
+                          max={PARAMETER_RANGES.crustVariation.max}
+                          step={0.01}
+                          value={continentVariation}
+                          onChange={setContinentVariation}
+                        />
+                        <Slider
+                          label="海岸線の粗さ"
+                          min={PARAMETER_RANGES.crustVariation.min}
+                          max={PARAMETER_RANGES.crustVariation.max}
+                          step={0.01}
+                          value={coastRoughness}
+                          onChange={setCoastRoughness}
+                        />
+                      </>
+                    )}
+                    {tab === 'plates' && (
+                      <>
+                        <Slider
+                          label="プレート数の最小"
+                          min={PARAMETER_RANGES.plateCount.min}
+                          max={Math.min(
+                            PARAMETER_RANGES.plateCount.max,
+                            plateCountMax,
+                          )}
+                          step={1}
+                          value={plateCountMin}
+                          onChange={setPlateCountMin}
+                        />
+                        <Slider
+                          label="プレート数の最大"
+                          min={Math.max(
+                            PARAMETER_RANGES.plateCount.min,
+                            plateCountMin,
+                          )}
+                          max={PARAMETER_RANGES.plateCount.max}
+                          step={1}
+                          value={plateCountMax}
+                          onChange={setPlateCountMax}
+                        />
+                        <Slider
+                          label="サイズのばらつき σ"
+                          min={PARAMETER_RANGES.plateSizeVariation.min}
+                          max={PARAMETER_RANGES.plateSizeVariation.max}
+                          step={0.05}
+                          value={plateVariation}
+                          onChange={setPlateVariation}
+                        />
+                        <Slider
+                          label="最小面積比"
+                          min={PARAMETER_RANGES.plateMinFraction.min}
+                          max={Math.min(
+                            PARAMETER_RANGES.plateMinFraction.max,
+                            1 / plateCountMax,
+                          )}
+                          step={0.005}
+                          value={plateMinFraction}
+                          onChange={setPlateMinFraction}
+                        />
+                        <Slider
+                          label="大陸の一体性"
+                          min={PARAMETER_RANGES.continentIntegrity.min}
+                          max={PARAMETER_RANGES.continentIntegrity.max}
+                          step={0.05}
+                          value={continentIntegrity}
+                          formatValue={(value) => `${Math.round(value * 100)}%`}
+                          onChange={setContinentIntegrity}
+                        />
+                        <Slider
+                          label="最大面積比"
+                          min={Math.max(
+                            PARAMETER_RANGES.plateMaxFraction.min,
+                            1 / plateCountMin,
+                          )}
+                          max={PARAMETER_RANGES.plateMaxFraction.max}
+                          step={0.01}
+                          value={plateMaxFraction}
+                          onChange={setPlateMaxFraction}
+                        />
+                      </>
+                    )}
+                    {tab === 'motion' && (
+                      <>
+                        <Slider
+                          label="最小表面速度"
+                          min={PARAMETER_RANGES.plateSpeed.min}
+                          max={maxSpeedCmYr}
+                          step={0.1}
+                          value={minSpeedCmYr}
+                          unit=" cm/yr"
+                          onChange={setMinSpeedCmYr}
+                        />
+                        <Slider
+                          label="最大表面速度"
+                          min={minSpeedCmYr}
+                          max={PARAMETER_RANGES.plateSpeed.max}
+                          step={0.1}
+                          value={maxSpeedCmYr}
+                          unit=" cm/yr"
+                          onChange={setMaxSpeedCmYr}
+                        />
+                        <p className="field-note">
+                          極は球面上で一様に選び、速度は対数一様で抽選します。
+                        </p>
+                      </>
+                    )}
+                  </div>
+                  {generationWarnings.length > 0 && (
+                    <div className="validation-warnings" role="alert">
+                      <strong>実行前検証</strong>
+                      <ul>
+                        {generationWarnings.map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="generate-button panel-fixed-action"
+                    disabled={
+                      !seedIsValid ||
+                      !durationIsValid ||
+                      !frameBudgetIsValid ||
+                      isGenerating
+                    }
+                    onClick={handleGenerate}
+                  >
+                    {isGenerating ? '生成中…' : '初期状態を生成'}
+                  </button>
+                </section>
+              </>
+            )}
+            {panelTab === 'edit' && (
+              <>
+                <section
+                  className="simulation-section"
+                  aria-label="プレート手動指定・ロックと再生成"
+                >
+                  <div className="section-heading">
+                    <h2>道具と設定</h2>
+                  </div>
+                  <div
+                    className="tool-buttons"
+                    role="group"
+                    aria-label="手描き道具"
+                  >
+                    <button
+                      type="button"
+                      className={
+                        paintTool === 'elevation' || paintTool === 'crustType'
+                          ? 'selected'
+                          : ''
+                      }
+                      aria-pressed={
+                        paintTool === 'elevation' || paintTool === 'crustType'
+                      }
+                      onClick={() => setPaintTool(brushContent)}
+                    >
+                      ブラシ
+                    </button>
+                    {(
+                      [
+                        ['eraser', '消しゴム'],
+                        ['fill', '塗りつぶし'],
+                        ['smooth', '平滑化'],
+                        ['select', '選択'],
+                      ] as const
+                    ).map(([tool, label]) => (
+                      <button
+                        type="button"
+                        key={tool}
+                        className={paintTool === tool ? 'selected' : ''}
+                        aria-pressed={paintTool === tool}
+                        onClick={() => setPaintTool(tool)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {(paintTool === 'elevation' || paintTool === 'crustType') && (
+                    <>
+                      <h3>塗る内容</h3>
+                      <div
+                        className="tool-buttons"
+                        role="group"
+                        aria-label="塗る内容"
+                      >
+                        <button
+                          type="button"
+                          className={
+                            paintTool === 'elevation' ? 'selected' : ''
+                          }
+                          aria-pressed={paintTool === 'elevation'}
+                          onClick={() => {
+                            setBrushContent('elevation');
+                            setPaintTool('elevation');
+                          }}
+                        >
+                          標高
+                        </button>
+                        <button
+                          type="button"
+                          className={
+                            paintTool === 'crustType' ? 'selected' : ''
+                          }
+                          aria-pressed={paintTool === 'crustType'}
+                          onClick={() => {
+                            setBrushContent('crustType');
+                            setPaintTool('crustType');
+                          }}
+                        >
+                          地殻タイプ
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {paintTool !== 'select' &&
+                    paintTool !== 'plateId' &&
+                    paintTool !== 'crustLock' &&
+                    paintTool !== 'seedPoint' &&
+                    paintTool !== 'polePoint' && (
+                      <>
+                        <h3>道具の設定</h3>
+                        {paintTool !== 'fill' && (
+                          <Slider
+                            label="半径"
+                            min={PARAMETER_RANGES.brushRadiusKm.min}
+                            max={PARAMETER_RANGES.brushRadiusKm.max}
+                            step={10}
+                            value={brushRadiusKm}
+                            unit=" km"
+                            onChange={setBrushRadiusKm}
+                          />
+                        )}
+                        <Slider
+                          label="強さ"
+                          min={PARAMETER_RANGES.brushStrength.min}
+                          max={PARAMETER_RANGES.brushStrength.max}
+                          step={0.05}
+                          value={brushStrength}
+                          formatValue={(value) => `${Math.round(value * 100)}%`}
+                          onChange={setBrushStrength}
+                        />
+                        {paintTool === 'fill' && (
+                          <label className="compact-field">
+                            <span>塗りつぶす属性</span>
+                            <select
+                              value={fillAttribute}
+                              onChange={(event) =>
+                                setFillAttribute(
+                                  event.target.value as
+                                    'elevation' | 'crustType',
+                                )
+                              }
+                            >
+                              <option value="crustType">地殻タイプ</option>
+                              <option value="elevation">標高</option>
+                            </select>
+                          </label>
+                        )}
+                        {(paintTool === 'elevation' ||
+                          (paintTool === 'fill' &&
+                            fillAttribute === 'elevation')) && (
+                          <Slider
+                            label="標高"
+                            min={PARAMETER_RANGES.brushElevationM.min}
+                            max={PARAMETER_RANGES.brushElevationM.max}
+                            step={100}
+                            value={brushElevationM}
+                            unit=" m"
+                            onChange={setBrushElevationM}
+                          />
+                        )}
+                        {(paintTool === 'crustType' ||
+                          (paintTool === 'fill' &&
+                            fillAttribute === 'crustType')) && (
+                          <label className="compact-field">
+                            <span>塗る地殻</span>
+                            <select
+                              value={brushCrustType}
+                              onChange={(event) =>
+                                setBrushCrustType(Number(event.target.value))
+                              }
+                            >
+                              <option value={1}>大陸地殻</option>
+                              <option value={0}>海洋地殻</option>
+                            </select>
+                          </label>
+                        )}
+                      </>
+                    )}
+                  {(paintTool === 'plateId' ||
+                    paintTool === 'crustLock' ||
+                    paintTool === 'seedPoint' ||
+                    paintTool === 'polePoint') && (
+                    <p className="field-note">
+                      現在の道具はプレート用です。設定はプレートタブにあります。
+                    </p>
+                  )}
+                  <h3>履歴</h3>
+                  <div className="history-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={!canUndo}
+                      onClick={handleUndo}
+                    >
+                      ↩ 取り消し
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={!canRedo}
+                      onClick={handleRedo}
+                    >
+                      ↪ やり直し
+                    </button>
+                  </div>
+                  {recomputeProgress !== null && (
+                    <div className="export-progress" role="status">
+                      <progress
+                        value={
+                          recomputeProgress.totalSteps > 0
+                            ? recomputeProgress.recomputedSteps /
+                              recomputeProgress.totalSteps
+                            : 0
+                        }
+                        max={1}
+                      />
+                      <span>
+                        {recomputeProgress.reason === 'undo'
+                          ? '取り消し'
+                          : recomputeProgress.reason === 'redo'
+                            ? 'やり直し'
+                            : '途中編集'}
+                        の再計算中 {recomputeProgress.recomputedSteps}/
+                        {recomputeProgress.totalSteps} ステップ
+                      </span>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={handleCancelRecompute}
+                      >
+                        キャンセル（操作前に戻す）
+                      </button>
+                    </div>
+                  )}
+                  <p className="field-note">
+                    表示中のステップに塗ります。塗った内容はサンプル（地殻）に
+                    反映され、プレートと一緒に動き、編集ログに記録されます。
+                    消しゴムは海洋（未塗装）に戻し、塗りつぶしはクリック点と
+                    連結した同じ地殻タイプの領域を塗り、平滑化は標高を近傍
+                    平均へ寄せます。途中のステップを編集すると、それ以降の
+                    フレームとチェックポイントは無効になります。陸地目標は
+                    塗った後の陸地割合に合わせ直します。取り消し・やり直し・
+                    途中編集の再計算は進捗表示つきで、キャンセルすると
+                    編集ログも状態も操作前に戻ります。
+                  </p>
+                  <details className="import-details">
+                    <summary>画像の取り込み</summary>
+                    <label className="compact-field">
+                      <span>画像の取り込み方</span>
+                      <select
+                        value={importMode}
+                        onChange={(event) =>
+                          setImportMode(
+                            event.target.value as 'elevation' | 'landSeaMask',
+                          )
+                        }
+                      >
+                        <option value="elevation">標高（線形変換）</option>
+                        <option value="landSeaMask">
+                          陸海マスク（しきい値）
+                        </option>
+                      </select>
+                    </label>
+                    {importMode === 'elevation' ? (
+                      <>
+                        <label className="compact-field">
+                          <span>最小標高 m</span>
+                          <input
+                            type="number"
+                            step={100}
+                            value={importMinM}
+                            onChange={(event) =>
+                              setImportMinM(Number(event.target.value))
+                            }
+                          />
+                        </label>
+                        <label className="compact-field">
+                          <span>最大標高 m</span>
+                          <input
+                            type="number"
+                            step={100}
+                            value={importMaxM}
+                            onChange={(event) =>
+                              setImportMaxM(Number(event.target.value))
+                            }
+                          />
+                        </label>
+                      </>
+                    ) : (
+                      <Slider
+                        label="陸海しきい値"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={importThreshold}
+                        onChange={setImportThreshold}
+                      />
+                    )}
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={importInvert}
+                        onChange={(event) =>
+                          setImportInvert(event.target.checked)
+                        }
+                      />
+                      明暗を反転
+                    </label>
+                    <label className="compact-field">
+                      <span>RAW幅</span>
+                      <input
+                        type="number"
+                        min={2}
+                        step={1}
+                        value={importRawWidth}
+                        onChange={(event) =>
+                          setImportRawWidth(Number(event.target.value))
+                        }
+                      />
+                    </label>
+                    <label className="compact-field">
+                      <span>RAW高さ</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={importRawHeight}
+                        onChange={(event) =>
+                          setImportRawHeight(Number(event.target.value))
+                        }
+                      />
+                    </label>
+                    <label className="compact-field">
+                      <span>RAW形式</span>
+                      <select
+                        value={importRawFormat}
+                        onChange={(event) =>
+                          setImportRawFormat(
+                            event.target.value as 'int16' | 'float32',
+                          )
+                        }
+                      >
+                        <option value="int16">Int16</option>
+                        <option value="float32">Float32</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={world === null}
+                      onClick={() => importFileRef.current?.click()}
+                    >
+                      画像を取り込む（PNG/JPEG/RAW、正距円筒2:1）
+                    </button>
+                    <p className="field-note">
+                      表示中のステップに取り込みます。16bit PNGは精度を保って
+                      読みます。JPEGは8bitです。
+                    </p>
+                  </details>
+                </section>
+              </>
+            )}
+            {panelTab === 'plate' && (
+              <>
+                <section
+                  className="simulation-section"
+                  aria-label="プレート手動指定とロック"
+                >
+                  <div className="section-heading">
+                    <h2>プレート手動指定・ロック</h2>
+                  </div>
+                  <p className="field-note">
+                    初期状態（ステップ0）への指定です。適用すると初期状態から再生成されます（計算済みの履歴や編集が失われる場合は実行前に確認します）。ID塗りは保存されるIDレイヤーが正で、シード点は作成の補助です。
+                  </p>
+                  <h3>道具</h3>
+                  <div
+                    className="tool-buttons"
+                    role="group"
+                    aria-label="プレート道具"
+                  >
+                    {(
+                      [
+                        ['select', '選択'],
+                        ['seedPoint', 'シード点'],
+                        ['polePoint', '回転軸'],
+                        ['plateId', 'ID塗り'],
+                        ['crustLock', '地殻ロック塗り'],
+                      ] as const
+                    ).map(([tool, label]) => (
+                      <button
+                        type="button"
+                        key={tool}
+                        className={paintTool === tool ? 'selected' : ''}
+                        aria-pressed={paintTool === tool}
+                        onClick={() => setPaintTool(tool)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {(paintTool === 'plateId' || paintTool === 'crustLock') && (
+                    <Slider
+                      label="ブラシ半径"
+                      min={PARAMETER_RANGES.brushRadiusKm.min}
+                      max={PARAMETER_RANGES.brushRadiusKm.max}
+                      step={10}
+                      value={brushRadiusKm}
+                      unit=" km"
+                      onChange={setBrushRadiusKm}
+                    />
+                  )}
+                  <h3>シード点</h3>
+                  {manualSeeds.map((seed, index) => (
+                    <div className="seed-input-row" key={index}>
+                      <button
+                        type="button"
+                        className={selectedSeed === index ? 'selected' : ''}
+                        onClick={() => setSelectedSeed(index)}
+                      >
+                        {index + 1}
+                      </button>
+                      <input
+                        type="number"
+                        aria-label={`シード点${index + 1} 緯度`}
+                        value={Math.round(seed.latDeg * 10) / 10}
+                        onChange={(event) =>
+                          setManualSeeds(
+                            manualSeeds.map((entry, i) =>
+                              i === index
+                                ? {
+                                    ...entry,
+                                    latDeg: Number(event.target.value),
+                                  }
+                                : entry,
+                            ),
+                          )
+                        }
+                      />
+                      <input
+                        type="number"
+                        aria-label={`シード点${index + 1} 経度`}
+                        value={Math.round(seed.lonDeg * 10) / 10}
+                        onChange={(event) =>
+                          setManualSeeds(
+                            manualSeeds.map((entry, i) =>
+                              i === index
+                                ? {
+                                    ...entry,
+                                    lonDeg: Number(event.target.value),
+                                  }
+                                : entry,
+                            ),
+                          )
+                        }
+                      />
+                      <input
+                        type="number"
+                        aria-label={`シード点${index + 1} 重み`}
+                        step="0.1"
+                        min="0.1"
+                        value={seed.weight}
+                        onChange={(event) =>
+                          setManualSeeds(
+                            manualSeeds.map((entry, i) =>
+                              i === index
+                                ? {
+                                    ...entry,
+                                    weight: Number(event.target.value),
+                                  }
+                                : entry,
+                            ),
+                          )
+                        }
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setManualSeeds(
+                            manualSeeds.filter((_, i) => i !== index),
+                          )
+                        }
+                      >
+                        削除
+                      </button>
+                    </div>
+                  ))}
+                  <div className="seed-input-row">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        setManualSeeds([
+                          ...manualSeeds,
+                          { latDeg: 0, lonDeg: 0, weight: 1 },
+                        ]);
+                        setSelectedSeed(manualSeeds.length);
+                      }}
+                    >
+                      シード点を追加
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={manualSeeds.length < 2}
+                      onClick={handleApplySeeds}
+                    >
+                      シード点で生成
+                    </button>
+                  </div>
+                  <p className="field-note">
+                    ツール「シード点」で地図をクリックすると選択中の点が移動します。
+                  </p>
+                  <h3>ID塗り</h3>
+                  <label className="compact-field">
+                    <span>塗るプレートID</span>
+                    <input
+                      type="number"
+                      min="0"
+                      value={plateIdTarget}
+                      onChange={(event) =>
+                        setPlateIdTarget(
+                          Math.max(0, Math.round(Number(event.target.value))),
+                        )
+                      }
+                    />
+                  </label>
                   <button
                     type="button"
                     className="secondary-button"
-                    onClick={() => handleRestoreAutosave(summary)}
+                    disabled={idDraftRef.current === null}
+                    onClick={handleApplyIdDraft}
                   >
-                    復元
+                    ID塗りを適用（連結性補正つき）
                   </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {ioWarnings.length > 0 && (
-            <ul className="io-warnings" aria-label="読み込み警告">
-              {ioWarnings.map((warning, index) => (
-                <li key={index}>
-                  {warning.path}: {warning.message}
-                </li>
-              ))}
-            </ul>
-          )}
-          {ioMessage !== null && (
-            <p className="field-note" role="status">
-              {ioMessage}
-            </p>
-          )}
-        </section>
-
-        <section className="simulation-section" aria-label="書き出し">
-          <div className="section-heading">
-            <h2>書き出し</h2>
-            <span>
-              ステップ{' '}
-              {world === null
-                ? '-'
-                : Math.round(playbackPositionMyr / world.dtMyr)}{' '}
-              / 計算済み {completedSteps}
-            </span>
-          </div>
-          <label className="compact-field">
-            <span>形式</span>
-            <select
-              value={exportFormat}
-              onChange={(event) =>
-                setExportFormat(event.target.value as ExportFormat)
-              }
-            >
-              {(Object.keys(EXPORT_FORMAT_LABELS) as ExportFormat[]).map(
-                (format) => (
-                  <option key={format} value={format}>
-                    {EXPORT_FORMAT_LABELS[format]}
-                  </option>
-                ),
-              )}
-            </select>
-          </label>
-          {(exportFormat === 'color-png' || exportFormat === 'color-jpeg') && (
-            <>
-              <label className="compact-field">
-                <span>レイヤー</span>
-                <select
-                  value={exportLayer}
-                  onChange={(event) =>
-                    setExportLayer(event.target.value as DisplayLayer)
-                  }
+                  <h3>プレート一覧（初期状態）</h3>
+                  <table className="plate-table">
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>面積</th>
+                        <th>大陸</th>
+                        <th>極 lat/lon</th>
+                        <th>最大速度</th>
+                        <th>重心速度</th>
+                        <th>形状🔒</th>
+                        <th>運動🔒</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((row) => (
+                        <tr key={row.id}>
+                          <td>{row.id}</td>
+                          <td>{(row.areaFraction * 100).toFixed(1)}%</td>
+                          <td>{(row.continentFraction * 100).toFixed(0)}%</td>
+                          <td>
+                            {row.poleLatDeg.toFixed(0)}°/
+                            {row.poleLonDeg.toFixed(0)}°
+                          </td>
+                          <td>{row.maxSpeedCmYr.toFixed(1)}</td>
+                          <td>{row.centroidSpeedCmYr.toFixed(1)}</td>
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`プレート${row.id} 形状ロック`}
+                              checked={shapeLockedIds.includes(row.id)}
+                              onChange={() => toggleLock('shape', row.id)}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`プレート${row.id} 運動ロック`}
+                              checked={velocityLockedIds.includes(row.id)}
+                              onChange={() => toggleLock('velocity', row.id)}
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p className="field-note">
+                    速度は
+                    cm/yr。ロック切替は再生成しません（形状ロックは次回の再生成から、運動ロックは現在のステップから効きます）。計算済みの履歴と編集は保持されます。
+                  </p>
+                  <h3>運動の手動指定</h3>
+                  <label className="compact-field">
+                    <span>プレート</span>
+                    <select
+                      value={motionPlateId}
+                      onChange={(event) => {
+                        const id = Number(event.target.value);
+                        setMotionPlateId(id);
+                        const row = rows.find((entry) => entry.id === id);
+                        if (row !== undefined) {
+                          setPoleLatDeg(Math.round(row.poleLatDeg * 10) / 10);
+                          setPoleLonDeg(Math.round(row.poleLonDeg * 10) / 10);
+                          setPoleClockwise(false);
+                          setSpeedValueCmYr(
+                            Math.round(
+                              (speedMode === 'max'
+                                ? row.maxSpeedCmYr
+                                : row.centroidSpeedCmYr) * 10,
+                            ) / 10,
+                          );
+                        }
+                      }}
+                    >
+                      {rows.map((row) => (
+                        <option key={row.id} value={row.id}>
+                          プレート {row.id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="seed-input-row">
+                    <input
+                      type="number"
+                      aria-label="極 緯度"
+                      value={poleLatDeg}
+                      onChange={(event) =>
+                        setPoleLatDeg(Number(event.target.value))
+                      }
+                    />
+                    <input
+                      type="number"
+                      aria-label="極 経度"
+                      value={poleLonDeg}
+                      onChange={(event) =>
+                        setPoleLonDeg(Number(event.target.value))
+                      }
+                    />
+                    <select
+                      aria-label="回転方向"
+                      value={poleClockwise ? 'cw' : 'ccw'}
+                      onChange={(event) =>
+                        setPoleClockwise(event.target.value === 'cw')
+                      }
+                    >
+                      <option value="ccw">反時計回り</option>
+                      <option value="cw">時計回り</option>
+                    </select>
+                  </div>
+                  <div className="seed-input-row">
+                    <select
+                      aria-label="速度の指定方法"
+                      value={speedMode}
+                      onChange={(event) =>
+                        setSpeedMode(event.target.value as 'max' | 'centroid')
+                      }
+                    >
+                      <option value="max">最大表面速度</option>
+                      <option value="centroid">重心の表面速度</option>
+                    </select>
+                    <input
+                      type="number"
+                      aria-label="速度 cm/yr"
+                      step="0.1"
+                      min="0"
+                      value={speedValueCmYr}
+                      onChange={(event) =>
+                        setSpeedValueCmYr(Number(event.target.value))
+                      }
+                    />
+                    <span>cm/yr</span>
+                  </div>
+                  <p className="field-note">
+                    ツール「回転軸」で地図をクリックすると極が移動します。最大・重心の両速度は一覧表に表示されます。
+                  </p>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={handleApplyMotion}
+                  >
+                    運動を適用
+                  </button>
+                  <h3>地殻ロック・再生成</h3>
+                  <p className="field-note">
+                    ツール「地殻ロック」で塗った領域（
+                    {crustLockDraftRef.current === null
+                      ? 0
+                      : crustLockDraftRef.current.mask.reduce(
+                          (sum, value) => sum + value,
+                          0,
+                        )}
+                    セル）はマスクとして保存され、再生成でも標高が保持されます。
+                  </p>
+                  <div className="seed-input-row">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={handleApplyCrustLock}
+                    >
+                      地殻ロックを適用
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={handleClearCrustLock}
+                    >
+                      地殻ロックを解除
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="generate-button"
+                    onClick={handleRegenerateUnlocked}
+                  >
+                    ロックした要素以外を再生成
+                  </button>
+                  <h3>プレートω編集（計算途中）</h3>
+                  <label className="compact-field">
+                    <span>プレートω編集: プレートID</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={omegaPlateId}
+                      onChange={(event) =>
+                        setOmegaPlateId(Number(event.target.value))
+                      }
+                    />
+                  </label>
+                  <label className="compact-field">
+                    <span>ωの倍率</span>
+                    <input
+                      type="number"
+                      step={0.1}
+                      value={omegaFactor}
+                      onChange={(event) =>
+                        setOmegaFactor(Number(event.target.value))
+                      }
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={world === null}
+                    onClick={handlePlateOmegaEdit}
+                  >
+                    ωを適用（次ステップから）
+                  </button>
+                </section>
+              </>
+            )}
+            {panelTab === 'compute' && (
+              <>
+                <section className="simulation-section" aria-label="計算と再生">
+                  <div className="section-heading">
+                    <h2>期間・メモリ予算</h2>
+                    <span>
+                      {completedSteps} ステップ · 計算済み{' '}
+                      {computedTimeMyr.toFixed(0)} Myr
+                    </span>
+                  </div>
+                  <label className="compact-field">
+                    <span>期間 Myr</span>
+                    <input
+                      type="number"
+                      min={PARAMETER_RANGES.durationMyr.min}
+                      max={PARAMETER_RANGES.durationMyr.max}
+                      step={10}
+                      value={durationMyr}
+                      aria-invalid={!durationIsValid}
+                      onChange={(event) =>
+                        setDurationMyr(Number(event.target.value))
+                      }
+                    />
+                  </label>
+                  <label className="compact-field">
+                    <span>フレーム予算 MB</span>
+                    <input
+                      type="number"
+                      min={PARAMETER_RANGES.frameMemoryBudgetMb.min}
+                      max={PARAMETER_RANGES.frameMemoryBudgetMb.max}
+                      step={10}
+                      value={frameBudgetMb}
+                      aria-invalid={!frameBudgetIsValid}
+                      onChange={(event) =>
+                        setFrameBudgetMb(Number(event.target.value))
+                      }
+                    />
+                  </label>
+                  <p className="field-note">
+                    期間と予算は初期状態の生成時に反映されます。計算はWeb
+                    Workerで進み、下部の再生バーで計算しながら再生できます。予算を超えそうな場合はフレーム保存間隔が自動で広がります。
+                  </p>
+                </section>
+                <section
+                  className="simulation-section"
+                  aria-label="力のつり合い・イベント設定"
                 >
-                  {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map((item) => (
-                    <option key={item} value={item}>
-                      {LAYER_LABELS[item]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="compact-field">
-                <span>図法</span>
-                <select
-                  value={exportProjection}
-                  onChange={(event) =>
-                    setExportProjection(event.target.value as MapProjection)
-                  }
-                >
-                  {(Object.keys(PROJECTION_LABELS) as MapProjection[]).map(
-                    (item) => (
-                      <option key={item} value={item}>
-                        {PROJECTION_LABELS[item]}
+                  <div className="section-heading">
+                    <h2>力のつり合い・イベント</h2>
+                  </div>
+                  <Slider
+                    label="α（力のつり合いへの追随）"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={motionAlpha}
+                    onChange={handleMotionAlpha}
+                  />
+                  <Slider
+                    label="τ（緩和時間）"
+                    min={1}
+                    max={50}
+                    step={1}
+                    value={motionTau}
+                    unit=" Myr"
+                    onChange={handleMotionTau}
+                  />
+                  <div className="overlay-options">
+                    {(
+                      [
+                        ['eventCollisionLockEnabled', '衝突による固着'],
+                        ['eventSlabBreakoffEnabled', 'スラブ切断'],
+                        ['eventSmallPlateMergeEnabled', '小プレートの統合'],
+                        ['eventSubductionInitiationEnabled', '沈み込み開始'],
+                        ['eventContinentalRiftEnabled', '大陸リフト'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <label key={key}>
+                        <input
+                          type="checkbox"
+                          checked={eventToggles[key]}
+                          onChange={(event) =>
+                            handleEventToggle(key, event.target.checked)
+                          }
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  <label>
+                    海面モード
+                    <select
+                      value={seaLevelMode}
+                      onChange={(event) =>
+                        handleSeaLevelMode(
+                          event.target.value as 'fixed' | 'keepLandFraction',
+                        )
+                      }
+                    >
+                      <option value="keepLandFraction">
+                        陸地割合を維持（自動調整）
                       </option>
-                    ),
+                      <option value="fixed">固定（0 m）</option>
+                    </select>
+                  </label>
+                  <p className="field-note">
+                    α=0ではωが凍結します。設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
+                  </p>
+                </section>
+                <section
+                  className="simulation-section"
+                  aria-label="火山・侵食設定"
+                >
+                  <div className="section-heading">
+                    <h2>火山・侵食</h2>
+                  </div>
+                  <div className="overlay-options">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={volcanoEnabled}
+                        onChange={(event) =>
+                          handleVolcanoEnabled(event.target.checked)
+                        }
+                      />
+                      火山・ホットスポット
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={erosionEnabled}
+                        onChange={(event) =>
+                          handleErosionEnabled(event.target.checked)
+                        }
+                      />
+                      侵食・堆積
+                    </label>
+                  </div>
+                  <Slider
+                    label="ホットスポットの個数"
+                    min={PARAMETER_RANGES.hotspotCount.min}
+                    max={PARAMETER_RANGES.hotspotCount.max}
+                    step={1}
+                    value={hotspotCount}
+                    onChange={handleHotspotCount}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={handleRegenerateHotspots}
+                  >
+                    ホットスポットを再生成
+                  </button>
+                  <Slider
+                    label="侵食係数 K"
+                    min={PARAMETER_RANGES.erosionCoefficientK.min}
+                    max={PARAMETER_RANGES.erosionCoefficientK.max}
+                    step={10}
+                    value={erosionCoefficientK}
+                    onChange={handleErosionCoefficientK}
+                  />
+                  <p className="field-note">
+                    設定はWorkerへ送られ、次に計算されるステップから反映されます（保存済みフレームは変わりません）。次回の初期生成にも引き継がれます。
+                  </p>
+                </section>
+              </>
+            )}
+            {panelTab === 'display' && (
+              <>
+                <section className="display-section" aria-label="表示設定">
+                  <h2>レイヤーと凡例</h2>
+                  <label className="compact-field">
+                    <span>基本レイヤー</span>
+                    <select
+                      value={layer}
+                      onChange={(event) =>
+                        setLayer(event.target.value as DisplayLayer)
+                      }
+                    >
+                      {FRAME_LAYERS.map((item) => (
+                        <option key={item} value={item}>
+                          {LAYER_LABELS[item]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <p className="field-note">
+                    フレームに保存される標高・プレート・地殻・境界のみ表示します（地殻厚さ・年齢・火山体・堆積物は保存されません）。
+                  </p>
+                  {viewMode === '2d' && (
+                    <>
+                      <label className="compact-field">
+                        <span>図法</span>
+                        <select
+                          value={projection}
+                          onChange={(event) =>
+                            setProjection(event.target.value as MapProjection)
+                          }
+                        >
+                          {(
+                            Object.keys(PROJECTION_LABELS) as MapProjection[]
+                          ).map((item) => (
+                            <option key={item} value={item}>
+                              {PROJECTION_LABELS[item]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="map-center-fields">
+                        <label className="compact-field">
+                          <span>中心緯度 °</span>
+                          <input
+                            type="number"
+                            min="-90"
+                            max="90"
+                            value={centerLatitude}
+                            onChange={(event) =>
+                              setCenterLatitude(
+                                Math.max(
+                                  -90,
+                                  Math.min(90, Number(event.target.value)),
+                                ),
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="compact-field">
+                          <span>中心経度 °</span>
+                          <input
+                            type="number"
+                            value={centerLongitude}
+                            onChange={(event) =>
+                              setCenterLongitude(Number(event.target.value))
+                            }
+                          />
+                        </label>
+                      </div>
+                      <p className="field-note">
+                        地図をドラッグしてパンできます。
+                      </p>
+                    </>
                   )}
-                </select>
-              </label>
-            </>
-          )}
-          {(exportFormat === 'png16' ||
-            exportFormat === 'png16-reimport' ||
-            exportFormat === 'raw-int16' ||
-            exportFormat === 'raw-float32' ||
-            exportFormat === 'color-png' ||
-            exportFormat === 'color-jpeg') && (
-            <div className="map-center-fields">
-              <label className="compact-field">
-                <span>幅 px</span>
-                <input
-                  type="number"
-                  min={64}
-                  max={16384}
-                  step={64}
-                  value={exportWidth}
-                  onChange={(event) =>
-                    setExportWidth(Number(event.target.value))
-                  }
-                />
-              </label>
-              <label className="compact-field">
-                <span>高さ px</span>
-                <input
-                  type="number"
-                  min={32}
-                  max={8192}
-                  step={64}
-                  value={exportHeight}
-                  onChange={(event) =>
-                    setExportHeight(Number(event.target.value))
-                  }
-                />
-              </label>
-            </div>
-          )}
-          {(exportFormat === 'png16' ||
-            exportFormat === 'png16-reimport') && (
-            <div className="map-center-fields">
-              <label className="compact-field">
-                <span>標高下限 m</span>
-                <input
-                  type="number"
-                  step={500}
-                  value={exportElevationMin}
-                  onChange={(event) =>
-                    setExportElevationMin(Number(event.target.value))
-                  }
-                />
-              </label>
-              <label className="compact-field">
-                <span>標高上限 m</span>
-                <input
-                  type="number"
-                  step={500}
-                  value={exportElevationMax}
-                  onChange={(event) =>
-                    setExportElevationMax(Number(event.target.value))
-                  }
-                />
-              </label>
-            </div>
-          )}
-          <div className="history-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={world === null || exportProgress !== null}
-              onClick={handleExport}
-            >
-              現在の再生位置を書き出し
-            </button>
-            {exportProgress !== null && (
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleCancelExport}
-              >
-                中止
-              </button>
+                  {viewMode === '3d' && (
+                    <Slider
+                      label="標高の誇張率"
+                      min={PARAMETER_RANGES.elevationExaggeration.min}
+                      max={PARAMETER_RANGES.elevationExaggeration.max}
+                      step={1}
+                      value={exaggeration}
+                      unit="×"
+                      onChange={setExaggeration}
+                    />
+                  )}
+                  <div className="overlay-options">
+                    <strong>オーバーレイ</strong>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={overlays.boundaries}
+                        onChange={(event) =>
+                          updateOverlay('boundaries', event.target.checked)
+                        }
+                      />
+                      プレート境界線
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={overlays.velocity}
+                        onChange={(event) =>
+                          updateOverlay('velocity', event.target.checked)
+                        }
+                      />
+                      速度矢印
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={overlays.forces}
+                        onChange={(event) =>
+                          updateOverlay('forces', event.target.checked)
+                        }
+                      />
+                      力の矢印
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={overlays.hotspots}
+                        onChange={(event) =>
+                          updateOverlay('hotspots', event.target.checked)
+                        }
+                      />
+                      ホットスポット
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={overlays.graticule}
+                        onChange={(event) =>
+                          updateOverlay('graticule', event.target.checked)
+                        }
+                      />
+                      経緯線
+                    </label>
+                  </div>
+                </section>
+              </>
+            )}
+            {panelTab === 'file' && (
+              <>
+                <section
+                  className="simulation-section"
+                  aria-label="履歴・分岐・保存"
+                >
+                  <div className="section-heading">
+                    <h2>履歴・分岐・保存</h2>
+                    <span>{activeHistoryName}</span>
+                  </div>
+                  <p className="field-note">
+                    編集ログ {editLogCount} 件 · イベント {events.length} 件。
+                    編集（α・海面・イベントON/OFF・ωなど）はステップ番号つきで記録され、再計算で再適用されます。
+                  </p>
+                  <div className="history-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={world === null}
+                      onClick={handleResumeFromHere}
+                    >
+                      ここから再開
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={world === null}
+                      onClick={handleBranch}
+                    >
+                      分岐して保存
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={world === null}
+                      onClick={handleSaveHistory}
+                    >
+                      IndexedDBに保存
+                    </button>
+                  </div>
+                  {branches.length > 0 && (
+                    <ul className="history-list" aria-label="分岐した履歴">
+                      {branches.map((branch) => (
+                        <li key={branch.id}>
+                          <span className="history-name">{branch.name}</span>
+                          <span>
+                            {branch.completedSteps}/{branch.totalSteps} ステップ
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => handleSwitchBranch(branch)}
+                          >
+                            この履歴に切り替え
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => handleDeleteBranch(branch)}
+                          >
+                            削除
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {savedHistories.length > 0 && (
+                    <ul className="history-list" aria-label="保存済み履歴">
+                      {savedHistories.map((summary) => (
+                        <li key={summary.id}>
+                          <span className="history-name">{summary.name}</span>
+                          <span>
+                            seed {summary.seed} · n={summary.subdivision} ·{' '}
+                            {summary.completedSteps}/{summary.totalSteps}{' '}
+                            ステップ ·{' '}
+                            {(
+                              summary.byteLength /
+                              PLAYBACK_DEFAULTS.bytesPerMegabyte
+                            ).toFixed(1)}{' '}
+                            MB
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => handleRestoreHistory(summary)}
+                          >
+                            復元
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => handleDeleteHistory(summary)}
+                          >
+                            削除
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {storageMessage !== null && (
+                    <p className="field-note" role="status">
+                      {storageMessage}
+                    </p>
+                  )}
+                </section>
+                <section
+                  className="simulation-section"
+                  aria-label="プロジェクトファイル"
+                >
+                  <div className="section-heading">
+                    <h2>プロジェクト</h2>
+                  </div>
+                  <label className="compact-field">
+                    <span>プロジェクト名</span>
+                    <input
+                      type="text"
+                      value={projectName}
+                      onChange={(event) => setProjectName(event.target.value)}
+                    />
+                  </label>
+                  <div className="history-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={handleSaveProjectDownload}
+                    >
+                      プロジェクトを保存
+                    </button>
+                    {fileSystemAccessAvailable() && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={handleSaveProjectOverwrite}
+                      >
+                        上書き保存
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      ファイルを開く
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={world === null}
+                      onClick={handleExportHistoryFile}
+                    >
+                      履歴ファイル .tectohist を書き出し
+                    </button>
+                  </div>
+                  <p className="field-note">
+                    .tectosim.json（設定＋編集ログ）または
+                    .tectohist（履歴zip）を
+                    ドラッグ＆ドロップでも開けます。編集は2秒後に自動保存され、
+                    直近10版を保持します。
+                    {lastAutosaveAt !== null &&
+                      ` 最終自動保存 ${new Date(lastAutosaveAt).toLocaleTimeString()}`}
+                  </p>
+                  {autosaves.length > 0 && (
+                    <ul className="history-list" aria-label="自動保存">
+                      {autosaves.slice(0, 3).map((summary) => (
+                        <li key={summary.id}>
+                          <span className="history-name">{summary.name}</span>
+                          <span>
+                            {new Date(summary.savedAt).toLocaleString()} · seed{' '}
+                            {summary.seed} · n={summary.subdivision}
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => handleRestoreAutosave(summary)}
+                          >
+                            復元
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {ioWarnings.length > 0 && (
+                    <ul className="io-warnings" aria-label="読み込み警告">
+                      {ioWarnings.map((warning, index) => (
+                        <li key={index}>
+                          {warning.path}: {warning.message}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {ioMessage !== null && (
+                    <p className="field-note" role="status">
+                      {ioMessage}
+                    </p>
+                  )}
+                </section>
+
+                <section className="simulation-section" aria-label="書き出し">
+                  <div className="section-heading">
+                    <h2>書き出し</h2>
+                    <span>
+                      ステップ{' '}
+                      {world === null
+                        ? '-'
+                        : Math.round(playbackPositionMyr / world.dtMyr)}{' '}
+                      / 計算済み {completedSteps}
+                    </span>
+                  </div>
+                  <label className="compact-field">
+                    <span>形式</span>
+                    <select
+                      value={exportFormat}
+                      onChange={(event) =>
+                        setExportFormat(event.target.value as ExportFormat)
+                      }
+                    >
+                      {(
+                        Object.keys(EXPORT_FORMAT_LABELS) as ExportFormat[]
+                      ).map((format) => (
+                        <option key={format} value={format}>
+                          {EXPORT_FORMAT_LABELS[format]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {(exportFormat === 'color-png' ||
+                    exportFormat === 'color-jpeg') && (
+                    <>
+                      <label className="compact-field">
+                        <span>レイヤー</span>
+                        <select
+                          value={exportLayer}
+                          onChange={(event) =>
+                            setExportLayer(event.target.value as DisplayLayer)
+                          }
+                        >
+                          {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map(
+                            (item) => (
+                              <option key={item} value={item}>
+                                {LAYER_LABELS[item]}
+                              </option>
+                            ),
+                          )}
+                        </select>
+                      </label>
+                      <label className="compact-field">
+                        <span>図法</span>
+                        <select
+                          value={exportProjection}
+                          onChange={(event) =>
+                            setExportProjection(
+                              event.target.value as MapProjection,
+                            )
+                          }
+                        >
+                          {(
+                            Object.keys(PROJECTION_LABELS) as MapProjection[]
+                          ).map((item) => (
+                            <option key={item} value={item}>
+                              {PROJECTION_LABELS[item]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  {(exportFormat === 'png16' ||
+                    exportFormat === 'png16-reimport' ||
+                    exportFormat === 'raw-int16' ||
+                    exportFormat === 'raw-float32' ||
+                    exportFormat === 'color-png' ||
+                    exportFormat === 'color-jpeg') && (
+                    <div className="map-center-fields">
+                      <label className="compact-field">
+                        <span>幅 px</span>
+                        <input
+                          type="number"
+                          min={64}
+                          max={16384}
+                          step={64}
+                          value={exportWidth}
+                          onChange={(event) =>
+                            setExportWidth(Number(event.target.value))
+                          }
+                        />
+                      </label>
+                      <label className="compact-field">
+                        <span>高さ px</span>
+                        <input
+                          type="number"
+                          min={32}
+                          max={8192}
+                          step={64}
+                          value={exportHeight}
+                          onChange={(event) =>
+                            setExportHeight(Number(event.target.value))
+                          }
+                        />
+                      </label>
+                    </div>
+                  )}
+                  {(exportFormat === 'png16' ||
+                    exportFormat === 'png16-reimport') && (
+                    <div className="map-center-fields">
+                      <label className="compact-field">
+                        <span>標高下限 m</span>
+                        <input
+                          type="number"
+                          step={500}
+                          value={exportElevationMin}
+                          onChange={(event) =>
+                            setExportElevationMin(Number(event.target.value))
+                          }
+                        />
+                      </label>
+                      <label className="compact-field">
+                        <span>標高上限 m</span>
+                        <input
+                          type="number"
+                          step={500}
+                          value={exportElevationMax}
+                          onChange={(event) =>
+                            setExportElevationMax(Number(event.target.value))
+                          }
+                        />
+                      </label>
+                    </div>
+                  )}
+                  <div className="history-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={world === null || exportProgress !== null}
+                      onClick={handleExport}
+                    >
+                      現在の再生位置を書き出し
+                    </button>
+                    {exportProgress !== null && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={handleCancelExport}
+                      >
+                        中止
+                      </button>
+                    )}
+                  </div>
+                  {exportProgress !== null && (
+                    <div className="export-progress" role="status">
+                      <progress value={exportProgress.fraction} max={1} />
+                      <span>{exportProgress.message}</span>
+                    </div>
+                  )}
+                  <p className="field-note">
+                    フレームにない厚さ・年齢などは、チェックポイントから
+                    再計算して書き出します。書き出し中も再生・表示操作ができます。
+                  </p>
+                </section>
+              </>
             )}
           </div>
-          {exportProgress !== null && (
-            <div className="export-progress" role="status">
-              <progress value={exportProgress.fraction} max={1} />
-              <span>{exportProgress.message}</span>
-            </div>
-          )}
-          <p className="field-note">
-            フレームにない厚さ・年齢などは、チェックポイントから
-            再計算して書き出します。書き出し中も再生・表示操作ができます。
-          </p>
-        </section>
+        </aside>
+      )}
 
-        <section className="display-section" aria-label="表示設定">
-          <h2>表示レイヤー</h2>
-          <label className="compact-field">
-            <span>基本レイヤー</span>
-            <select
-              value={layer}
-              onChange={(event) => setLayer(event.target.value as DisplayLayer)}
-            >
-              {FRAME_LAYERS.map((item) => (
-                <option key={item} value={item}>
-                  {LAYER_LABELS[item]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <p className="field-note">
-            フレームに保存される標高・プレート・地殻・境界のみ表示します（地殻厚さ・年齢・火山体・堆積物は保存されません）。
-          </p>
-          {viewMode === '2d' && (
-            <>
-              <label className="compact-field">
-                <span>図法</span>
-                <select
-                  value={projection}
-                  onChange={(event) =>
-                    setProjection(event.target.value as MapProjection)
-                  }
-                >
-                  {(Object.keys(PROJECTION_LABELS) as MapProjection[]).map(
-                    (item) => (
-                      <option key={item} value={item}>
-                        {PROJECTION_LABELS[item]}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-              <div className="map-center-fields">
-                <label className="compact-field">
-                  <span>中心緯度 °</span>
-                  <input
-                    type="number"
-                    min="-90"
-                    max="90"
-                    value={centerLatitude}
-                    onChange={(event) =>
-                      setCenterLatitude(
-                        Math.max(-90, Math.min(90, Number(event.target.value))),
-                      )
-                    }
-                  />
-                </label>
-                <label className="compact-field">
-                  <span>中心経度 °</span>
-                  <input
-                    type="number"
-                    value={centerLongitude}
-                    onChange={(event) =>
-                      setCenterLongitude(Number(event.target.value))
-                    }
-                  />
-                </label>
-              </div>
-              <p className="field-note">地図をドラッグしてパンできます。</p>
-            </>
-          )}
-          {viewMode === '3d' && (
-            <Slider
-              label="標高の誇張率"
-              min={PARAMETER_RANGES.elevationExaggeration.min}
-              max={PARAMETER_RANGES.elevationExaggeration.max}
-              step={1}
-              value={exaggeration}
-              unit="×"
-              onChange={setExaggeration}
-            />
-          )}
-          <div className="overlay-options">
-            <strong>オーバーレイ</strong>
-            <label>
-              <input
-                type="checkbox"
-                checked={overlays.boundaries}
-                onChange={(event) =>
-                  updateOverlay('boundaries', event.target.checked)
-                }
-              />
-              プレート境界線
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={overlays.velocity}
-                onChange={(event) =>
-                  updateOverlay('velocity', event.target.checked)
-                }
-              />
-              速度矢印
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={overlays.forces}
-                onChange={(event) =>
-                  updateOverlay('forces', event.target.checked)
-                }
-              />
-              力の矢印
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={overlays.hotspots}
-                onChange={(event) =>
-                  updateOverlay('hotspots', event.target.checked)
-                }
-              />
-              ホットスポット
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={overlays.graticule}
-                onChange={(event) =>
-                  updateOverlay('graticule', event.target.checked)
-                }
-              />
-              経緯線
-            </label>
-          </div>
-        </section>
+      {error !== null && (
+        <div className="error-message error-toast" role="alert">
+          生成・表示エラー: {error}
+        </div>
+      )}
 
-        {error !== null && (
-          <div className="error-message" role="alert">
-            生成・表示エラー: {error}
-          </div>
-        )}
-      </aside>
-
-      <PlaybackBar
-        disabled={world === null || isGenerating}
-        positionMyr={playbackPositionMyr}
-        computedTimeMyr={computedTimeMyr}
-        durationMyr={world?.durationMyr ?? durationMyr}
-        isPlaying={isPlaying}
-        direction={direction}
-        speed={speed}
-        loop={loop}
-        waitingForCompute={waitingForCompute}
-        computeStatus={computeStatus}
-        completedSteps={completedSteps}
-        totalSteps={world?.totalSteps ?? 0}
-        frameIntervalSteps={frameIntervalSteps}
-        frameBytes={frameBytes}
-        frameBudgetBytes={frameBudgetRef.current}
-        checkpointIntervalSteps={checkpointIntervalSteps}
-        checkpointCount={checkpointCount}
-        checkpointBytes={checkpointBytes}
-        checkpointBudgetBytes={PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes}
-        onPlayPause={handlePlayPause}
-        onDirectionChange={handleDirectionChange}
-        onSpeedChange={handleSpeedChange}
-        onLoopChange={handleLoopChange}
-        onSeek={seekTo}
-        onFrameStep={handleFrameStep}
-        onStepStep={handleStepStep}
-        onComputeStart={startCompute}
-        onComputePause={() =>
-          sendCommand({ type: 'pause', requestId: requestIdRef.current })
-        }
-        onComputeCancel={() =>
-          sendCommand({ type: 'cancel', requestId: requestIdRef.current })
-        }
-        events={events}
-        onEventJump={handleEventJump}
-        seekProgress={seekProgress}
-        onCancelSeek={() =>
-          sendCommand({
-            type: 'cancelSeek',
-            requestId: requestIdRef.current,
-          })
-        }
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".tectosim.json,.json,.tectohist"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          if (file) handleOpenFile(file);
+        }}
+      />
+      <input
+        ref={importFileRef}
+        type="file"
+        accept=".png,.jpg,.jpeg,.raw,image/png,image/jpeg"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          if (file) handleImportImage(file);
+        }}
       />
 
-      <div className="status-bar" role="status" aria-live="polite">
-        <span>
-          {world
-            ? `seed ${world.seed} · n=${world.grid.n} · 再生 ${playbackPositionMyr.toFixed(1)} Myr · 計算済み ${computedTimeMyr.toFixed(0)} Myr`
-            : '準備中'}
-        </span>
-        <span>{fps === null ? '--' : fps} FPS</span>
-      </div>
+      {paintTool !== 'select' &&
+        (allHidden || panelTab !== editPanelTabForTool(paintTool)) && (
+          <div className="painting-badge" role="status">
+            <span>手描き中：{PAINT_TOOL_LABELS[paintTool]}</span>
+            <button type="button" onClick={() => setPaintTool('select')}>
+              × 終了
+            </button>
+          </div>
+        )}
 
-      {activeCell !== null && (
+      {!allHidden && !bottomHidden && (
+        <PlaybackBar
+          disabled={world === null || isGenerating}
+          positionMyr={playbackPositionMyr}
+          computedTimeMyr={computedTimeMyr}
+          durationMyr={world?.durationMyr ?? durationMyr}
+          isPlaying={isPlaying}
+          direction={direction}
+          speed={speed}
+          loop={loop}
+          waitingForCompute={waitingForCompute}
+          computeStatus={computeStatus}
+          completedSteps={completedSteps}
+          totalSteps={world?.totalSteps ?? 0}
+          frameIntervalSteps={frameIntervalSteps}
+          frameBytes={frameBytes}
+          frameBudgetBytes={frameBudgetRef.current}
+          checkpointIntervalSteps={checkpointIntervalSteps}
+          checkpointCount={checkpointCount}
+          checkpointBytes={checkpointBytes}
+          checkpointBudgetBytes={PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes}
+          onPlayPause={handlePlayPause}
+          onDirectionChange={handleDirectionChange}
+          onSpeedChange={handleSpeedChange}
+          onLoopChange={handleLoopChange}
+          onSeek={seekTo}
+          onFrameStep={handleFrameStep}
+          onStepStep={handleStepStep}
+          onComputeStart={startCompute}
+          onComputePause={() =>
+            sendCommand({ type: 'pause', requestId: requestIdRef.current })
+          }
+          onComputeCancel={() =>
+            sendCommand({ type: 'cancel', requestId: requestIdRef.current })
+          }
+          events={events}
+          onEventJump={handleEventJump}
+          seekProgress={seekProgress}
+          onCancelSeek={() =>
+            sendCommand({
+              type: 'cancelSeek',
+              requestId: requestIdRef.current,
+            })
+          }
+          expanded={bottomExpanded}
+          onToggleExpanded={() => setBottomExpanded((value) => !value)}
+          onHide={() => setBottomHidden(true)}
+          recomputeProgress={recomputeProgress}
+          onCancelRecompute={handleCancelRecompute}
+        />
+      )}
+
+      {(allHidden || bottomHidden) && (
+        <div className="bottom-minimal" aria-label="再生（最小表示）">
+          <button
+            type="button"
+            className="playback-play minimal-play"
+            disabled={world === null || isGenerating}
+            aria-label={isPlaying ? '一時停止' : '再生'}
+            onClick={handlePlayPause}
+          >
+            {isPlaying ? '❙❙' : '▶'}
+          </button>
+          <span className="minimal-time">
+            {Math.round(playbackPositionMyr)} Myr
+          </span>
+          <button
+            type="button"
+            className="secondary-button"
+            aria-label="下部バーを表示 (B)"
+            onClick={() => {
+              setBottomHidden(false);
+              setAllHidden(false);
+            }}
+          >
+            ∧ B
+          </button>
+        </div>
+      )}
+
+      {!allHidden && activeCell !== null && (
         <aside className="cell-info" aria-label="選択セルの情報">
           <button
             type="button"
@@ -5315,15 +5764,17 @@ export default function App() {
         </aside>
       )}
 
-      <aside className="legend" aria-label={`${LAYER_LABELS[layer]}の凡例`}>
-        <strong>{LAYER_LABELS[layer]}</strong>
-        {getLegend(layer).map((entry) => (
-          <span className="legend-entry" key={entry.label}>
-            <i style={{ backgroundColor: entry.color }} />
-            {entry.label}
-          </span>
-        ))}
-      </aside>
+      {!allHidden && (
+        <aside className="legend" aria-label={`${LAYER_LABELS[layer]}の凡例`}>
+          <strong>凡例 · {LAYER_LABELS[layer]}</strong>
+          {getLegend(layer).map((entry) => (
+            <span className="legend-entry" key={entry.label}>
+              <i style={{ backgroundColor: entry.color }} />
+              {entry.label}
+            </span>
+          ))}
+        </aside>
+      )}
     </main>
   );
 }

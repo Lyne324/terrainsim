@@ -827,3 +827,438 @@ p {
   margin: 4px 0 0;
   padding-left: 18px;
 }
+
+/* UI layout: top bar, left vertical tabs + one panel,
+   one-row bottom bar, hide/show states. Dark scrollbars. */
+:root {
+  color-scheme: dark;
+  scrollbar-color: #3d5566 #101820;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3d5566 #101820;
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track {
+  background: #101820;
+}
+*::-webkit-scrollbar-thumb {
+  background: #3d5566;
+  border-radius: 5px;
+  border: 2px solid #101820;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #69c5b4;
+}
+
+.secondary-button {
+  min-height: 2rem;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid #49606e;
+  border-radius: 0.45rem;
+  color: #d3e2e8;
+  background: #263843;
+  cursor: pointer;
+}
+.secondary-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.secondary-button.selected,
+.playback-bar button.selected {
+  border-color: #69c5b4;
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 700;
+}
+
+.top-bar {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  height: 3.2rem;
+  padding: 0 0.85rem;
+  border-bottom: 1px solid #ffffff1f;
+  background: #101820f2;
+  backdrop-filter: blur(0.75rem);
+}
+.top-bar-title {
+  display: flex;
+  align-items: baseline;
+  gap: 0.9rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.top-bar-title strong {
+  font-size: 1rem;
+}
+.top-bar-status {
+  color: #91a4b0;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.top-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.top-bar .view-switch {
+  display: flex;
+  padding: 0;
+  background: transparent;
+}
+.top-bar .view-switch button {
+  min-height: 2rem;
+  padding: 0.3rem 0.8rem;
+  border: 1px solid #49606e;
+  border-radius: 0.45rem;
+  color: #d3e2e8;
+  background: #263843;
+}
+.top-bar .view-switch button.selected {
+  border-color: #69c5b4;
+  color: #101820;
+  background: #69c5b4;
+}
+
+.restore-panels-button {
+  position: absolute;
+  z-index: 3;
+  top: 0.85rem;
+  left: 0.85rem;
+  min-height: 2.4rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid #49606e;
+  border-radius: 0.55rem;
+  color: #e8edf2;
+  background: #263843e8;
+  cursor: pointer;
+}
+
+.panel-tabs {
+  position: absolute;
+  z-index: 2;
+  top: 3.9rem;
+  left: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  width: 3.4rem;
+}
+.panel-tabs button {
+  min-height: 2.6rem;
+  padding: 0.35rem 0.15rem;
+  border: 1px solid #49606e;
+  border-radius: 0.55rem;
+  color: #d3e2e8;
+  background: #1b2a34e8;
+  font-size: 0.8rem;
+  line-height: 1.25;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.panel-tabs button.selected {
+  border-color: #69c5b4;
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 700;
+}
+
+.control-panel {
+  top: 3.9rem;
+  bottom: 5.4rem;
+  left: 4.4rem;
+  width: min(300px, calc(100vw - 5.2rem));
+  padding: 0;
+  overflow: hidden;
+  gap: 0;
+}
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.85rem 1rem 0.6rem;
+}
+.panel-header h1 {
+  font-size: 1.05rem;
+}
+.panel-close {
+  flex: 0 0 auto;
+}
+.panel-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 0 1rem 1rem;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+}
+.panel-scroll h3 {
+  margin: 0.35rem 0 0;
+  color: #91a4b0;
+  font-size: 0.78rem;
+}
+.panel-fixed-action {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  width: 100%;
+  box-shadow: 0 -0.4rem 0.8rem #101820;
+}
+
+.tool-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.tool-buttons button {
+  min-height: 2.1rem;
+  padding: 0.3rem 0.75rem;
+  border: 1px solid #49606e;
+  border-radius: 0.45rem;
+  color: #d3e2e8;
+  background: #263843;
+  cursor: pointer;
+}
+.tool-buttons button.selected {
+  border-color: #69c5b4;
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 700;
+}
+
+.import-details summary {
+  color: #b6c3ce;
+  font-size: 0.8rem;
+  cursor: pointer;
+  padding: 0.3rem 0;
+}
+.import-details[open] {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.painting-badge {
+  position: absolute;
+  z-index: 3;
+  top: 3.9rem;
+  right: 0.85rem;
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.65rem 0.95rem;
+  border-radius: 0.55rem;
+  color: #101820;
+  background: #69c5b4;
+  font-size: 0.85rem;
+  font-weight: 650;
+  box-shadow: 0 0.5rem 2rem #0005;
+}
+.globe-app:not(:has(.top-bar)) .painting-badge {
+  top: 0.85rem;
+}
+.painting-badge button {
+  border: 0;
+  color: #101820;
+  background: transparent;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
+.error-toast {
+  position: absolute;
+  z-index: 4;
+  top: 3.9rem;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(36rem, calc(100vw - 2rem));
+}
+
+.legend {
+  top: 3.9rem;
+  right: 0.85rem;
+  bottom: auto;
+}
+.globe-app:has(.painting-badge) .legend {
+  top: 7.2rem;
+}
+.cell-info {
+  top: auto;
+  right: 0.85rem;
+  bottom: 5.4rem;
+}
+
+.playback-bar {
+  left: 4.4rem;
+  right: 0.85rem;
+  bottom: 0.85rem;
+}
+.globe-app:has(.control-panel) .playback-bar {
+  left: calc(4.4rem + min(300px, calc(100vw - 5.2rem)) + 0.6rem);
+}
+.playback-main-row {
+  flex-wrap: nowrap;
+}
+.playback-main-row > button,
+.playback-main-row > select,
+.playback-main-row > .playback-time {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.playback-slider-wrap {
+  position: relative;
+  flex: 1 1 10rem;
+  min-width: 6rem;
+  display: flex;
+  align-items: center;
+}
+.playback-slider-wrap .playback-slider {
+  width: 100%;
+}
+.playback-slider-wrap .playback-events {
+  position: absolute;
+  right: 0.4rem;
+  bottom: calc(100% - 0.15rem);
+  left: 0.4rem;
+  height: 0.7rem;
+  margin: 0;
+}
+.playback-speed-menu {
+  min-height: 1.9rem;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid #49606e;
+  border-radius: 0.38rem;
+  color: #e8edf2;
+  background: #1b2a34;
+}
+.playback-progress-row {
+  flex-wrap: wrap;
+}
+.playback-time {
+  margin-left: 0;
+}
+
+.bottom-minimal {
+  position: absolute;
+  z-index: 3;
+  bottom: 0.85rem;
+  left: 0.85rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.bottom-minimal .minimal-play {
+  min-width: 2.6rem;
+  min-height: 2.6rem;
+  border: 0;
+  border-radius: 0.55rem;
+  color: #101820;
+  background: #69c5b4;
+  font-weight: 750;
+  cursor: pointer;
+}
+.bottom-minimal .minimal-play:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.minimal-time {
+  padding: 0.55rem 0.9rem;
+  border: 1px solid #49606e;
+  border-radius: 0.55rem;
+  color: #e8edf2;
+  background: #263843e8;
+  font-variant-numeric: tabular-nums;
+}
+.bottom-minimal .secondary-button {
+  min-height: 2.6rem;
+  border-radius: 0.55rem;
+  background: #263843e8;
+}
+
+@media (max-width: 900px) {
+  .top-bar-status {
+    display: none;
+  }
+  .control-panel {
+    bottom: 6.5rem;
+  }
+  .playback-bar,
+  .globe-app:has(.control-panel) .playback-bar {
+    left: 0.45rem;
+    right: 0.45rem;
+    bottom: 0.45rem;
+  }
+  .playback-main-row {
+    flex-wrap: wrap;
+  }
+  .legend {
+    top: 3.7rem;
+    bottom: auto;
+  }
+  .cell-info {
+    bottom: 8rem;
+  }
+}
+
+/* Panel polish: generate action pinned to panel bottom,
+   form controls fit the 300px panel, plate table scrolls
+   sideways instead of wrapping headers vertically. */
+.panel-scroll .generation-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  flex: 1;
+}
+.panel-fixed-action {
+  margin-top: auto;
+}
+.seed-input-row > select,
+.seed-input-row > input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.compact-field input[type='text'],
+.panel-scroll > section select {
+  min-height: 2rem;
+  padding: 0.32rem 0.5rem;
+  border: 1px solid #49606e;
+  border-radius: 0.38rem;
+  color: #e8edf2;
+  background: #1b2a34;
+}
+.compact-field input[type='text'] {
+  width: 100%;
+}
+.plate-table {
+  display: block;
+  overflow-x: auto;
+  font-size: 0.7rem;
+}
+.plate-table th,
+.plate-table td {
+  white-space: nowrap;
+}
+.preset-field {
+  grid-template-columns: 1fr;
+}
+.plate-table {
+  font-size: 0.62rem;
+}
+.plate-table th,
+.plate-table td {
+  padding: 2px 1px;
+}
