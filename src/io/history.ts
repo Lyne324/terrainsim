@@ -237,6 +237,7 @@ export function recordToSnapshot(value: unknown): HistorySnapshot {
     seaLevelM: record.seaLevelM,
     crustMode: record.crustMode,
     manualCrustLayer: record.manualCrustLayer,
+    manualInitial: record.manualInitial,
     completedSteps: record.completedSteps,
     positionMyr: record.positionMyr,
     editLog: record.editLog,

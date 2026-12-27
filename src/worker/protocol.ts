@@ -31,7 +31,10 @@
 // switch / IndexedDB restore): checkpoint series, edit log
 // and the state recomputed to the history tip.
 
-import type { InitialGenerationConfig } from '../core/init/types.ts';
+import type {
+  InitialGenerationConfig,
+  ManualInitialSpec,
+} from '../core/init/types.ts';
 import type { CrustEditPayload } from '../core/sim/edit.ts';
 
 export type {
@@ -50,6 +53,8 @@ export type {
  * generation parameters only supply plates/motion. In
  * 'auto' mode layers are a snapshot and are not applied.
  */
+export type { ManualInitialSpec };
+
 export interface ManualCrustLayer {
   /** Absolute elevation per cell, m. */
   elevationM?: Int16Array;
@@ -218,6 +223,8 @@ export type WorkerCommand =
       seaLevelM?: number;
       /** Manual initial crust (project layers, mode manual). */
       manualCrustLayer?: ManualCrustLayer;
+      /** Manual plate shape / locks (M7-C2). */
+      manualInitial?: ManualInitialSpec;
     }
   | { type: 'run'; requestId: number }
   | { type: 'pause'; requestId: number }
@@ -232,6 +239,18 @@ export type WorkerCommand =
        * invalidated. Defaults to the computation tip.
        */
       step?: number;
+    }
+  | {
+      /**
+       * One hand-drawn stroke (M7-C2 item 4): all stamps
+       * of a stroke at a past step append to the edit log
+       * together and trigger exactly one recompute.
+       * Progress/cancel semantics match a single edit.
+       */
+      type: 'editBatch';
+      requestId: number;
+      step: number;
+      edits: WorkerEdit[];
     }
   | { type: 'undoEdit'; requestId: number }
   | { type: 'redoEdit'; requestId: number }
@@ -284,6 +303,7 @@ export type WorkerCommand =
         radiusKm?: number;
         seaLevelM?: number;
         manualCrustLayer?: ManualCrustLayer;
+        manualInitial?: ManualInitialSpec;
       };
     };
 

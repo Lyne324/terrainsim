@@ -907,6 +907,44 @@ export const EXPORT_DEFAULTS = {
   chunkCells: 8192,
 } as const;
 
+// Presets (spec 8.5, M7 stage C2). All preset numbers live
+// in this one table; the UI applies a preset by copying
+// these values into the generation form, and the project
+// file then stores the resulting parameters (a preset is
+// not a separate runtime mode). The spec names the four
+// presets but gives no numbers, so the values are anchored
+// to INITIAL_GENERATION_DEFAULTS: "earth" is exactly the
+// defaults, and the others move one theme at a time within
+// PARAMETER_RANGES.
+export const PRESET_DEFAULTS = {
+  earth: {
+    label: '地球風',
+    crust: { landFraction: 0.3, continentCount: 5, sizeVariation: 0.5, coastRoughness: 0.5 },
+    plates: { plateCountMin: 8, plateCountMax: 14, sizeVariation: 0.8, minFraction: 0.005, maxFraction: 0.25, continentIntegrity: 0.8 },
+    motion: { minSpeedCmYr: 1, maxSpeedCmYr: 10 },
+  },
+  manySmallContinents: {
+    label: '小大陸が多数',
+    crust: { landFraction: 0.3, continentCount: 10, sizeVariation: 0.3, coastRoughness: 0.6 },
+    plates: { plateCountMin: 12, plateCountMax: 18, sizeVariation: 0.6, minFraction: 0.005, maxFraction: 0.18, continentIntegrity: 0.9 },
+    motion: { minSpeedCmYr: 1, maxSpeedCmYr: 8 },
+  },
+  supercontinent: {
+    label: '超大陸',
+    crust: { landFraction: 0.35, continentCount: 1, sizeVariation: 0.2, coastRoughness: 0.4 },
+    plates: { plateCountMin: 6, plateCountMax: 9, sizeVariation: 1.0, minFraction: 0.01, maxFraction: 0.4, continentIntegrity: 0.2 },
+    motion: { minSpeedCmYr: 1, maxSpeedCmYr: 6 },
+  },
+  oceanPlanet: {
+    label: '海が広い惑星',
+    crust: { landFraction: 0.12, continentCount: 4, sizeVariation: 0.7, coastRoughness: 0.5 },
+    plates: { plateCountMin: 10, plateCountMax: 16, sizeVariation: 0.9, minFraction: 0.005, maxFraction: 0.3, continentIntegrity: 0.8 },
+    motion: { minSpeedCmYr: 2, maxSpeedCmYr: 10 },
+  },
+} as const;
+
+export type PresetId = keyof typeof PRESET_DEFAULTS;
+
 export const DEFAULTS = {
   planet: PLANET_DEFAULTS,
   simulation: SIMULATION_DEFAULTS,

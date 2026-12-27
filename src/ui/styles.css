@@ -799,3 +799,31 @@ p {
 .export-progress progress {
   flex: 1;
 }
+
+/* M7 stage C2: plate table and pre-run validation. */
+.plate-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+.plate-table th,
+.plate-table td {
+  padding: 2px 4px;
+  text-align: right;
+  border-bottom: 1px solid rgba(128, 140, 160, 0.25);
+}
+.plate-table th:first-child,
+.plate-table td:first-child {
+  text-align: left;
+}
+.validation-warnings {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(220, 160, 60, 0.6);
+  border-radius: 6px;
+  font-size: 0.82rem;
+}
+.validation-warnings ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}

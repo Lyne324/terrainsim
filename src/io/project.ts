@@ -35,7 +35,10 @@ import {
   validateProject,
   type ValidationIssue,
 } from '../config/validate.ts';
-import type { InitialGenerationConfig } from '../core/init/types.ts';
+import type {
+  InitialGenerationConfig,
+  ManualInitialSpec,
+} from '../core/init/types.ts';
 import type {
   EditLogEntry,
   ManualCrustLayer,
@@ -77,6 +80,12 @@ export interface ProjectRuntime {
    * Crust edits in the edit log apply on top either way.
    */
   manualCrustLayer?: ManualCrustLayer;
+  /**
+   * Manual plate shape / locks / crust lock region
+   * (spec 4.5/4.7, M7-C2), decoded from layers + locks.
+   * Manual motion entries ride in initialConfig params.
+   */
+  manualInitial?: ManualInitialSpec;
   positionMyr: number;
   completedSteps: number;
   view: JsonRecord;
@@ -109,6 +118,14 @@ export interface BuildProjectInput {
   layers?: Record<string, LayerData>;
   /** Initial crust mode; defaults to the preserved mode. */
   crustMode?: 'auto' | 'manual';
+  /**
+   * Manual initial spec (M7-C2): locks are written to
+   * initial.*.locks and its typed arrays encoded into
+   * layers (initialPlateId / lockedPlateId /
+   * crustLockMask / crustLockElevationM), merged over
+   * `layers`. Modes derive from its presence.
+   */
+  manualInitial?: ManualInitialSpec;
   /**
    * Previously loaded project whose unknown fields (and
    * layers, when `layers` is not given) are preserved.
@@ -191,8 +208,21 @@ export function buildProject(input: BuildProjectInput): ProjectFile {
         ...(isRecord(base.initial) && isRecord(base.initial.plates)
           ? base.initial.plates
           : {}),
+        ...(input.manualInitial?.shapeLockedPlateIds !== undefined
+          ? {
+              locks: {
+                shapeLockedPlateIds: [
+                  ...input.manualInitial.shapeLockedPlateIds,
+                ],
+              },
+            }
+          : {}),
         mode:
-          isRecord(base.initial) &&
+          input.manualInitial?.plateId !== undefined ||
+          input.manualInitial?.lockedPlateId !== undefined ||
+          (input.initialConfig.initial.plates.manualSeeds?.length ?? 0) > 0
+            ? 'manual'
+            : isRecord(base.initial) &&
           isRecord(base.initial.plates) &&
           base.initial.plates.mode === 'manual'
             ? 'manual'
@@ -203,8 +233,19 @@ export function buildProject(input: BuildProjectInput): ProjectFile {
         ...(isRecord(base.initial) && isRecord(base.initial.motion)
           ? base.initial.motion
           : {}),
+        ...(input.manualInitial?.velocityLockedPlateIds !== undefined
+          ? {
+              locks: {
+                velocityLockedPlateIds: [
+                  ...input.manualInitial.velocityLockedPlateIds,
+                ],
+              },
+            }
+          : {}),
         mode:
-          isRecord(base.initial) &&
+          (input.initialConfig.initial.motion.manualMotion?.length ?? 0) > 0
+            ? 'manual'
+            : isRecord(base.initial) &&
           isRecord(base.initial.motion) &&
           base.initial.motion.mode === 'manual'
             ? 'manual'
@@ -247,6 +288,22 @@ export function buildProject(input: BuildProjectInput): ProjectFile {
     layers: {
       ...(isRecord(base.layers) ? base.layers : {}),
       ...(input.layers ?? {}),
+      ...(input.manualInitial?.plateId !== undefined
+        ? { initialPlateId: encodeLayer(input.manualInitial.plateId) }
+        : {}),
+      ...(input.manualInitial?.lockedPlateId !== undefined
+        ? { lockedPlateId: encodeLayer(input.manualInitial.lockedPlateId) }
+        : {}),
+      ...(input.manualInitial?.crustLockMask !== undefined
+        ? { crustLockMask: encodeLayer(input.manualInitial.crustLockMask) }
+        : {}),
+      ...(input.manualInitial?.crustLockElevationM !== undefined
+        ? {
+            crustLockElevationM: encodeLayer(
+              input.manualInitial.crustLockElevationM,
+            ),
+          }
+        : {}),
     },
     view: { ...(isRecord(base.view) ? base.view : {}), ...input.view },
   };
@@ -388,6 +445,118 @@ function editFromRecord(record: JsonRecord): WorkerEdit | null {
   return { kind: 'unknown', raw: structuredClone(record) };
 }
 
+function idListFromLocks(
+  initial: JsonRecord,
+  layer: string,
+  key: string,
+): number[] | undefined {
+  const entry = initial[layer];
+  if (!isRecord(entry) || !isRecord(entry.locks)) return undefined;
+  const value = entry.locks[key];
+  if (!Array.isArray(value)) return undefined;
+  return value.filter(
+    (id): id is number =>
+      typeof id === 'number' && Number.isInteger(id) && id >= 0,
+  );
+}
+
+/**
+ * Decodes the M7-C2 manual initial spec: the plate ID
+ * layer applies only in manual plates mode (in auto mode
+ * initialPlateId is a preserved snapshot, mirroring the
+ * crust policy); lock layers/ids apply whenever present.
+ * Unusable layers warn and are preserved, never applied.
+ */
+function manualInitialFromProject(
+  record: JsonRecord,
+  initial: JsonRecord,
+  subdivision: number,
+  warnings: ValidationIssue[],
+): ManualInitialSpec | undefined {
+  const cellCount = 10 * 4 ** subdivision + 2;
+  const layers = isRecord(record.layers) ? record.layers : {};
+  const decode = <T extends LayerArray>(
+    name: string,
+    type: LayerData['type'],
+  ): T | undefined => {
+    const layer = layers[name];
+    if (!isRecord(layer)) return undefined;
+    if (layer.type !== type || layer.length !== cellCount) {
+      warnings.push({
+        path: `$.layers.${name}`,
+        message: `Expected a ${type} layer of length ${cellCount}; preserved but not applied`,
+      });
+      return undefined;
+    }
+    try {
+      return decodeLayer(layer as unknown as LayerData) as T;
+    } catch (caught) {
+      warnings.push({
+        path: `$.layers.${name}`,
+        message: `レイヤーを読めません: ${caught instanceof Error ? caught.message : String(caught)}`,
+      });
+      return undefined;
+    }
+  };
+  const platesMode =
+    isRecord(initial.plates) && initial.plates.mode === 'manual'
+      ? 'manual'
+      : 'auto';
+  const spec: ManualInitialSpec = {};
+  if (platesMode === 'manual') {
+    spec.plateId = decode<Uint16Array>('initialPlateId', 'uint16');
+    spec.lockedPlateId = decode<Uint16Array>('lockedPlateId', 'uint16');
+    if (spec.plateId !== undefined) delete spec.lockedPlateId;
+    const params = isRecord(initial.plates)
+      ? (initial.plates.params as JsonRecord | undefined)
+      : undefined;
+    const hasSeeds =
+      Array.isArray(params?.manualSeeds) && params.manualSeeds.length > 0;
+    if (
+      spec.plateId === undefined &&
+      spec.lockedPlateId === undefined &&
+      !hasSeeds
+    ) {
+      warnings.push({
+        path: '$.initial.plates.mode',
+        message:
+          'Manual plates mode but no usable initialPlateId/lockedPlateId layer or manualSeeds; auto parameters are used and the layers are preserved',
+      });
+    }
+  }
+  spec.shapeLockedPlateIds = idListFromLocks(
+    initial,
+    'plates',
+    'shapeLockedPlateIds',
+  );
+  spec.velocityLockedPlateIds = idListFromLocks(
+    initial,
+    'motion',
+    'velocityLockedPlateIds',
+  );
+  spec.crustLockMask = decode<Uint8Array>('crustLockMask', 'uint8');
+  spec.crustLockElevationM = decode<Int16Array>(
+    'crustLockElevationM',
+    'int16',
+  );
+  if (
+    (spec.crustLockMask === undefined) !==
+    (spec.crustLockElevationM === undefined)
+  ) {
+    warnings.push({
+      path: '$.layers.crustLockMask',
+      message:
+        'Crust lock needs both crustLockMask and crustLockElevationM; preserved but not applied',
+    });
+    delete spec.crustLockMask;
+    delete spec.crustLockElevationM;
+  }
+  for (const key of Object.keys(spec) as (keyof ManualInitialSpec)[]) {
+    if (spec[key] === undefined) delete spec[key];
+  }
+  return Object.keys(spec).length > 0 ? spec : undefined;
+}
+
 /** Extracts runtime settings from a validated project. */
 export function projectToRuntime(
   project: ProjectFile,
@@ -453,6 +622,12 @@ export function projectToRuntime(
       });
     }
   }
+  const manualInitial = manualInitialFromProject(
+    record,
+    initial,
+    project.grid.subdivision,
+    warnings,
+  );
   return {
     name:
       typeof project.meta.name === 'string'
@@ -494,6 +669,7 @@ export function projectToRuntime(
     editLog,
     crustMode,
     manualCrustLayer,
+    manualInitial,
     positionMyr: playback.positionMyr as number,
     completedSteps: playback.completedSteps as number,
     view: isRecord(record.view) ? record.view : {},

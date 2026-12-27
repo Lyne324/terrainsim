@@ -18,7 +18,10 @@
 // history memory is the active frames plus the worker's
 // checkpoint series regardless of branch count.
 
-import type { InitialGenerationConfig } from '../core/init/types.ts';
+import type {
+  InitialGenerationConfig,
+  ManualInitialSpec,
+} from '../core/init/types.ts';
 import type {
   EditLogEntry,
   ManualCrustLayer,
@@ -59,6 +62,8 @@ export interface HistorySnapshot {
   /** Initial crust mode and manual layer (M7 stage B). */
   crustMode?: 'auto' | 'manual';
   manualCrustLayer?: ManualCrustLayer;
+  /** Manual plate shape / locks (M7-C2). */
+  manualInitial?: ManualInitialSpec;
   /** Step computation had reached when snapshotted. */
   completedSteps: number;
   positionMyr: number;
@@ -79,6 +84,23 @@ export function cloneHistorySnapshot(
     process: { ...snapshot.process },
     editLog: structuredClone(snapshot.editLog),
     events: structuredClone(snapshot.events),
+    manualInitial: snapshot.manualInitial
+      ? {
+          plateId: snapshot.manualInitial.plateId?.slice(),
+          lockedPlateId: snapshot.manualInitial.lockedPlateId?.slice(),
+          shapeLockedPlateIds:
+            snapshot.manualInitial.shapeLockedPlateIds === undefined
+              ? undefined
+              : [...snapshot.manualInitial.shapeLockedPlateIds],
+          velocityLockedPlateIds:
+            snapshot.manualInitial.velocityLockedPlateIds === undefined
+              ? undefined
+              : [...snapshot.manualInitial.velocityLockedPlateIds],
+          crustLockMask: snapshot.manualInitial.crustLockMask?.slice(),
+          crustLockElevationM:
+            snapshot.manualInitial.crustLockElevationM?.slice(),
+        }
+      : undefined,
     manualCrustLayer: snapshot.manualCrustLayer
       ? {
           elevationM: snapshot.manualCrustLayer.elevationM?.slice(),

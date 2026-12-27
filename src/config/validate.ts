@@ -323,18 +323,98 @@ function validateInitialLayer(
       message: `Unknown mode ${JSON.stringify(mode)}; using "auto"`,
     });
     entry.mode = 'auto';
-  } else if (mode === 'manual' && layer !== 'crust') {
-    // Manual plate shape / motion is M7 stage C. The data
-    // (including layers) is preserved; generation falls
-    // back to the auto params so the file still opens.
-    // Manual crust (stage B) is applied from layers.
-    warnings.push({
-      path: `${path}.mode`,
-      message:
-        'Manual initial state is not applied in this version; auto parameters are used and the manual data is preserved',
-    });
   }
+  // Manual crust (stage B) applies from layers; manual
+  // plate shape (ID layer / seed points) and manual motion
+  // (manualMotion entries) apply from stage C2. Locks for
+  // every layer are validated below.
   return ensureRecord(entry, 'params', `${path}.params`, warnings);
+}
+
+function validateIdList(
+  record: JsonRecord,
+  key: string,
+  path: string,
+  warnings: ValidationIssue[],
+): void {
+  const value = record[key];
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    warnings.push({ path, message: 'Expected an array; removing the field' });
+    delete record[key];
+    return;
+  }
+  const kept: number[] = [];
+  value.forEach((entry, index) => {
+    if (
+      typeof entry !== 'number' ||
+      !Number.isInteger(entry) ||
+      entry < 0 ||
+      entry > 100_000
+    ) {
+      warnings.push({
+        path: `${path}[${index}]`,
+        message: 'Expected a non-negative integer plate id; dropping it',
+      });
+      return;
+    }
+    if (!kept.includes(entry)) kept.push(entry);
+  });
+  record[key] = kept;
+}
+
+function validateLocks(
+  initial: JsonRecord,
+  layer: 'crust' | 'plates' | 'motion',
+  warnings: ValidationIssue[],
+): void {
+  const entry = initial[layer] as JsonRecord;
+  if (entry.locks === undefined) return;
+  const locks = ensureRecord(entry, 'locks', `$.initial.${layer}.locks`, warnings);
+  if (layer === 'plates') {
+    validateIdList(locks, 'shapeLockedPlateIds', '$.initial.plates.locks.shapeLockedPlateIds', warnings);
+  }
+  if (layer === 'motion') {
+    validateIdList(locks, 'velocityLockedPlateIds', '$.initial.motion.locks.velocityLockedPlateIds', warnings);
+  }
+}
+
+function validateManualMotion(
+  params: JsonRecord,
+  warnings: ValidationIssue[],
+): void {
+  const value = params.manualMotion;
+  if (value === undefined) return;
+  const path = '$.initial.motion.params.manualMotion';
+  if (!Array.isArray(value)) {
+    warnings.push({ path, message: 'Expected an array; removing the field' });
+    delete params.manualMotion;
+    return;
+  }
+  const kept: JsonRecord[] = [];
+  value.forEach((entry, index) => {
+    if (!isRecord(entry)) {
+      warnings.push({ path: `${path}[${index}]`, message: 'Expected an object; dropping the entry' });
+      return;
+    }
+    const copy = { ...entry };
+    numberField(copy, 'plateId', `${path}[${index}].plateId`, { min: 0, max: 100_000, fallback: 0, integer: true }, warnings);
+    const omega = copy.omega;
+    if (
+      !Array.isArray(omega) ||
+      omega.length !== 3 ||
+      !omega.every((c) => typeof c === 'number' && Number.isFinite(c))
+    ) {
+      warnings.push({ path: `${path}[${index}].omega`, message: 'Expected [x, y, z] finite numbers; dropping the entry' });
+      return;
+    }
+    if (copy.velocityLocked !== undefined && typeof copy.velocityLocked !== 'boolean') {
+      warnings.push({ path: `${path}[${index}].velocityLocked`, message: 'Expected a boolean; removing the field' });
+      delete copy.velocityLocked;
+    }
+    kept.push(copy);
+  });
+  params.manualMotion = kept;
 }
 
 function validateEditLog(
@@ -906,6 +986,8 @@ export function validateProject(input: unknown): ValidationResult {
     },
     warnings,
   );
+  validateLocks(initial, 'crust', warnings);
+  validateLocks(initial, 'plates', warnings);
   validateManualCenters(
     plateParams,
     'manualSeeds',
@@ -942,6 +1024,8 @@ export function validateProject(input: unknown): ValidationResult {
       message: 'minSpeedCmYr exceeded maxSpeedCmYr; the values were swapped',
     });
   }
+  validateLocks(initial, 'motion', warnings);
+  validateManualMotion(motionParams, warnings);
   if (initial.hotspots !== undefined && !Array.isArray(initial.hotspots)) {
     warnings.push({
       path: '$.initial.hotspots',
@@ -1162,4 +1246,121 @@ export function validateProject(input: unknown): ValidationResult {
   }
 
   return { project: project as unknown as ProjectFile, warnings, errors };
+}
+
+/**
+ * Pre-run validation (spec 8.4, M7-C2): contradictions in
+ * the generation form are reported before anything runs.
+ * Pure and UI-independent; returns human-readable warnings
+ * (empty = ready). Out-of-range single values are already
+ * clamped by the form sliders, so this checks relations
+ * between values and manual data.
+ */
+export interface GenerationSettingsCheck {
+  crust: {
+    landFraction: number;
+    continentCount: number;
+    sizeVariation: number;
+    coastRoughness: number;
+  };
+  plates: {
+    plateCountMin: number;
+    plateCountMax: number;
+    sizeVariation: number;
+    minFraction: number;
+    maxFraction: number;
+    continentIntegrity: number;
+    manualSeeds?: readonly { latDeg: number; lonDeg: number; weight: number }[];
+  };
+  motion: {
+    minSpeedCmYr: number;
+    maxSpeedCmYr: number;
+    manualMotion?: readonly {
+      plateId: number;
+      omega: readonly [number, number, number];
+    }[];
+  };
+  /** Plate count of the authoritative ID layer, if any. */
+  manualPlateCount?: number;
+  shapeLockedPlateIds?: readonly number[];
+  velocityLockedPlateIds?: readonly number[];
+  crustLockCellCount?: number;
+}
+
+export function validateGenerationSettings(
+  settings: GenerationSettingsCheck,
+): string[] {
+  const warnings: string[] = [];
+  const { crust, plates, motion } = settings;
+  if (plates.plateCountMin > plates.plateCountMax) {
+    warnings.push(
+      `プレート数の下限（${plates.plateCountMin}）が上限（${plates.plateCountMax}）を超えています`,
+    );
+  }
+  if (plates.minFraction > plates.maxFraction) {
+    warnings.push('プレート面積率の下限が上限を超えています');
+  }
+  if (plates.plateCountMax * plates.minFraction > 1) {
+    warnings.push(
+      'プレート数上限 × 面積率下限が100%を超えるため、全プレートに下限面積を配れません',
+    );
+  }
+  if (plates.plateCountMin * plates.maxFraction < 1) {
+    warnings.push(
+      'プレート数下限 × 面積率上限が100%未満のため、全球を覆えません',
+    );
+  }
+  if (motion.minSpeedCmYr > motion.maxSpeedCmYr) {
+    warnings.push('プレート速度の下限が上限を超えています');
+  }
+  if (crust.continentCount === 1 && crust.landFraction > 0.6) {
+    warnings.push('大陸1つで陸地率60%超は、ほぼ全球が陸地になります');
+  }
+  const seeds = plates.manualSeeds ?? [];
+  if (seeds.length > 0 && seeds.length < 2) {
+    warnings.push('シード点は2つ以上必要です');
+  }
+  for (let i = 0; i < seeds.length; i += 1) {
+    const seed = seeds[i]!;
+    if (!(seed.weight > 0) || !Number.isFinite(seed.weight)) {
+      warnings.push(`シード点${i + 1}の重みが正ではありません`);
+    }
+    for (let j = i + 1; j < seeds.length; j += 1) {
+      const other = seeds[j]!;
+      const dot =
+        Math.sin((seed.latDeg * Math.PI) / 180) *
+          Math.sin((other.latDeg * Math.PI) / 180) +
+        Math.cos((seed.latDeg * Math.PI) / 180) *
+          Math.cos((other.latDeg * Math.PI) / 180) *
+          Math.cos(((seed.lonDeg - other.lonDeg) * Math.PI) / 180);
+      if (dot > Math.cos((2 * Math.PI) / 180)) {
+        warnings.push(`シード点${i + 1}と${j + 1}が近すぎます（2°以内）`);
+      }
+    }
+  }
+  const plateCount = settings.manualPlateCount ?? plates.plateCountMax;
+  for (const entry of motion.manualMotion ?? []) {
+    if (entry.plateId < 0 || entry.plateId >= plateCount) {
+      warnings.push(
+        `手動運動のプレート${entry.plateId}が存在しません（プレート数 ${plateCount}）`,
+      );
+    }
+    if (!entry.omega.every((value) => Number.isFinite(value))) {
+      warnings.push(`プレート${entry.plateId}の角速度が有限ではありません`);
+    }
+  }
+  for (const id of settings.shapeLockedPlateIds ?? []) {
+    if (id < 0 || id >= plateCount) {
+      warnings.push(`形状ロックのプレート${id}が存在しません`);
+    }
+  }
+  for (const id of settings.velocityLockedPlateIds ?? []) {
+    if (id < 0 || id >= plateCount) {
+      warnings.push(`運動ロックのプレート${id}が存在しません`);
+    }
+  }
+  if (settings.crustLockCellCount !== undefined && settings.crustLockCellCount === 0) {
+    warnings.push('地殻ロック領域が空です');
+  }
+  return warnings;
 }

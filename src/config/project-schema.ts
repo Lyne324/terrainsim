@@ -150,6 +150,10 @@ export const PROJECT_JSON_SCHEMA = {
         motion: initialLayer({
           minSpeedCmYr: numberIn(1, 10),
           maxSpeedCmYr: numberIn(1, 10),
+          // M7-C2 manual motion entries {plateId, omega,
+          // velocityLocked}; locks ride in initial.*.locks
+          // and ID/lock layers in layers (uint16/uint8/int16).
+          manualMotion: { type: 'array' },
         }),
         hotspots: { type: 'array' },
       },

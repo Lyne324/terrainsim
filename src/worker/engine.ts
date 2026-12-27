@@ -91,6 +91,7 @@ import type {
   ExportPlateInfo,
   ExportSnapshot,
   ManualCrustLayer,
+  ManualInitialSpec,
   SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
@@ -112,6 +113,27 @@ interface EngineInitParams {
   radiusKm?: number;
   seaLevelM?: number;
   manualCrustLayer?: ManualCrustLayer;
+  manualInitial?: ManualInitialSpec;
+}
+
+function cloneManualInitial(
+  spec: ManualInitialSpec | undefined,
+): ManualInitialSpec | undefined {
+  if (spec === undefined) return undefined;
+  return {
+    plateId: spec.plateId?.slice(),
+    lockedPlateId: spec.lockedPlateId?.slice(),
+    shapeLockedPlateIds:
+      spec.shapeLockedPlateIds === undefined
+        ? undefined
+        : [...spec.shapeLockedPlateIds],
+    velocityLockedPlateIds:
+      spec.velocityLockedPlateIds === undefined
+        ? undefined
+        : [...spec.velocityLockedPlateIds],
+    crustLockMask: spec.crustLockMask?.slice(),
+    crustLockElevationM: spec.crustLockElevationM?.slice(),
+  };
 }
 
 export type WorkerPost = (
@@ -277,6 +299,18 @@ export class SimulationWorkerEngine {
           this.requireCurrent(command.requestId);
           this.edit(command.edit, command.step);
           break;
+        case 'editBatch': {
+          this.requireCurrent(command.requestId);
+          const edits = command.edits.filter(
+            (entry): entry is Extract<WorkerEdit, { kind: 'crust' }> =>
+              entry.kind === 'crust',
+          );
+          if (edits.length !== command.edits.length || edits.length === 0) {
+            throw new RangeError('editBatch accepts crust edits only');
+          }
+          this.crustEdits(edits, command.step);
+          break;
+        }
         case 'undoEdit':
           this.requireCurrent(command.requestId);
           this.undoEdit();
@@ -356,6 +390,7 @@ export class SimulationWorkerEngine {
       grid,
       params.initialConfig,
       params.seed,
+      params.manualInitial,
     );
     const manual = params.manualCrustLayer;
     if (manual?.elevationM !== undefined) {
@@ -391,6 +426,30 @@ export class SimulationWorkerEngine {
         initial.age[cell] = continental
           ? 0
           : deriveCrustFromElevation(EDIT_DEFAULTS.oceanicPaintElevationM).ageMyr;
+      }
+      computeBaseElevation(
+        initial.crustType,
+        initial.thickness,
+        initial.age,
+        initial.elevationM,
+      );
+    }
+    // Crust lock wins over a manual crust layer too: the
+    // locked region is fixed whatever else was painted.
+    const crustLock = params.manualInitial;
+    if (
+      crustLock?.crustLockMask !== undefined &&
+      crustLock.crustLockElevationM !== undefined &&
+      manual !== undefined
+    ) {
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        if (crustLock.crustLockMask[cell] !== 1) continue;
+        const derived = deriveCrustFromElevation(
+          crustLock.crustLockElevationM[cell]!,
+        );
+        initial.crustType[cell] = derived.crustType;
+        initial.thickness[cell] = derived.thicknessKm;
+        initial.age[cell] = derived.ageMyr;
       }
       computeBaseElevation(
         initial.crustType,
@@ -462,6 +521,7 @@ export class SimulationWorkerEngine {
             crustType: command.manualCrustLayer.crustType?.slice(),
           }
         : undefined,
+      manualInitial: cloneManualInitial(command.manualInitial),
     };
     const sim = this.createBaseState(params);
     const grid = sim.grid;
@@ -710,7 +770,7 @@ export class SimulationWorkerEngine {
   private edit(edit: WorkerEdit, step?: number): void {
     const sim = this.sim!;
     if (edit.kind === 'crust') {
-      this.crustEdit(edit, step ?? sim.step);
+      this.crustEdits([edit], step ?? sim.step);
       return;
     }
     if (step !== undefined && step !== sim.step) {
@@ -912,8 +972,8 @@ export class SimulationWorkerEngine {
    * this is immediate; at a past step it recomputes
    * asynchronously with progress/cancel (M7 stage C1).
    */
-  private crustEdit(
-    edit: Extract<WorkerEdit, { kind: 'crust' }>,
+  private crustEdits(
+    edits: Extract<WorkerEdit, { kind: 'crust' }>[],
     step: number,
   ): void {
     const sim = this.sim!;
@@ -927,8 +987,13 @@ export class SimulationWorkerEngine {
       // and any redo history. Replaying the post-edit log to
       // `step` applies the new entry on arrival, exactly as
       // the old synchronous path applied it after recompute.
+      // One stroke = one recompute (M7-C2 item 4): every
+      // stamp of the batch is already in the log when the
+      // single recompute starts.
       const newEditLog = this.editLog.filter((entry) => entry.step <= step);
-      newEditLog.push({ step, edit: structuredClone(edit) });
+      for (const edit of edits) {
+        newEditLog.push({ step, edit: structuredClone(edit) });
+      }
       this.startEditRecompute('edit', step, newEditLog, []);
       return;
     }
@@ -938,8 +1003,10 @@ export class SimulationWorkerEngine {
     const hadCheckpointAtStep = this.checkpoints!.steps().includes(step);
     this.editLog = this.editLog.filter((entry) => entry.step <= step);
     this.redoStack = [];
-    this.process = this.applyEdit(sim, edit, this.process!);
-    this.editLog.push({ step, edit: structuredClone(edit) });
+    for (const edit of edits) {
+      this.process = this.applyEdit(sim, edit, this.process!);
+      this.editLog.push({ step, edit: structuredClone(edit) });
+    }
     this.editPointer = this.editLog.length;
     this.updateUndoFloor();
     this.status = step >= this.totalSteps ? 'complete' : 'paused';
@@ -1828,6 +1895,7 @@ export class SimulationWorkerEngine {
                 command.initParams.manualCrustLayer.crustType?.slice(),
             }
           : undefined,
+        manualInitial: cloneManualInitial(command.initParams.manualInitial),
       };
       this.seed = command.initParams.seed;
       this.subdivision = command.initParams.subdivision;

@@ -314,6 +314,12 @@ export function mergePlatesCollision(
   plates.active[newId] = 1;
   plates.activeCount += 1;
   resetPlateRotation(state, newId);
+  // Motion lock vs discrete events (M7-C2 decision): the
+  // lock fixes omega = omega0 against force balance; it is
+  // not immunity from events. A collision-locked merger
+  // stays locked only when both parents were locked (the
+  // merged omega becomes its omega0); with one unlocked
+  // parent the merged plate follows force balance again.
   plates.velocityLocked[newId] =
     plates.velocityLocked[plateA]! & plates.velocityLocked[plateB]!;
   for (let axis = 0; axis < 3; axis += 1) {
@@ -823,6 +829,9 @@ export function splitPlateContinentalRift(
       plates.active[plate] = 1;
       plates.activeCount += 1;
       resetPlateRotation(state, plate);
+      // Rift children inherit the parent's motion lock,
+      // with omega0 = parent omega +/- separation delta
+      // (M7-C2 decision, see collision lock above).
       plates.velocityLocked[plate] = plates.velocityLocked[parent]!;
       state.riftStagnationMyr[plate] = 0;
       for (let axis = 0; axis < 3; axis += 1) {
