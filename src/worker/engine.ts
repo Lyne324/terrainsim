@@ -133,6 +133,7 @@ function cloneManualInitial(
         : [...spec.velocityLockedPlateIds],
     crustLockMask: spec.crustLockMask?.slice(),
     crustLockElevationM: spec.crustLockElevationM?.slice(),
+    crustLockApplied: spec.crustLockApplied,
   };
 }
 
@@ -440,6 +441,7 @@ export class SimulationWorkerEngine {
     if (
       crustLock?.crustLockMask !== undefined &&
       crustLock.crustLockElevationM !== undefined &&
+      crustLock.crustLockApplied !== false &&
       manual !== undefined
     ) {
       for (let cell = 0; cell < grid.cellCount; cell += 1) {
@@ -723,6 +725,16 @@ export class SimulationWorkerEngine {
     }
     if (edit.kind === 'frameInterval') {
       // Display-only: no simulation state changes.
+      return previousProcess;
+    }
+    if (edit.kind === 'velocityLock') {
+      const slot = sim.plates.id.indexOf(edit.plateId);
+      // A plate that has merged away by this step has no
+      // motion to lock; the entry stays in the log and
+      // replays as the same no-op.
+      if (slot >= 0 && sim.plates.active[slot] === 1) {
+        sim.plates.velocityLocked[slot] = edit.locked ? 1 : 0;
+      }
       return previousProcess;
     }
     if (edit.kind === 'plateOmega') {

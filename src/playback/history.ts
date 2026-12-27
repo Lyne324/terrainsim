@@ -99,6 +99,7 @@ export function cloneHistorySnapshot(
           crustLockMask: snapshot.manualInitial.crustLockMask?.slice(),
           crustLockElevationM:
             snapshot.manualInitial.crustLockElevationM?.slice(),
+          crustLockApplied: snapshot.manualInitial.crustLockApplied,
         }
       : undefined,
     manualCrustLayer: snapshot.manualCrustLayer

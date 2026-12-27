@@ -90,6 +90,22 @@ export type WorkerEdit =
   | { kind: 'process'; settings: SimulationProcessSettings }
   | { kind: 'frameInterval'; intervalSteps: number }
   | {
+      /**
+       * Motion-lock toggle (M7 finishing): applied at the
+       * computation tip without regenerating the initial
+       * state, so computed history and the edit log survive.
+       * From the next step the plate's omega is held at
+       * omega0 (locked) or follows force balance again.
+       * The initial lock specification stays in
+       * manualInitial.velocityLockedPlateIds; this entry
+       * records the mid-run change so recompute, resume,
+       * branch and project load replay it at the same step.
+       */
+      kind: 'velocityLock';
+      plateId: number;
+      locked: boolean;
+    }
+  | {
       kind: 'plateOmega';
       plateId: number;
       /** Angular velocity, world frame, rad/Myr. */

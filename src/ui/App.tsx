@@ -98,6 +98,7 @@ import {
   type SaveFileHandleLike,
 } from '../io/download.ts';
 import PlaybackBar, { EVENT_LABELS } from './PlaybackBar.tsx';
+import { shouldProceed } from './confirmLoss.ts';
 import {
   createGlobe,
   ELEVATION_COLOR_LEGEND,
@@ -771,6 +772,25 @@ export default function App() {
           }
         : null;
     setCrustLockVersion((version) => version + 1);
+  };
+
+  /**
+   * Current velocity-lock state: the initial specification
+   * with mid-run velocityLock edit-log toggles applied in
+   * order. Used after project load / history restore, where
+   * manualInitial alone describes step 0, not the tip.
+   */
+  const deriveVelocityLockedIds = (
+    manualInitial: ManualInitialSpec | undefined,
+    editLog: readonly EditLogEntry[],
+  ): number[] => {
+    const locked = new Set(manualInitial?.velocityLockedPlateIds ?? []);
+    for (const entry of editLog) {
+      if (entry.edit.kind !== 'velocityLock') continue;
+      if (entry.edit.locked) locked.add(entry.edit.plateId);
+      else locked.delete(entry.edit.plateId);
+    }
+    return [...locked].sort((a, b) => a - b);
   };
 
   const step0Frame = (): PlaybackFrame | null => {
@@ -1848,9 +1868,37 @@ export default function App() {
     return () => window.cancelAnimationFrame(animationFrame);
   }, [isPlaying, world, displayAt]);
 
+  /**
+   * Confirmation before an operation that regenerates the
+   * initial state and so discards the computed history and
+   * edit log (M7 finishing). No dialog when nothing would
+   * be lost. Cancelling must leave all state untouched, so
+   * callers ask before mutating anything (form values,
+   * locks, seed text included).
+   */
+  const confirmDiscard = (action: string, keptNote?: string): boolean =>
+    shouldProceed(
+      action,
+      {
+        completedSteps: completedStepsRef.current,
+        editCount: editLogRef.current.length,
+        eventCount: eventsRef.current.length,
+      },
+      (message) => window.confirm(message),
+      keptNote,
+    );
+
   const handleGenerate = (): void => {
     if (!seedIsValid || !durationIsValid || !frameBudgetIsValid || isGenerating)
       return;
+    if (
+      !confirmDiscard(
+        '初期状態の生成',
+        '分岐・保存した履歴と自動保存は残ります。',
+      )
+    ) {
+      return;
+    }
     // A fresh generation is a new project: unknown fields
     // preserved from a loaded file no longer apply.
     preservedProjectRef.current = null;
@@ -1982,6 +2030,13 @@ export default function App() {
       crustLockElevationM:
         crustLockDraftRef.current?.elevationM ??
         meta?.crustLockElevationM,
+      // Callers of currentManualSpec regenerate the initial
+      // state, which applies the crust lock region.
+      crustLockApplied:
+        crustLockDraftRef.current !== null ||
+        meta?.crustLockMask !== undefined
+          ? true
+          : undefined,
       ...overrides,
     };
   };
@@ -2000,12 +2055,16 @@ export default function App() {
     setContinentIntegrity(preset.plates.continentIntegrity);
     setMinSpeedCmYr(preset.motion.minSpeedCmYr);
     setMaxSpeedCmYr(preset.motion.maxSpeedCmYr);
+    // A preset only fills the generation form; nothing is
+    // lost until 「初期状態を生成」 runs, and that asks for
+    // confirmation first when a history would be discarded.
     setIoMessage(
-      `プリセット「${preset.label}」を生成フォームへ反映しました。「初期状態を生成」で適用されます。`,
+      `プリセット「${preset.label}」を生成フォームへ反映しました（計算済みの履歴はまだ変わりません）。「初期状態を生成」で適用されます。`,
     );
   };
 
   const handleApplySeeds = (): void => {
+    if (!confirmDiscard('シード点の適用')) return;
     regenerateWith({
       seeds: manualSeeds,
       motionEntries: manualMotion,
@@ -2015,6 +2074,7 @@ export default function App() {
 
   const handleApplyIdDraft = (): void => {
     if (idDraftRef.current === null) return;
+    if (!confirmDiscard('プレートID塗りの適用')) return;
     regenerateWith({
       seeds: manualSeeds,
       motionEntries: manualMotion,
@@ -2042,6 +2102,7 @@ export default function App() {
       }
       maxSpeed = speedValueCmYr / factor;
     }
+    if (!confirmDiscard('運動の手動指定の適用')) return;
     const omega = poleToOmega(
       poleLatDeg,
       poleLonDeg,
@@ -2065,51 +2126,129 @@ export default function App() {
     });
   };
 
+  /**
+   * Lock toggles no longer regenerate the initial state
+   * (M7 finishing): computed history and edits survive.
+   * - Shape lock is a specification for the next
+   *   regeneration only, so toggling updates the UI state
+   *   and the saved manual spec in place.
+   * - Velocity lock additionally sends a velocityLock edit
+   *   to the worker, applied at the computation tip and
+   *   recorded in the edit log, so the plate holds omega0
+   *   from the next step and recompute/resume/branch/load
+   *   replay the toggle at the same step. The initial lock
+   *   specification in historyMeta stays as generated;
+   *   the edit log carries the mid-run change, which is
+   *   what makes save -> load reproduce the run exactly.
+   * - Crust lock apply/clear below likewise only records
+   *   or drops the mask (crustLockApplied=false until a
+   *   regeneration actually applies it).
+   */
   const toggleLock = (kind: 'shape' | 'velocity', plateId: number): void => {
     const toggle = (ids: number[]): number[] =>
       ids.includes(plateId)
         ? ids.filter((id) => id !== plateId)
         : [...ids, plateId].sort((a, b) => a - b);
-    const nextShape =
-      kind === 'shape' ? toggle(shapeLockedIds) : shapeLockedIds;
-    const nextVelocity =
-      kind === 'velocity' ? toggle(velocityLockedIds) : velocityLockedIds;
-    setShapeLockedIds(nextShape);
+    const meta = historyMetaRef.current;
+    if (kind === 'shape') {
+      const nextShape = toggle(shapeLockedIds);
+      setShapeLockedIds(nextShape);
+      if (meta !== null) {
+        // Pin the authoritative ID layer to the actual
+        // step-0 shapes when one exists: connectivity
+        // correction on reload then stays the identity
+        // whatever the lock set, instead of reviving an
+        // enclave the original generation had merged.
+        const pinShapes =
+          meta.manualInitial?.plateId !== undefined ||
+          meta.manualInitial?.lockedPlateId !== undefined;
+        historyMetaRef.current = {
+          ...meta,
+          manualInitial: {
+            ...meta.manualInitial,
+            ...(pinShapes
+              ? {
+                  plateId: step0PlateIds() ?? meta.manualInitial?.plateId,
+                  lockedPlateId: undefined,
+                }
+              : {}),
+            shapeLockedPlateIds: nextShape,
+          },
+        };
+      }
+      setIoMessage(
+        `プレート ${plateId} の形状ロックを${nextShape.includes(plateId) ? '有効' : '解除'}にしました（再生成せず、計算済みの履歴は保持されます。次回の再生成から効きます）`,
+      );
+      return;
+    }
+    const nextVelocity = toggle(velocityLockedIds);
+    const locked = nextVelocity.includes(plateId);
+    // A non-crust edit supersedes the redo stack in the
+    // worker; ask first when redo history would be lost.
+    if (
+      canRedo &&
+      !window.confirm(
+        '運動ロックの切替を編集ログに記録すると、やり直し（redo）の履歴が失われます。計算済みの履歴と編集ログは保持されます。よろしいですか？',
+      )
+    ) {
+      return;
+    }
     setVelocityLockedIds(nextVelocity);
-    const entries = manualMotion.map((entry) => ({
-      ...entry,
-      velocityLocked: nextVelocity.includes(entry.plateId),
-    }));
-    setManualMotion(entries);
-    regenerateWith({
-      seeds: manualSeeds,
-      motionEntries: entries,
-      manualInitial: currentManualSpec({
-        shapeLockedPlateIds: nextShape,
-        velocityLockedPlateIds: nextVelocity,
-      }),
+    setManualMotion(
+      manualMotion.map((entry) => ({
+        ...entry,
+        velocityLocked: nextVelocity.includes(entry.plateId),
+      })),
+    );
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      edit: { kind: 'velocityLock', plateId, locked },
     });
+    setIoMessage(
+      `プレート ${plateId} の運動ロックを${locked ? '有効' : '解除'}にしました（再生成せず、現在のステップから${locked ? '初期の角速度 ω0 を保持' : '力のつり合いに従う運動に戻'}ります。計算済みの履歴は保持されます）`,
+    );
   };
 
   const handleApplyCrustLock = (): void => {
-    regenerateWith({
-      seeds: manualSeeds,
-      motionEntries: manualMotion,
-      manualInitial: currentManualSpec(),
-    });
+    const draft = crustLockDraftRef.current;
+    const meta = historyMetaRef.current;
+    if (draft === null || meta === null) return;
+    historyMetaRef.current = {
+      ...meta,
+      manualInitial: {
+        ...meta.manualInitial,
+        crustLockMask: draft.mask.slice(),
+        crustLockElevationM: draft.elevationM.slice(),
+        // Recorded for the next regeneration; the current
+        // initial state and history are untouched.
+        crustLockApplied: false,
+      },
+    };
+    setCrustLockVersion((version) => version + 1);
+    setIoMessage(
+      '地殻ロックを記録しました（再生成せず、計算済みの履歴は保持されます。次回の再生成で塗った領域の標高が保持されます）',
+    );
   };
 
   const handleClearCrustLock = (): void => {
+    const meta = historyMetaRef.current;
     crustLockDraftRef.current = null;
     setCrustLockVersion((version) => version + 1);
-    regenerateWith({
-      seeds: manualSeeds,
-      motionEntries: manualMotion,
-      manualInitial: currentManualSpec({
-        crustLockMask: undefined,
-        crustLockElevationM: undefined,
-      }),
-    });
+    if (meta !== null) {
+      historyMetaRef.current = {
+        ...meta,
+        manualInitial: {
+          ...meta.manualInitial,
+          crustLockMask: undefined,
+          crustLockElevationM: undefined,
+          crustLockApplied: undefined,
+        },
+      };
+    }
+    setIoMessage(
+      '地殻ロックを解除しました（再生成せず、計算済みの履歴は保持されます）',
+    );
   };
 
   /**
@@ -2121,12 +2260,42 @@ export default function App() {
    * crust layer outside the lock — is re-rolled.
    */
   const handleRegenerateUnlocked = (): void => {
+    if (
+      !confirmDiscard(
+        'ロックした要素以外を再生成',
+        'ロックした形状・運動・地殻領域と、分岐・保存した履歴・自動保存は残ります。ロックされていない手動指定（シード点・手動運動）は再抽選されます。',
+      )
+    ) {
+      return;
+    }
     const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
     setSeedText(String(nextSeed));
     const lockedShape = step0PlateIds();
-    const entries = manualMotion.filter((entry) =>
-      velocityLockedIds.includes(entry.plateId),
-    );
+    const frame0 = step0Frame();
+    const entries = velocityLockedIds.flatMap((plateId) => {
+      const existing = manualMotion.find(
+        (entry) => entry.plateId === plateId,
+      );
+      if (existing !== undefined) {
+        return [{ ...existing, velocityLocked: true }];
+      }
+      // Locked after generation without a manual-motion
+      // entry: pin omega0 from the step-0 frame (Float32
+      // precision) instead of re-rolling it.
+      const slot = frame0?.plateIds.indexOf(plateId) ?? -1;
+      if (frame0 === null || slot < 0) return [];
+      return [
+        {
+          plateId,
+          omega: [
+            frame0.omega[slot * 3]!,
+            frame0.omega[slot * 3 + 1]!,
+            frame0.omega[slot * 3 + 2]!,
+          ] as [number, number, number],
+          velocityLocked: true,
+        },
+      ];
+    });
     setManualMotion(entries);
     setManualSeeds([]);
     regenerateWith({
@@ -2140,8 +2309,18 @@ export default function App() {
             : undefined,
         shapeLockedPlateIds: shapeLockedIds,
         velocityLockedPlateIds: velocityLockedIds,
-        crustLockMask: crustLockDraftRef.current?.mask,
-        crustLockElevationM: crustLockDraftRef.current?.elevationM,
+        crustLockMask:
+          crustLockDraftRef.current?.mask ??
+          historyMetaRef.current?.manualInitial?.crustLockMask,
+        crustLockElevationM:
+          crustLockDraftRef.current?.elevationM ??
+          historyMetaRef.current?.manualInitial?.crustLockElevationM,
+        crustLockApplied:
+          crustLockDraftRef.current !== null ||
+          historyMetaRef.current?.manualInitial?.crustLockMask !==
+            undefined
+            ? true
+            : undefined,
       },
     });
     setIoMessage(
@@ -2389,6 +2568,9 @@ export default function App() {
       manualInitial: snapshot.manualInitial,
     };
     syncManualUi(snapshot.initialConfig, snapshot.manualInitial);
+    setVelocityLockedIds(
+      deriveVelocityLockedIds(snapshot.manualInitial, snapshot.editLog),
+    );
     layersDirtyRef.current = snapshot.crustMode !== 'manual';
     setCanUndo(snapshot.editLog.at(-1)?.edit.kind === 'crust');
     setCanRedo(false);
@@ -2489,9 +2671,11 @@ export default function App() {
     const currentWorld = worldRef.current;
     if (currentWorld === null) return;
     const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    const discardedSteps = completedStepsRef.current - step;
     if (
+      discardedSteps > 0 &&
       !window.confirm(
-        `${step} ステップより後の履歴（フレーム・チェックポイント・イベント）を破棄して、ここから再開します。編集ログは残り、再計算で再適用されます。よろしいですか？`,
+        `${step} ステップより後の履歴 ${discardedSteps} ステップ分（フレーム・チェックポイント・イベント）を破棄して、ここから再開します。編集ログ ${editLogRef.current.length} 件は残り、再計算で再適用されます。よろしいですか？`,
       )
     ) {
       return;
@@ -2648,8 +2832,9 @@ export default function App() {
 
   const handleRestoreHistory = (summary: HistorySummary): void => {
     if (
-      !window.confirm(
-        `「${summary.name}」を復元します。現在の未保存の履歴は失われます。よろしいですか？`,
+      !confirmDiscard(
+        `保存「${summary.name}」の復元`,
+        '分岐・他の保存した履歴と自動保存は残ります。',
       )
     ) {
       return;
@@ -2909,6 +3094,9 @@ export default function App() {
     hotspotCount,
     hotspotSeed,
     editLogCount,
+    shapeLockedIds,
+    velocityLockedIds,
+    crustLockVersion,
     viewMode,
     layer,
     projection,
@@ -2973,6 +3161,9 @@ export default function App() {
     }
     layersDirtyRef.current = false;
     syncManualUi(runtime.initialConfig, runtime.manualInitial);
+    setVelocityLockedIds(
+      deriveVelocityLockedIds(runtime.manualInitial, runtime.editLog),
+    );
     pendingProjectEditLogRef.current = runtime.editLog;
     pendingPositionRef.current =
       runtime.positionMyr > 0 ? runtime.positionMyr : null;
@@ -3069,6 +3260,15 @@ export default function App() {
         // corrupt history file leaves the running state
         // untouched.
         const imported = await importHistoryFile(bytes);
+        if (
+          !confirmDiscard(
+            `履歴ファイル「${file.name}」の読み込み`,
+            '分岐・保存した履歴と自動保存は残ります。',
+          )
+        ) {
+          setIoMessage('読み込みをキャンセルしました（現在の履歴はそのままです）');
+          return;
+        }
         preservedProjectRef.current = imported.project;
         setProjectName(
           typeof imported.project.meta.name === 'string'
@@ -3090,6 +3290,15 @@ export default function App() {
         return;
       }
       const parsed = parseProject(new TextDecoder().decode(bytes));
+      if (
+        !confirmDiscard(
+          `プロジェクト「${parsed.runtime.name}」の読み込み`,
+          '分岐・保存した履歴と自動保存は残ります。',
+        )
+      ) {
+        setIoMessage('読み込みをキャンセルしました（現在の履歴はそのままです）');
+        return;
+      }
       applyParsedProject(parsed);
     })().catch((caught: unknown) => {
       setIoMessage(
@@ -3101,7 +3310,17 @@ export default function App() {
   const handleRestoreAutosave = (summary: AutosaveSummary): void => {
     loadAutosave(summary.id)
       .then((project) => {
-        applyParsedProject(parseProjectValue(project));
+        const parsed = parseProjectValue(project);
+        if (
+          !confirmDiscard(
+            '自動保存の復元',
+            '分岐・保存した履歴と他の自動保存は残ります。',
+          )
+        ) {
+          setIoMessage('復元をキャンセルしました（現在の履歴はそのままです）');
+          return;
+        }
+        applyParsedProject(parsed);
       })
       .catch((caught: unknown) => {
         setIoMessage(caught instanceof Error ? caught.message : String(caught));
@@ -3770,7 +3989,7 @@ export default function App() {
             <span>M7-C2</span>
           </div>
           <p className="field-note">
-            初期状態（ステップ0）への指定です。適用すると初期状態から再生成されます。ID塗りは保存されるIDレイヤーが正で、シード点は作成の補助です。
+            初期状態（ステップ0）への指定です。適用すると初期状態から再生成されます（計算済みの履歴や編集が失われる場合は実行前に確認します）。ID塗りは保存されるIDレイヤーが正で、シード点は作成の補助です。
           </p>
           <h3>シード点</h3>
           {manualSeeds.map((seed, index) => (
@@ -3930,7 +4149,7 @@ export default function App() {
             </tbody>
           </table>
           <p className="field-note">
-            速度は cm/yr。ロック切替は初期状態へ反映するため再生成されます。
+            速度は cm/yr。ロック切替は再生成しません（形状ロックは次回の再生成から、運動ロックは現在のステップから効きます）。計算済みの履歴と編集は保持されます。
           </p>
           <h3>運動の手動指定</h3>
           <label className="compact-field">

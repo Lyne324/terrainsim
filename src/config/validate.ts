@@ -377,6 +377,13 @@ function validateLocks(
   if (layer === 'motion') {
     validateIdList(locks, 'velocityLockedPlateIds', '$.initial.motion.locks.velocityLockedPlateIds', warnings);
   }
+  if (layer === 'crust' && locks.crustLockApplied !== undefined && typeof locks.crustLockApplied !== 'boolean') {
+    warnings.push({
+      path: '$.initial.crust.locks.crustLockApplied',
+      message: 'Expected a boolean; removing the field (lock counts as applied)',
+    });
+    delete locks.crustLockApplied;
+  }
 }
 
 function validateManualMotion(
@@ -478,6 +485,21 @@ function validateEditLog(
         },
         warnings,
       );
+    } else if (edit.kind === 'velocityLock') {
+      numberField(
+        edit,
+        'plateId',
+        `${path}.edit.plateId`,
+        { min: 0, max: 100_000, fallback: 0, integer: true },
+        warnings,
+      );
+      if (typeof edit.locked !== 'boolean') {
+        warnings.push({
+          path: `${path}.edit.locked`,
+          message: 'Expected a boolean; using false',
+        });
+        edit.locked = false;
+      }
     } else if (edit.kind === 'plateOmega') {
       numberField(
         edit,

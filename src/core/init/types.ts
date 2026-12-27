@@ -110,6 +110,17 @@ export interface ManualInitialSpec {
   crustLockMask?: Uint8Array;
   /** Locked absolute elevation per cell, m. */
   crustLockElevationM?: Int16Array;
+  /**
+   * Whether the crust lock was applied when this initial
+   * state was generated (M7 finishing). Locking a region
+   * after computation no longer regenerates the initial
+   * state: the mask is recorded for the next regeneration
+   * with crustLockApplied=false, and generation must not
+   * re-derive the locked crust (thickness/age would change
+   * under the retained history). Absent means applied
+   * (pre-finishing files and regeneration paths).
+   */
+  crustLockApplied?: boolean;
 }
 
 export interface InitialGenerationConfig {

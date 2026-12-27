@@ -204,7 +204,7 @@ export const PROJECT_JSON_SCHEMA = {
             additionalProperties: true,
             required: ['kind'],
             properties: {
-              kind: { enum: ['process', 'frameInterval', 'plateOmega', 'crust'] },
+              kind: { enum: ['process', 'frameInterval', 'plateOmega', 'velocityLock', 'crust'] },
               settings: processSettings,
               intervalSteps: integerIn(1, 1024),
               plateId: { type: 'integer', minimum: 0 },

@@ -202,6 +202,14 @@ export function buildProject(input: BuildProjectInput): ProjectFile {
           base.initial.crust.mode === 'manual'
             ? 'manual'
             : 'auto'),
+        ...(input.manualInitial?.crustLockMask !== undefined
+          ? {
+              locks: {
+                crustLockApplied:
+                  input.manualInitial.crustLockApplied ?? true,
+              },
+            }
+          : {}),
         params: { ...input.initialConfig.initial.crust },
       },
       plates: {
@@ -349,6 +357,13 @@ function editFromRecord(record: JsonRecord): WorkerEdit | null {
     return {
       kind: 'frameInterval',
       intervalSteps: record.intervalSteps as number,
+    };
+  }
+  if (record.kind === 'velocityLock') {
+    return {
+      kind: 'velocityLock',
+      plateId: record.plateId as number,
+      locked: record.locked === true,
     };
   }
   if (record.kind === 'plateOmega' && Array.isArray(record.omega)) {
@@ -550,6 +565,13 @@ function manualInitialFromProject(
     });
     delete spec.crustLockMask;
     delete spec.crustLockElevationM;
+  }
+  const crustLocks =
+    isRecord(initial.crust) && isRecord(initial.crust.locks)
+      ? initial.crust.locks
+      : undefined;
+  if (typeof crustLocks?.crustLockApplied === 'boolean') {
+    spec.crustLockApplied = crustLocks.crustLockApplied;
   }
   for (const key of Object.keys(spec) as (keyof ManualInitialSpec)[]) {
     if (spec[key] === undefined) delete spec[key];

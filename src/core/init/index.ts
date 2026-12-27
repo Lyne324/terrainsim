@@ -144,7 +144,8 @@ export function generateInitialState(
   // locked elevation's crust whatever regeneration drew.
   if (
     manual?.crustLockMask !== undefined &&
-    manual.crustLockElevationM !== undefined
+    manual.crustLockElevationM !== undefined &&
+    manual.crustLockApplied !== false
   ) {
     if (
       manual.crustLockMask.length !== grid.cellCount ||
