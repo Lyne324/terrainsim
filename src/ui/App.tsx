@@ -1,17 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_INITIAL_GENERATION_CONFIG,
+  omegaToPole,
+  poleToOmega,
+  surfaceSpeedCmYr,
   type InitialGenerationConfig,
+  type ManualInitialSpec,
+  type ManualPlateMotion,
+  type ManualPlateSeed,
 } from '../core/init/index.ts';
 import { createSphereGrid } from '../core/grid.ts';
 import type { SphereGrid } from '../core/grid.ts';
 import {
+  EDIT_DEFAULTS,
+  EXPORT_DEFAULTS,
+  IO_DEFAULTS,
   PARAMETER_RANGES,
   PLAYBACK_DEFAULTS,
+  PLANET_DEFAULTS,
+  PRESET_DEFAULTS,
+  type PresetId,
   RENDER_DEFAULTS,
   SIMULATION_DEFAULTS,
   SIMULATION_PROCESS_DEFAULTS,
 } from '../config/defaults.ts';
+import type { LayerData, ProjectFile } from '../config/types.ts';
+import {
+  validateGenerationSettings,
+  type ValidationIssue,
+} from '../config/validate.ts';
 import {
   FrameStore,
   createDisplayBuffers,
@@ -30,13 +47,58 @@ import {
 } from '../io/history.ts';
 import type {
   ComputeStatus,
+  CrustEditPayload,
   EditLogEntry,
+  WorkerEdit,
+  ExportSnapshot,
+  ManualCrustLayer,
   SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
   WorkerEvent,
 } from '../worker/protocol.ts';
+import {
+  buildProject,
+  encodeLayer,
+  parseProject,
+  parseProjectValue,
+  serializeProject,
+  type ParsedProject,
+} from '../io/project.ts';
+import {
+  DebouncedAutosaver,
+  listAutosaves,
+  loadAutosave,
+  type AutosaveSummary,
+} from '../io/autosave.ts';
+import { exportHistoryFile, importHistoryFile } from '../io/historyFile.ts';
+import {
+  decodeImageFile,
+  decodeRaw,
+  sampleImageToCells,
+} from '../io/importImage.ts';
+import {
+  ExportCancelledError,
+  exportCellsCsv,
+  exportCellsJson,
+  exportColorImage,
+  exportGlb,
+  exportHeightmapPng16,
+  exportHeightmapRaw,
+  exportObj,
+  exportPlateInfoJson,
+  type ExportControl,
+} from '../io/export.ts';
+import {
+  downloadBytes,
+  downloadText,
+  fileSystemAccessAvailable,
+  pickSaveFile,
+  writeToHandle,
+  type SaveFileHandleLike,
+} from '../io/download.ts';
 import PlaybackBar, { EVENT_LABELS } from './PlaybackBar.tsx';
+import { shouldProceed } from './confirmLoss.ts';
 import {
   createGlobe,
   ELEVATION_COLOR_LEGEND,
@@ -63,6 +125,15 @@ interface GenerationRequest {
   process: ProcessSettings;
   durationMyr: number;
   frameMemoryBudgetBytes: number;
+  checkpointMemoryBudgetBytes: number;
+  /** Edit log to replay (project load, spec 9.2). */
+  editLog: EditLogEntry[];
+  dtMyr: number;
+  radiusKm: number;
+  seaLevelM: number;
+  crustMode: 'auto' | 'manual';
+  manualCrustLayer?: ManualCrustLayer;
+  manualInitial?: ManualInitialSpec;
 }
 
 interface WorldState {
@@ -117,6 +188,18 @@ const TAB_LABELS: Record<SettingsTab, string> = {
 
 const INITIAL_CONFIG = DEFAULT_INITIAL_GENERATION_CONFIG;
 
+interface RequestOptions {
+  planet?: InitialGenerationConfig['planet'];
+  checkpointMemoryBudgetBytes?: number;
+  editLog?: EditLogEntry[];
+  dtMyr?: number;
+  radiusKm?: number;
+  seaLevelM?: number;
+  crustMode?: 'auto' | 'manual';
+  manualCrustLayer?: ManualCrustLayer;
+  manualInitial?: ManualInitialSpec;
+}
+
 function makeRequest(
   generation: number,
   subdivision: number,
@@ -127,20 +210,58 @@ function makeRequest(
   process: ProcessSettings,
   durationMyr: number,
   frameMemoryBudgetBytes: number,
+  options: RequestOptions = {},
 ): GenerationRequest {
   return {
     generation,
     subdivision,
     seed,
     config: {
-      planet: INITIAL_CONFIG.planet,
+      planet: options.planet ?? INITIAL_CONFIG.planet,
       initial: { crust, plates, motion },
     },
     process,
     durationMyr,
     frameMemoryBudgetBytes,
+    checkpointMemoryBudgetBytes:
+      options.checkpointMemoryBudgetBytes ??
+      PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+    editLog: options.editLog ?? [],
+    dtMyr: options.dtMyr ?? SIMULATION_DEFAULTS.dtMyr,
+    radiusKm: options.radiusKm ?? PLANET_DEFAULTS.radiusKm,
+    seaLevelM: options.seaLevelM ?? PLANET_DEFAULTS.seaLevelM,
+    crustMode: options.crustMode ?? 'auto',
+    manualCrustLayer: options.manualCrustLayer,
+    manualInitial: options.manualInitial,
   };
 }
+
+type ExportFormat =
+  | 'png16'
+  | 'png16-reimport'
+  | 'raw-int16'
+  | 'raw-float32'
+  | 'color-png'
+  | 'color-jpeg'
+  | 'glb'
+  | 'obj'
+  | 'cells-csv'
+  | 'cells-json'
+  | 'plate-json';
+
+const EXPORT_FORMAT_LABELS: Record<ExportFormat, string> = {
+  png16: '標高画像 16bit PNG',
+  'png16-reimport': '標高画像 16bit PNG（再取り込み用・平滑化前、試行）',
+  'raw-int16': '標高RAW Int16',
+  'raw-float32': '標高RAW Float32',
+  'color-png': 'カラー画像 PNG',
+  'color-jpeg': 'カラー画像 JPEG',
+  glb: '球面メッシュ GLB',
+  obj: '球面メッシュ OBJ',
+  'cells-csv': 'セルデータ CSV',
+  'cells-json': 'セルデータ JSON',
+  'plate-json': 'プレート情報 JSON',
+};
 
 function defaultProcessSettings(): ProcessSettings {
   return {
@@ -303,8 +424,45 @@ export default function App() {
     initialProcess: SimulationProcessSettings;
     frameBudgetBytes: number;
     checkpointBudgetBytes: number;
+    dtMyr: number;
+    radiusKm: number;
+    seaLevelM: number;
+    crustMode: 'auto' | 'manual';
+    manualCrustLayer?: ManualCrustLayer;
+    manualInitial?: ManualInitialSpec;
   } | null>(null);
+  // Whether initial layers must be regenerated from the
+  // step-0 frame on save. False after a project load (the
+  // file's layers are preserved verbatim until the initial
+  // state actually changes), true for a fresh generation.
+  const layersDirtyRef = useRef(true);
+  const strokeRef = useRef<{
+    id: string;
+    step: number;
+    lastCenter: [number, number, number];
+    /** Past-step stamps buffered for one batch recompute. */
+    buffered: WorkerEdit[] | null;
+  } | null>(null);
+  const strokeCounterRef = useRef(0);
+  const importFileRef = useRef<HTMLInputElement>(null);
   const pendingLoadRef = useRef<HistorySnapshot | null>(null);
+  // M7 stage A: project file / autosave / export state.
+  const preservedProjectRef = useRef<ProjectFile | null>(null);
+  const pendingProjectEditLogRef = useRef<EditLogEntry[] | null>(null);
+  const pendingPositionRef = useRef<number | null>(null);
+  const saveHandleRef = useRef<SaveFileHandleLike | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const layersCacheRef = useRef<{
+    frame: PlaybackFrame;
+    layers: Record<string, LayerData>;
+  } | null>(null);
+  const pendingExportStateRef = useRef<{
+    resolve: (snapshot: ExportSnapshot) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
+  const exportSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const autosaverRef = useRef<DebouncedAutosaver | null>(null);
+  const autosaveStartedRef = useRef(false);
   const branchCounterRef = useRef(1);
   // Recomputed frame at an unsaved step (worker seek),
   // displayed until playback moves away from that step.
@@ -455,6 +613,270 @@ export default function App() {
   const [storageMessage, setStorageMessage] = useState<string | null>(null);
   const [omegaPlateId, setOmegaPlateId] = useState(0);
   const [omegaFactor, setOmegaFactor] = useState(0.5);
+  const [projectName, setProjectName] = useState<string>(
+    IO_DEFAULTS.defaultProjectName,
+  );
+  const [ioMessage, setIoMessage] = useState<string | null>(null);
+  const [ioWarnings, setIoWarnings] = useState<ValidationIssue[]>([]);
+  const [autosaves, setAutosaves] = useState<AutosaveSummary[]>([]);
+  const [lastAutosaveAt, setLastAutosaveAt] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('png16');
+  const [exportLayer, setExportLayer] = useState<DisplayLayer>('elevation');
+  const [exportProjection, setExportProjection] =
+    useState<MapProjection>('equirectangular');
+  const [exportWidth, setExportWidth] = useState<number>(
+    EXPORT_DEFAULTS.heightmapWidth,
+  );
+  const [exportHeight, setExportHeight] = useState<number>(
+    EXPORT_DEFAULTS.heightmapHeight,
+  );
+  const [exportElevationMin, setExportElevationMin] = useState<number>(
+    EXPORT_DEFAULTS.elevationMinM,
+  );
+  const [exportElevationMax, setExportElevationMax] = useState<number>(
+    EXPORT_DEFAULTS.elevationMaxM,
+  );
+  const [exportProgress, setExportProgress] = useState<{
+    fraction: number;
+    message: string;
+  } | null>(null);
+  // M7 stage B: hand-drawing / undo-redo / image import.
+  const [paintTool, setPaintTool] = useState<
+    | 'select'
+    | 'elevation'
+    | 'crustType'
+    | 'eraser'
+    | 'fill'
+    | 'smooth'
+    | 'plateId'
+    | 'crustLock'
+    | 'seedPoint'
+    | 'polePoint'
+  >('select');
+  // M7 stage C2: presets, manual plate shape/motion, locks.
+  const [presetId, setPresetId] = useState<PresetId>('earth');
+  const [manualSeeds, setManualSeeds] = useState<ManualPlateSeed[]>([]);
+  const [selectedSeed, setSelectedSeed] = useState(0);
+  const [plateIdTarget, setPlateIdTarget] = useState(0);
+  const [idDraftVersion, setIdDraftVersion] = useState(0);
+  const idDraftRef = useRef<Uint16Array | null>(null);
+  const [shapeLockedIds, setShapeLockedIds] = useState<number[]>([]);
+  const [velocityLockedIds, setVelocityLockedIds] = useState<number[]>([]);
+  const [manualMotion, setManualMotion] = useState<ManualPlateMotion[]>([]);
+  const [motionPlateId, setMotionPlateId] = useState(0);
+  const [poleLatDeg, setPoleLatDeg] = useState(0);
+  const [poleLonDeg, setPoleLonDeg] = useState(0);
+  const [poleClockwise, setPoleClockwise] = useState(false);
+  const [speedMode, setSpeedMode] = useState<'max' | 'centroid'>('max');
+  const [speedValueCmYr, setSpeedValueCmYr] = useState(5);
+  const [crustLockVersion, setCrustLockVersion] = useState(0);
+  const crustLockDraftRef = useRef<{
+    mask: Uint8Array;
+    elevationM: Int16Array;
+  } | null>(null);
+  const keyboardActionRef = useRef<{
+    playPause: () => void;
+    frameStep: (direction: 1 | -1) => void;
+    speedStep: (direction: 1 | -1) => void;
+    setViewMode: (mode: ViewMode) => void;
+  } | null>(null);
+  const manualToolActionRef = useRef<
+    | ((
+        center: [number, number, number],
+        phase: 'start' | 'move' | 'end',
+      ) => void)
+    | null
+  >(null);
+  const [fillAttribute, setFillAttribute] = useState<
+    'elevation' | 'crustType'
+  >('crustType');
+  const [recomputeProgress, setRecomputeProgress] = useState<{
+    reason: 'edit' | 'undo' | 'redo';
+    recomputedSteps: number;
+    totalSteps: number;
+  } | null>(null);
+  const [brushRadiusKm, setBrushRadiusKm] = useState<number>(
+    EDIT_DEFAULTS.brushRadiusKm,
+  );
+  const [brushStrength, setBrushStrength] = useState<number>(
+    EDIT_DEFAULTS.brushStrength,
+  );
+  const [brushElevationM, setBrushElevationM] = useState<number>(
+    EDIT_DEFAULTS.brushElevationM,
+  );
+  const [brushCrustType, setBrushCrustType] = useState<number>(1);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  const [importMode, setImportMode] = useState<'elevation' | 'landSeaMask'>(
+    'elevation',
+  );
+  const [importMinM, setImportMinM] = useState<number>(
+    EDIT_DEFAULTS.importElevationMinM,
+  );
+  const [importMaxM, setImportMaxM] = useState<number>(
+    EDIT_DEFAULTS.importElevationMaxM,
+  );
+  const [importThreshold, setImportThreshold] = useState<number>(
+    EDIT_DEFAULTS.importMaskThreshold,
+  );
+  const [importInvert, setImportInvert] = useState(false);
+  const [importRawWidth, setImportRawWidth] = useState(4096);
+  const [importRawHeight, setImportRawHeight] = useState(2048);
+  const [importRawFormat, setImportRawFormat] = useState<'int16' | 'float32'>(
+    'int16',
+  );
+  const paintSettingsRef = useRef({
+    tool: paintTool,
+    fillAttribute,
+    radiusKm: brushRadiusKm,
+    strength: brushStrength,
+    elevationM: brushElevationM,
+    crustType: brushCrustType,
+  });
+  paintSettingsRef.current = {
+    tool: paintTool,
+    fillAttribute,
+    radiusKm: brushRadiusKm,
+    strength: brushStrength,
+    elevationM: brushElevationM,
+    crustType: brushCrustType,
+  };
+
+  // ---- M7 stage C2 helpers ----
+  const syncManualUi = (
+    initialConfig: InitialGenerationConfig,
+    manualInitial: ManualInitialSpec | undefined,
+  ): void => {
+    setManualSeeds(
+      (initialConfig.initial.plates.manualSeeds ?? []).map((seed) => ({
+        ...seed,
+      })),
+    );
+    setManualMotion(
+      (initialConfig.initial.motion.manualMotion ?? []).map((entry) => ({
+        ...entry,
+        omega: [...entry.omega] as [number, number, number],
+      })),
+    );
+    setShapeLockedIds([...(manualInitial?.shapeLockedPlateIds ?? [])]);
+    setVelocityLockedIds([...(manualInitial?.velocityLockedPlateIds ?? [])]);
+    idDraftRef.current = manualInitial?.plateId?.slice() ?? null;
+    setIdDraftVersion((version) => version + 1);
+    crustLockDraftRef.current =
+      manualInitial?.crustLockMask !== undefined &&
+      manualInitial.crustLockElevationM !== undefined
+        ? {
+            mask: manualInitial.crustLockMask.slice(),
+            elevationM: manualInitial.crustLockElevationM.slice(),
+          }
+        : null;
+    setCrustLockVersion((version) => version + 1);
+  };
+
+  /**
+   * Current velocity-lock state: the initial specification
+   * with mid-run velocityLock edit-log toggles applied in
+   * order. Used after project load / history restore, where
+   * manualInitial alone describes step 0, not the tip.
+   */
+  const deriveVelocityLockedIds = (
+    manualInitial: ManualInitialSpec | undefined,
+    editLog: readonly EditLogEntry[],
+  ): number[] => {
+    const locked = new Set(manualInitial?.velocityLockedPlateIds ?? []);
+    for (const entry of editLog) {
+      if (entry.edit.kind !== 'velocityLock') continue;
+      if (entry.edit.locked) locked.add(entry.edit.plateId);
+      else locked.delete(entry.edit.plateId);
+    }
+    return [...locked].sort((a, b) => a - b);
+  };
+
+  const step0Frame = (): PlaybackFrame | null => {
+    const frame = worldRef.current?.frameStore.first ?? null;
+    return frame !== null && frame.step === 0 ? frame : null;
+  };
+
+  const step0PlateIds = (): Uint16Array | null => {
+    const frame = step0Frame();
+    if (frame === null) return null;
+    const ids = new Uint16Array(frame.elevationM.length);
+    for (let cell = 0; cell < ids.length; cell += 1) {
+      ids[cell] = frame.plateIds[frame.plateIndex[cell]!]!;
+    }
+    return ids;
+  };
+
+  interface PlateRow {
+    id: number;
+    areaFraction: number;
+    continentFraction: number;
+    poleLatDeg: number;
+    poleLonDeg: number;
+    maxSpeedCmYr: number;
+    centroidSpeedCmYr: number;
+    centroid: [number, number, number];
+  }
+
+  const plateRows = (): PlateRow[] => {
+    const currentWorld = worldRef.current;
+    const frame = step0Frame();
+    if (currentWorld === null || frame === null) return [];
+    const grid = currentWorld.grid;
+    const radiusKm =
+      historyMetaRef.current?.radiusKm ?? PLANET_DEFAULTS.radiusKm;
+    const byId = new Map<
+      number,
+      { area: number; continent: number; centroid: [number, number, number] }
+    >();
+    let totalArea = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const id = frame.plateIds[frame.plateIndex[cell]!]!;
+      const area = grid.areas[cell]!;
+      totalArea += area;
+      let entry = byId.get(id);
+      if (entry === undefined) {
+        entry = { area: 0, continent: 0, centroid: [0, 0, 0] };
+        byId.set(id, entry);
+      }
+      entry.area += area;
+      if ((frame.packedTypes[cell]! & 1) === 1) entry.continent += area;
+      for (let axis = 0; axis < 3; axis += 1) {
+        entry.centroid[axis] =
+          entry.centroid[axis]! + grid.positions[cell * 3 + axis]! * area;
+      }
+    }
+    return [...byId.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([id, entry]) => {
+        const length = Math.hypot(...entry.centroid) || 1;
+        const centroid = entry.centroid.map(
+          (value) => value / length,
+        ) as [number, number, number];
+        const omegaIndex = frame.plateIds.indexOf(id);
+        const omega =
+          omegaIndex >= 0
+            ? [
+                frame.omega[omegaIndex * 3]!,
+                frame.omega[omegaIndex * 3 + 1]!,
+                frame.omega[omegaIndex * 3 + 2]!,
+              ]
+            : [0, 0, 0];
+        const pole = omegaToPole(omega, radiusKm);
+        return {
+          id,
+          areaFraction: entry.area / totalArea,
+          continentFraction:
+            entry.area > 0 ? entry.continent / entry.area : 0,
+          poleLatDeg: pole.latDeg,
+          poleLonDeg: pole.lonDeg,
+          maxSpeedCmYr: pole.maxSpeedCmYr,
+          centroidSpeedCmYr: surfaceSpeedCmYr(omega, centroid, radiusKm),
+          centroid,
+        };
+      });
+  };
 
   const parsedSeed = Number(seedText);
   const seedIsValid =
@@ -543,6 +965,299 @@ export default function App() {
     }
   }, []);
 
+  // ---- M7 stage B: hand-drawing, undo/redo, import ----
+
+  /** Step currently displayed, clamped to computed steps. */
+  const displayedStep = (): number => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return 0;
+    return Math.min(
+      completedStepsRef.current,
+      Math.max(0, Math.round(positionRef.current / currentWorld.dtMyr)),
+    );
+  };
+
+  const pauseForEdit = (): void => {
+    playingRef.current = false;
+    setIsPlaying(false);
+    if (computeStatusRef.current === 'running') {
+      sendCommand({ type: 'pause', requestId: requestIdRef.current });
+    }
+  };
+
+  const sendPaintStamp = (
+    center: [number, number, number],
+    strokeId: string,
+    step: number,
+  ): void => {
+    const settings = paintSettingsRef.current;
+    if (
+      settings.tool === 'select' ||
+      settings.tool === 'plateId' ||
+      settings.tool === 'crustLock' ||
+      settings.tool === 'seedPoint' ||
+      settings.tool === 'polePoint'
+    ) {
+      return;
+    }
+    const crust: CrustEditPayload =
+      settings.tool === 'eraser' || settings.tool === 'smooth'
+        ? {
+            type: settings.tool,
+            center,
+            radiusKm: settings.radiusKm,
+            strength: settings.strength,
+          }
+        : settings.tool === 'fill'
+          ? {
+              type: 'fill' as const,
+              attribute: settings.fillAttribute,
+              center,
+              strength: settings.strength,
+              elevationM:
+                settings.fillAttribute === 'elevation'
+                  ? settings.elevationM
+                  : undefined,
+              crustType:
+                settings.fillAttribute === 'crustType'
+                  ? settings.crustType
+                  : undefined,
+            }
+          : {
+              type: 'brush' as const,
+              attribute: settings.tool,
+              center,
+              radiusKm: settings.radiusKm,
+              strength: settings.strength,
+              elevationM:
+                settings.tool === 'elevation'
+                  ? settings.elevationM
+                  : undefined,
+              crustType:
+                settings.tool === 'crustType'
+                  ? settings.crustType
+                  : undefined,
+            };
+    const edit: WorkerEdit = { kind: 'crust', strokeId, crust };
+    const stroke = strokeRef.current;
+    if (stroke !== null && stroke.buffered !== null) {
+      // Past-step stroke (M7-C2 item 4): stamps accumulate
+      // and are sent as one editBatch at stroke end, so the
+      // whole stroke triggers exactly one recompute.
+      stroke.buffered.push(edit);
+      return;
+    }
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      step,
+      edit,
+    });
+  };
+
+  const finishStroke = (): void => {
+    const stroke = strokeRef.current;
+    strokeRef.current = null;
+    if (stroke !== null && stroke.buffered !== null && stroke.buffered.length > 0) {
+      sendCommand({
+        type: 'editBatch',
+        requestId: requestIdRef.current,
+        step: stroke.step,
+        edits: stroke.buffered,
+      });
+    }
+  };
+
+  const handlePaintPoint = useCallback(
+    (
+      center: [number, number, number],
+      phase: 'hover' | 'start' | 'move' | 'end',
+    ): void => {
+      const currentWorld = worldRef.current;
+      if (currentWorld === null || phase === 'hover') return;
+      const settings = paintSettingsRef.current;
+      if (settings.tool === 'select') return;
+      if (
+        settings.tool === 'plateId' ||
+        settings.tool === 'crustLock' ||
+        settings.tool === 'seedPoint' ||
+        settings.tool === 'polePoint'
+      ) {
+        manualToolActionRef.current?.(center, phase);
+        return;
+      }
+      if (phase === 'start') {
+        pauseForEdit();
+        const step = displayedStep();
+        strokeCounterRef.current += 1;
+        const id = `stroke-${Date.now()}-${strokeCounterRef.current}`;
+        strokeRef.current = {
+          id,
+          step,
+          lastCenter: center,
+          buffered: step < completedStepsRef.current ? [] : null,
+        };
+        sendPaintStamp(center, id, step);
+        return;
+      }
+      const stroke = strokeRef.current;
+      if (stroke === null) return;
+      if (settings.tool === 'fill') {
+        // Fill is a click tool: one region per click.
+        if (phase === 'end') finishStroke();
+        return;
+      }
+      const dot =
+        center[0] * stroke.lastCenter[0] +
+        center[1] * stroke.lastCenter[1] +
+        center[2] * stroke.lastCenter[2];
+      const planetRadiusKm =
+        historyMetaRef.current?.radiusKm ?? PLANET_DEFAULTS.radiusKm;
+      const movedKm =
+        Math.acos(Math.min(1, Math.max(-1, dot))) * planetRadiusKm;
+      if (movedKm < settings.radiusKm * 0.3) {
+        if (phase === 'end') finishStroke();
+        return;
+      }
+      stroke.lastCenter = center;
+      sendPaintStamp(center, stroke.id, stroke.step);
+      if (phase === 'end') finishStroke();
+    },
+    // displayedStep/pauseForEdit/sendPaintStamp read refs and
+    // stable setters only.
+    [sendCommand],
+  );
+
+  const handleUndo = (): void => {
+    pauseForEdit();
+    sendCommand({ type: 'undoEdit', requestId: requestIdRef.current });
+  };
+  const handleRedo = (): void => {
+    pauseForEdit();
+    sendCommand({ type: 'redoEdit', requestId: requestIdRef.current });
+  };
+  const handleCancelRecompute = (): void => {
+    sendCommand({ type: 'cancelRecompute', requestId: requestIdRef.current });
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target !== null &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!(event.ctrlKey || event.metaKey)) {
+        // Major-operation shortcuts (spec 8.7/8.8g).
+        if (event.key === ' ') {
+          event.preventDefault();
+          keyboardActionRef.current?.playPause();
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          keyboardActionRef.current?.frameStep(1);
+        } else if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          keyboardActionRef.current?.frameStep(-1);
+        } else if (event.key === ']') {
+          keyboardActionRef.current?.speedStep(1);
+        } else if (event.key === '[') {
+          keyboardActionRef.current?.speedStep(-1);
+        } else if (event.key === '1') {
+          keyboardActionRef.current?.setViewMode('3d');
+        } else if (event.key === '2') {
+          keyboardActionRef.current?.setViewMode('2d');
+        }
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === 'z' && !event.shiftKey) {
+        event.preventDefault();
+        handleUndo();
+      } else if (key === 'y' || (key === 'z' && event.shiftKey)) {
+        event.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // handleUndo/handleRedo read refs and stable setters.
+  }, [sendCommand]);
+
+  const handleImportImage = (file: File): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) {
+      setIoMessage('先に初期状態を生成してください');
+      return;
+    }
+    pauseForEdit();
+    const step = displayedStep();
+    setIoMessage(`画像「${file.name}」を取り込んでいます…`);
+    void (async () => {
+      const isRaw = file.name.toLowerCase().endsWith('.raw');
+      const image = isRaw
+        ? decodeRaw(
+            new Uint8Array(await file.arrayBuffer()),
+            Math.max(2, Math.round(importRawWidth)),
+            Math.max(1, Math.round(importRawHeight)),
+            importRawFormat,
+            importMinM,
+            importMaxM,
+          )
+        : await decodeImageFile(file);
+      const values = sampleImageToCells(currentWorld.grid, image, {
+        mode: importMode,
+        elevationMinM: importMinM,
+        elevationMaxM: importMaxM,
+        maskThreshold: importThreshold,
+        invert: importInvert,
+      });
+      let layerValues: Int16Array | Uint8Array = values;
+      if (values instanceof Int16Array) {
+        // Stored absolute: add the sea level at the edit
+        // step (the retained frame there), so replay does
+        // not depend on later sea-level movement.
+        const index = currentWorld.frameStore.indexAtOrBefore(
+          step * currentWorld.dtMyr,
+        );
+        const frame = index >= 0 ? currentWorld.frameStore.frameAt(index) : null;
+        const seaLevelM = frame?.seaLevelM ?? 0;
+        layerValues = Int16Array.from(values, (value) =>
+          Math.min(32767, Math.max(-32768, value + Math.round(seaLevelM))),
+        );
+      }
+      sendCommand({
+        type: 'edit',
+        requestId: requestIdRef.current,
+        step,
+        edit: {
+          kind: 'crust',
+          crust: {
+            type: 'image',
+            attribute: importMode,
+            layer: encodeLayer(layerValues) as {
+              type: 'int16' | 'uint8';
+              length: number;
+              encoding: 'deflate+base64';
+              data: string;
+            },
+          },
+        },
+      });
+      setIoMessage(
+        `画像「${file.name}」（${image.width}×${image.height}）をステップ ${step} に取り込みました。編集ログに記録され、再計算・保存で再現されます。`,
+      );
+    })().catch((caught: unknown) => {
+      setIoMessage(
+        `取り込めませんでした: ${caught instanceof Error ? caught.message : String(caught)}`,
+      );
+    });
+  };
+
   const handleWorkerEvent = useCallback(
     (event: WorkerEvent): void => {
       if (event.requestId !== requestIdRef.current) return;
@@ -579,10 +1294,17 @@ export default function App() {
           transientFrameRef.current = null;
           checkpointBytesRef.current = 0;
           if (pendingLoadRef.current === null) {
-            editLogRef.current = [];
+            // Project load: the recorded edit log is the
+            // history being reproduced, not a fresh run.
+            editLogRef.current = pendingProjectEditLogRef.current ?? [];
+            pendingProjectEditLogRef.current = null;
             eventsRef.current = [];
             setEvents([]);
-            setEditLogCount(0);
+            setEditLogCount(editLogRef.current.length);
+            setCanUndo(
+              editLogRef.current.at(-1)?.edit.kind === 'crust',
+            );
+            setCanRedo(false);
           }
           completedStepsRef.current = frame.step;
           positionRef.current = frame.timeMyr;
@@ -641,9 +1363,25 @@ export default function App() {
           });
         } else if (event.type === 'seekCancelled') {
           setSeekProgress(null);
+        } else if (event.type === 'recomputeProgress') {
+          setRecomputeProgress({
+            reason: event.reason,
+            recomputedSteps: event.recomputedSteps,
+            totalSteps: event.totalRecomputeSteps,
+          });
+        } else if (event.type === 'recomputeCancelled') {
+          setRecomputeProgress(null);
+          strokeRef.current = null;
+          setIoMessage(
+            '再計算をキャンセルしました（編集ログと状態は操作前に戻っています）',
+          );
         } else if (event.type === 'editApplied') {
           editLogRef.current = [...editLogRef.current, event.entry];
           setEditLogCount(editLogRef.current.length);
+          if (event.entry.edit.kind !== 'crust') {
+            setCanUndo(false);
+            setCanRedo(false);
+          }
         } else if (event.type === 'eventLog') {
           eventsRef.current = event.reset
             ? event.events
@@ -652,6 +1390,7 @@ export default function App() {
         } else if (event.type === 'historyReplaced') {
           const currentWorld = worldRef.current;
           setSeekProgress(null);
+          setRecomputeProgress(null);
           completedStepsRef.current = event.completedSteps;
           setCompletedSteps(event.completedSteps);
           computeStatusRef.current =
@@ -659,11 +1398,31 @@ export default function App() {
               ? 'complete'
               : 'paused';
           setComputeStatus(computeStatusRef.current);
-          if (event.reason === 'resume' && currentWorld !== null) {
+          if (event.editLog !== undefined) {
+            editLogRef.current = event.editLog;
+          }
+          if (event.canUndo !== undefined) setCanUndo(event.canUndo);
+          if (event.canRedo !== undefined) setCanRedo(event.canRedo);
+          if (
+            (event.reason === 'edit' ||
+              event.reason === 'undo' ||
+              event.reason === 'redo') &&
+            event.completedSteps === 0 &&
+            historyMetaRef.current?.crustMode !== 'manual'
+          ) {
+            // Step-0 paint changes the initial snapshot in
+            // auto mode; in manual mode layers stay the
+            // pre-paint base and the edit log carries paint.
+            layersDirtyRef.current = true;
+          }
+          if (event.reason !== 'load' && currentWorld !== null) {
+            // Resume/edit/undo/redo: later frames are
+            // invalidated and the edited frame replaces the
+            // retained one at this step. For resume, edit-log
+            // entries after the step stay as unapplied future
+            // and replay on recompute.
             currentWorld.frameStore.truncateAfter(event.completedSteps);
             currentWorld.frameStore.add(event.frame);
-            // Edit-log entries after the resume step stay as
-            // unapplied future and replay on recompute.
             setEditLogCount(editLogRef.current.length);
             computedFrameTimeRef.current = event.frame.timeMyr;
             setComputedTimeMyr(event.frame.timeMyr);
@@ -673,11 +1432,28 @@ export default function App() {
             transientFrameRef.current = null;
             displayAt(event.frame.timeMyr, true);
           }
-        } else if (event.type === 'checkpointReady') {
+        } else if (
+          event.type === 'checkpointReady' ||
+          event.type === 'checkpointInfo'
+        ) {
           checkpointBytesRef.current = event.retainedBytes;
           setCheckpointIntervalSteps(event.intervalSteps);
           setCheckpointCount(event.retainedCount);
           setCheckpointBytes(event.retainedBytes);
+        } else if (event.type === 'exportProgress') {
+          setExportProgress({
+            fraction:
+              event.totalRecomputeSteps > 0
+                ? event.recomputedSteps / event.totalRecomputeSteps / 2
+                : 0,
+            message: `書き出し用に再計算しています（${event.recomputedSteps}/${event.totalRecomputeSteps} ステップ）`,
+          });
+        } else if (event.type === 'exportReady') {
+          pendingExportStateRef.current?.resolve(event.snapshot);
+          pendingExportStateRef.current = null;
+        } else if (event.type === 'exportCancelled') {
+          pendingExportStateRef.current?.reject(new ExportCancelledError());
+          pendingExportStateRef.current = null;
         } else if (event.type === 'checkpointsExported') {
           checkpointBytesRef.current = event.retainedBytes;
           setCheckpointCount(event.retainedCount);
@@ -701,7 +1477,10 @@ export default function App() {
         } else if (event.type === 'error') {
           pendingExportRef.current?.reject(new Error(event.message));
           pendingExportRef.current = null;
+          pendingExportStateRef.current?.reject(new Error(event.message));
+          pendingExportStateRef.current = null;
           setSeekProgress(null);
+          setRecomputeProgress(null);
           setError(event.message);
           setIsGenerating(false);
           playingRef.current = false;
@@ -763,7 +1542,13 @@ export default function App() {
         initialConfig: request.config,
         initialProcess: request.process,
         frameBudgetBytes: request.frameMemoryBudgetBytes,
-        checkpointBudgetBytes: PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+        checkpointBudgetBytes: request.checkpointMemoryBudgetBytes,
+        dtMyr: request.dtMyr,
+        radiusKm: request.radiusKm,
+        seaLevelM: request.seaLevelM,
+        crustMode: request.crustMode,
+        manualCrustLayer: request.manualCrustLayer,
+        manualInitial: request.manualInitial,
       };
     }
     const worker = ensureWorker();
@@ -776,8 +1561,13 @@ export default function App() {
       process: request.process,
       durationMyr: request.durationMyr,
       frameMemoryBudgetBytes: request.frameMemoryBudgetBytes,
-      checkpointMemoryBudgetBytes:
-        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      checkpointMemoryBudgetBytes: request.checkpointMemoryBudgetBytes,
+      editLog: request.editLog,
+      dtMyr: request.dtMyr,
+      radiusKm: request.radiusKm,
+      seaLevelM: request.seaLevelM,
+      manualCrustLayer: request.manualCrustLayer,
+      manualInitial: request.manualInitial,
     } satisfies WorkerCommand);
   }, [request, ensureWorker]);
 
@@ -798,11 +1588,16 @@ export default function App() {
       setError(null);
       setFps(null);
       globe = createGlobe(globeContainerRef.current, world.grid, {
-        radiusKm: INITIAL_CONFIG.planet.radiusKm,
+        radiusKm: historyMetaRef.current?.radiusKm ?? INITIAL_CONFIG.planet.radiusKm,
         exaggeration,
         onFps: setFps,
         onSelectCell,
+        onPaintPoint: handlePaintPoint,
       });
+      globe.setPaintMode(
+        paintSettingsRef.current.tool !== 'select',
+        paintSettingsRef.current.radiusKm,
+      );
       globe.updateState(world.display);
       globe.setLayer(layer);
       globe.setOverlays(overlays);
@@ -820,7 +1615,7 @@ export default function App() {
       if (globeRef.current === globe) globeRef.current = null;
       mapRef.current = null;
     };
-  }, [world]);
+  }, [world, handlePaintPoint]);
 
   useEffect(() => {
     if (
@@ -841,11 +1636,17 @@ export default function App() {
           projection,
           overlays,
           onSelectCell,
+          onPaintPoint: handlePaintPoint,
           onCenterChange: (latitude, longitude) => {
             setCenterLatitude(latitude);
             setCenterLongitude(longitude);
           },
         },
+      );
+      map.setPaintMode(
+        paintSettingsRef.current.tool !== 'select',
+        paintSettingsRef.current.radiusKm,
+        historyMetaRef.current?.radiusKm ?? INITIAL_CONFIG.planet.radiusKm,
       );
       map.setCenter(centerLatitude, centerLongitude);
       if (selectedCell !== null) map.setSelectedCell(selectedCell);
@@ -853,7 +1654,7 @@ export default function App() {
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     }
-  }, [world, viewMode]);
+  }, [world, viewMode, handlePaintPoint]);
 
   useEffect(() => {
     viewModeRef.current = viewMode;
@@ -881,6 +1682,15 @@ export default function App() {
     globeRef.current?.setSelectedCell(selectedCell);
     mapRef.current?.setSelectedCell(selectedCell);
   }, [selectedCell]);
+  useEffect(() => {
+    const enabled = paintTool !== 'select';
+    globeRef.current?.setPaintMode(enabled, brushRadiusKm);
+    mapRef.current?.setPaintMode(
+      enabled,
+      brushRadiusKm,
+      historyMetaRef.current?.radiusKm ?? INITIAL_CONFIG.planet.radiusKm,
+    );
+  }, [paintTool, brushRadiusKm, world, viewMode]);
 
   const seekTo = useCallback(
     (timeMyr: number): void => {
@@ -1058,9 +1868,43 @@ export default function App() {
     return () => window.cancelAnimationFrame(animationFrame);
   }, [isPlaying, world, displayAt]);
 
+  /**
+   * Confirmation before an operation that regenerates the
+   * initial state and so discards the computed history and
+   * edit log (M7 finishing). No dialog when nothing would
+   * be lost. Cancelling must leave all state untouched, so
+   * callers ask before mutating anything (form values,
+   * locks, seed text included).
+   */
+  const confirmDiscard = (action: string, keptNote?: string): boolean =>
+    shouldProceed(
+      action,
+      {
+        completedSteps: completedStepsRef.current,
+        editCount: editLogRef.current.length,
+        eventCount: eventsRef.current.length,
+      },
+      (message) => window.confirm(message),
+      keptNote,
+    );
+
   const handleGenerate = (): void => {
     if (!seedIsValid || !durationIsValid || !frameBudgetIsValid || isGenerating)
       return;
+    if (
+      !confirmDiscard(
+        '初期状態の生成',
+        '分岐・保存した履歴と自動保存は残ります。',
+      )
+    ) {
+      return;
+    }
+    // A fresh generation is a new project: unknown fields
+    // preserved from a loaded file no longer apply.
+    preservedProjectRef.current = null;
+    saveHandleRef.current = null;
+    layersDirtyRef.current = true;
+    setIoWarnings([]);
     const nextSeed = parsedSeed;
     setRequest(
       makeRequest(
@@ -1080,8 +1924,13 @@ export default function App() {
           minFraction: plateMinFraction,
           maxFraction: plateMaxFraction,
           continentIntegrity,
+          manualSeeds: manualSeeds.length > 0 ? manualSeeds : undefined,
         },
-        { minSpeedCmYr, maxSpeedCmYr },
+        {
+          minSpeedCmYr,
+          maxSpeedCmYr,
+          manualMotion: manualMotion.length > 0 ? manualMotion : undefined,
+        },
         {
           motionAlpha,
           motionRelaxationTauMyr: motionTau,
@@ -1095,6 +1944,12 @@ export default function App() {
         },
         durationMyr,
         Math.round(frameBudgetMb * PLAYBACK_DEFAULTS.bytesPerMegabyte),
+        {
+          manualInitial: currentManualSpec({
+            plateId: undefined,
+            lockedPlateId: undefined,
+          }),
+        },
       ),
     );
   };
@@ -1102,6 +1957,375 @@ export default function App() {
   const handleRerollSeed = (): void => {
     const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
     setSeedText(String(nextSeed));
+  };
+
+  // ---- M7 stage C2: manual specification, locks, presets ----
+  // Manual initial edits define step 0, so applying one
+  // regenerates the initial state (computation resets).
+  const regenerateWith = (options: {
+    seed?: number;
+    manualInitial?: ManualInitialSpec;
+    seeds?: ManualPlateSeed[];
+    motionEntries?: ManualPlateMotion[];
+    crustMode?: 'auto' | 'manual';
+    manualCrustLayer?: ManualCrustLayer;
+  }): void => {
+    if (!durationIsValid || !frameBudgetIsValid || isGenerating) return;
+    layersDirtyRef.current = true;
+    setRequest(
+      makeRequest(
+        request.generation + 1,
+        subdivision,
+        options.seed ?? (seedIsValid ? parsedSeed : 1),
+        {
+          landFraction,
+          continentCount,
+          sizeVariation: continentVariation,
+          coastRoughness,
+        },
+        {
+          plateCountMin,
+          plateCountMax,
+          sizeVariation: plateVariation,
+          minFraction: plateMinFraction,
+          maxFraction: plateMaxFraction,
+          continentIntegrity,
+          manualSeeds:
+            options.seeds !== undefined && options.seeds.length > 0
+              ? options.seeds
+              : undefined,
+        },
+        {
+          minSpeedCmYr,
+          maxSpeedCmYr,
+          manualMotion:
+            options.motionEntries !== undefined &&
+            options.motionEntries.length > 0
+              ? options.motionEntries
+              : undefined,
+        },
+        currentProcessSettings(),
+        durationMyr,
+        Math.round(frameBudgetMb * PLAYBACK_DEFAULTS.bytesPerMegabyte),
+        {
+          crustMode: options.crustMode ?? 'auto',
+          manualCrustLayer: options.manualCrustLayer,
+          manualInitial: options.manualInitial,
+        },
+      ),
+    );
+  };
+
+  const currentManualSpec = (
+    overrides: Partial<ManualInitialSpec> = {},
+  ): ManualInitialSpec => {
+    const meta = historyMetaRef.current?.manualInitial;
+    return {
+      plateId: meta?.plateId,
+      lockedPlateId: meta?.lockedPlateId,
+      shapeLockedPlateIds: shapeLockedIds,
+      velocityLockedPlateIds: velocityLockedIds,
+      crustLockMask:
+        crustLockDraftRef.current?.mask ?? meta?.crustLockMask,
+      crustLockElevationM:
+        crustLockDraftRef.current?.elevationM ??
+        meta?.crustLockElevationM,
+      // Callers of currentManualSpec regenerate the initial
+      // state, which applies the crust lock region.
+      crustLockApplied:
+        crustLockDraftRef.current !== null ||
+        meta?.crustLockMask !== undefined
+          ? true
+          : undefined,
+      ...overrides,
+    };
+  };
+
+  const handleApplyPreset = (): void => {
+    const preset = PRESET_DEFAULTS[presetId];
+    setLandFraction(preset.crust.landFraction);
+    setContinentCount(preset.crust.continentCount);
+    setContinentVariation(preset.crust.sizeVariation);
+    setCoastRoughness(preset.crust.coastRoughness);
+    setPlateCountMin(preset.plates.plateCountMin);
+    setPlateCountMax(preset.plates.plateCountMax);
+    setPlateVariation(preset.plates.sizeVariation);
+    setPlateMinFraction(preset.plates.minFraction);
+    setPlateMaxFraction(preset.plates.maxFraction);
+    setContinentIntegrity(preset.plates.continentIntegrity);
+    setMinSpeedCmYr(preset.motion.minSpeedCmYr);
+    setMaxSpeedCmYr(preset.motion.maxSpeedCmYr);
+    // A preset only fills the generation form; nothing is
+    // lost until 「初期状態を生成」 runs, and that asks for
+    // confirmation first when a history would be discarded.
+    setIoMessage(
+      `プリセット「${preset.label}」を生成フォームへ反映しました（計算済みの履歴はまだ変わりません）。「初期状態を生成」で適用されます。`,
+    );
+  };
+
+  const handleApplySeeds = (): void => {
+    if (!confirmDiscard('シード点の適用')) return;
+    regenerateWith({
+      seeds: manualSeeds,
+      motionEntries: manualMotion,
+      manualInitial: currentManualSpec({ plateId: undefined, lockedPlateId: undefined }),
+    });
+  };
+
+  const handleApplyIdDraft = (): void => {
+    if (idDraftRef.current === null) return;
+    if (!confirmDiscard('プレートID塗りの適用')) return;
+    regenerateWith({
+      seeds: manualSeeds,
+      motionEntries: manualMotion,
+      manualInitial: currentManualSpec({
+        plateId: idDraftRef.current.slice(),
+        lockedPlateId: undefined,
+      }),
+    });
+  };
+
+  const handleApplyMotion = (): void => {
+    const radiusKm =
+      historyMetaRef.current?.radiusKm ?? PLANET_DEFAULTS.radiusKm;
+    const row = plateRows().find((entry) => entry.id === motionPlateId);
+    let maxSpeed = speedValueCmYr;
+    if (speedMode === 'centroid' && row !== undefined) {
+      const factor = surfaceSpeedCmYr(
+        poleToOmega(poleLatDeg, poleLonDeg, 1, poleClockwise, radiusKm),
+        row.centroid,
+        radiusKm,
+      );
+      if (factor < 1e-6) {
+        setIoMessage('極がプレート重心に近すぎるため重心速度から換算できません');
+        return;
+      }
+      maxSpeed = speedValueCmYr / factor;
+    }
+    if (!confirmDiscard('運動の手動指定の適用')) return;
+    const omega = poleToOmega(
+      poleLatDeg,
+      poleLonDeg,
+      maxSpeed,
+      poleClockwise,
+      radiusKm,
+    );
+    const entries = [
+      ...manualMotion.filter((entry) => entry.plateId !== motionPlateId),
+      {
+        plateId: motionPlateId,
+        omega,
+        velocityLocked: velocityLockedIds.includes(motionPlateId),
+      },
+    ];
+    setManualMotion(entries);
+    regenerateWith({
+      seeds: manualSeeds,
+      motionEntries: entries,
+      manualInitial: currentManualSpec(),
+    });
+  };
+
+  /**
+   * Lock toggles no longer regenerate the initial state
+   * (M7 finishing): computed history and edits survive.
+   * - Shape lock is a specification for the next
+   *   regeneration only, so toggling updates the UI state
+   *   and the saved manual spec in place.
+   * - Velocity lock additionally sends a velocityLock edit
+   *   to the worker, applied at the computation tip and
+   *   recorded in the edit log, so the plate holds omega0
+   *   from the next step and recompute/resume/branch/load
+   *   replay the toggle at the same step. The initial lock
+   *   specification in historyMeta stays as generated;
+   *   the edit log carries the mid-run change, which is
+   *   what makes save -> load reproduce the run exactly.
+   * - Crust lock apply/clear below likewise only records
+   *   or drops the mask (crustLockApplied=false until a
+   *   regeneration actually applies it).
+   */
+  const toggleLock = (kind: 'shape' | 'velocity', plateId: number): void => {
+    const toggle = (ids: number[]): number[] =>
+      ids.includes(plateId)
+        ? ids.filter((id) => id !== plateId)
+        : [...ids, plateId].sort((a, b) => a - b);
+    const meta = historyMetaRef.current;
+    if (kind === 'shape') {
+      const nextShape = toggle(shapeLockedIds);
+      setShapeLockedIds(nextShape);
+      if (meta !== null) {
+        // Pin the authoritative ID layer to the actual
+        // step-0 shapes when one exists: connectivity
+        // correction on reload then stays the identity
+        // whatever the lock set, instead of reviving an
+        // enclave the original generation had merged.
+        const pinShapes =
+          meta.manualInitial?.plateId !== undefined ||
+          meta.manualInitial?.lockedPlateId !== undefined;
+        historyMetaRef.current = {
+          ...meta,
+          manualInitial: {
+            ...meta.manualInitial,
+            ...(pinShapes
+              ? {
+                  plateId: step0PlateIds() ?? meta.manualInitial?.plateId,
+                  lockedPlateId: undefined,
+                }
+              : {}),
+            shapeLockedPlateIds: nextShape,
+          },
+        };
+      }
+      setIoMessage(
+        `プレート ${plateId} の形状ロックを${nextShape.includes(plateId) ? '有効' : '解除'}にしました（再生成せず、計算済みの履歴は保持されます。次回の再生成から効きます）`,
+      );
+      return;
+    }
+    const nextVelocity = toggle(velocityLockedIds);
+    const locked = nextVelocity.includes(plateId);
+    // A non-crust edit supersedes the redo stack in the
+    // worker; ask first when redo history would be lost.
+    if (
+      canRedo &&
+      !window.confirm(
+        '運動ロックの切替を編集ログに記録すると、やり直し（redo）の履歴が失われます。計算済みの履歴と編集ログは保持されます。よろしいですか？',
+      )
+    ) {
+      return;
+    }
+    setVelocityLockedIds(nextVelocity);
+    setManualMotion(
+      manualMotion.map((entry) => ({
+        ...entry,
+        velocityLocked: nextVelocity.includes(entry.plateId),
+      })),
+    );
+    sendCommand({
+      type: 'edit',
+      requestId: requestIdRef.current,
+      edit: { kind: 'velocityLock', plateId, locked },
+    });
+    setIoMessage(
+      `プレート ${plateId} の運動ロックを${locked ? '有効' : '解除'}にしました（再生成せず、現在のステップから${locked ? '初期の角速度 ω0 を保持' : '力のつり合いに従う運動に戻'}ります。計算済みの履歴は保持されます）`,
+    );
+  };
+
+  const handleApplyCrustLock = (): void => {
+    const draft = crustLockDraftRef.current;
+    const meta = historyMetaRef.current;
+    if (draft === null || meta === null) return;
+    historyMetaRef.current = {
+      ...meta,
+      manualInitial: {
+        ...meta.manualInitial,
+        crustLockMask: draft.mask.slice(),
+        crustLockElevationM: draft.elevationM.slice(),
+        // Recorded for the next regeneration; the current
+        // initial state and history are untouched.
+        crustLockApplied: false,
+      },
+    };
+    setCrustLockVersion((version) => version + 1);
+    setIoMessage(
+      '地殻ロックを記録しました（再生成せず、計算済みの履歴は保持されます。次回の再生成で塗った領域の標高が保持されます）',
+    );
+  };
+
+  const handleClearCrustLock = (): void => {
+    const meta = historyMetaRef.current;
+    crustLockDraftRef.current = null;
+    setCrustLockVersion((version) => version + 1);
+    if (meta !== null) {
+      historyMetaRef.current = {
+        ...meta,
+        manualInitial: {
+          ...meta.manualInitial,
+          crustLockMask: undefined,
+          crustLockElevationM: undefined,
+          crustLockApplied: undefined,
+        },
+      };
+    }
+    setIoMessage(
+      '地殻ロックを解除しました（再生成せず、計算済みの履歴は保持されます）',
+    );
+  };
+
+  /**
+   * Regenerate unlocked elements with a new seed (spec
+   * 4.7): shape-locked plates keep their exact cells,
+   * velocity-locked plates keep omega0, the crust lock
+   * region keeps its elevation; everything else — including
+   * manual seeds/motion of unlocked plates and a manual
+   * crust layer outside the lock — is re-rolled.
+   */
+  const handleRegenerateUnlocked = (): void => {
+    if (
+      !confirmDiscard(
+        'ロックした要素以外を再生成',
+        'ロックした形状・運動・地殻領域と、分岐・保存した履歴・自動保存は残ります。ロックされていない手動指定（シード点・手動運動）は再抽選されます。',
+      )
+    ) {
+      return;
+    }
+    const nextSeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
+    setSeedText(String(nextSeed));
+    const lockedShape = step0PlateIds();
+    const frame0 = step0Frame();
+    const entries = velocityLockedIds.flatMap((plateId) => {
+      const existing = manualMotion.find(
+        (entry) => entry.plateId === plateId,
+      );
+      if (existing !== undefined) {
+        return [{ ...existing, velocityLocked: true }];
+      }
+      // Locked after generation without a manual-motion
+      // entry: pin omega0 from the step-0 frame (Float32
+      // precision) instead of re-rolling it.
+      const slot = frame0?.plateIds.indexOf(plateId) ?? -1;
+      if (frame0 === null || slot < 0) return [];
+      return [
+        {
+          plateId,
+          omega: [
+            frame0.omega[slot * 3]!,
+            frame0.omega[slot * 3 + 1]!,
+            frame0.omega[slot * 3 + 2]!,
+          ] as [number, number, number],
+          velocityLocked: true,
+        },
+      ];
+    });
+    setManualMotion(entries);
+    setManualSeeds([]);
+    regenerateWith({
+      seed: nextSeed,
+      seeds: [],
+      motionEntries: entries,
+      manualInitial: {
+        lockedPlateId:
+          shapeLockedIds.length > 0 && lockedShape !== null
+            ? lockedShape
+            : undefined,
+        shapeLockedPlateIds: shapeLockedIds,
+        velocityLockedPlateIds: velocityLockedIds,
+        crustLockMask:
+          crustLockDraftRef.current?.mask ??
+          historyMetaRef.current?.manualInitial?.crustLockMask,
+        crustLockElevationM:
+          crustLockDraftRef.current?.elevationM ??
+          historyMetaRef.current?.manualInitial?.crustLockElevationM,
+        crustLockApplied:
+          crustLockDraftRef.current !== null ||
+          historyMetaRef.current?.manualInitial?.crustLockMask !==
+            undefined
+            ? true
+            : undefined,
+      },
+    });
+    setIoMessage(
+      `新しいシード ${nextSeed} でロックされていない要素を再生成しました`,
+    );
   };
 
   const updateOverlay = (key: keyof MapOverlays, value: boolean): void => {
@@ -1214,10 +2438,7 @@ export default function App() {
       checkpointBytesRef.current;
     const maxBytes = Math.max(
       0,
-      Math.min(
-        PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes,
-        headroom,
-      ),
+      Math.min(PLAYBACK_DEFAULTS.historyCheckpointStorageBudgetBytes, headroom),
     );
     return new Promise((resolve, reject) => {
       pendingExportRef.current = { resolve, reject };
@@ -1258,6 +2479,16 @@ export default function App() {
       positionMyr: positionRef.current,
       editLog: structuredClone(editLogRef.current),
       events: structuredClone(eventsRef.current),
+      radiusKm: meta.radiusKm,
+      seaLevelM: meta.seaLevelM,
+      crustMode: meta.crustMode,
+      manualCrustLayer: meta.manualCrustLayer
+        ? {
+            elevationM: meta.manualCrustLayer.elevationM?.slice(),
+            crustType: meta.manualCrustLayer.crustType?.slice(),
+          }
+        : undefined,
+      manualInitial: meta.manualInitial,
       frames: currentWorld.frameStore.allFrames(),
       checkpoints,
     };
@@ -1329,7 +2560,20 @@ export default function App() {
       initialProcess: { ...snapshot.initialProcess },
       frameBudgetBytes: snapshot.frameBudgetBytes,
       checkpointBudgetBytes: snapshot.checkpointBudgetBytes,
+      dtMyr: snapshot.dtMyr,
+      radiusKm: snapshot.radiusKm ?? snapshot.initialConfig.planet.radiusKm,
+      seaLevelM: snapshot.seaLevelM ?? PLANET_DEFAULTS.seaLevelM,
+      crustMode: snapshot.crustMode ?? 'auto',
+      manualCrustLayer: snapshot.manualCrustLayer,
+      manualInitial: snapshot.manualInitial,
     };
+    syncManualUi(snapshot.initialConfig, snapshot.manualInitial);
+    setVelocityLockedIds(
+      deriveVelocityLockedIds(snapshot.manualInitial, snapshot.editLog),
+    );
+    layersDirtyRef.current = snapshot.crustMode !== 'manual';
+    setCanUndo(snapshot.editLog.at(-1)?.edit.kind === 'crust');
+    setCanRedo(false);
     checkpointBytesRef.current = snapshot.checkpoints.reduce(
       (sum, checkpoint) => sum + checkpoint.buffer.byteLength,
       0,
@@ -1341,6 +2585,7 @@ export default function App() {
     setEvents(eventsRef.current);
     setEditLogCount(editLogRef.current.length);
     setActiveHistoryName(snapshot.name);
+    setProjectName(snapshot.name);
     applyProcessToUi(snapshot.process);
     setSeedText(String(snapshot.seed));
     setSubdivision(snapshot.subdivision);
@@ -1370,6 +2615,17 @@ export default function App() {
       totalSteps: snapshot.totalSteps,
       frameIntervalSteps: snapshot.frameIntervalSteps,
       process: { ...snapshot.initialProcess },
+      initParams: {
+        seed: snapshot.seed,
+        subdivision: snapshot.subdivision,
+        initialConfig: structuredClone(snapshot.initialConfig),
+        dtMyr: snapshot.dtMyr,
+        radiusKm:
+          snapshot.radiusKm ?? snapshot.initialConfig.planet.radiusKm,
+        seaLevelM: snapshot.seaLevelM ?? PLANET_DEFAULTS.seaLevelM,
+        manualCrustLayer: snapshot.manualCrustLayer,
+        manualInitial: snapshot.manualInitial,
+      },
     });
   };
   applySnapshotRef.current = applySnapshot;
@@ -1397,6 +2653,16 @@ export default function App() {
         snapshot.initialProcess,
         snapshot.durationMyr,
         snapshot.frameBudgetBytes,
+        {
+          planet: snapshot.initialConfig.planet,
+          checkpointMemoryBudgetBytes: snapshot.checkpointBudgetBytes,
+          dtMyr: snapshot.dtMyr,
+          radiusKm: snapshot.radiusKm ?? snapshot.initialConfig.planet.radiusKm,
+          seaLevelM: snapshot.seaLevelM,
+          crustMode: snapshot.crustMode,
+          manualCrustLayer: snapshot.manualCrustLayer,
+          manualInitial: snapshot.manualInitial,
+        },
       ),
     );
   };
@@ -1405,9 +2671,11 @@ export default function App() {
     const currentWorld = worldRef.current;
     if (currentWorld === null) return;
     const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    const discardedSteps = completedStepsRef.current - step;
     if (
+      discardedSteps > 0 &&
       !window.confirm(
-        `${step} ステップより後の履歴（フレーム・チェックポイント・イベント）を破棄して、ここから再開します。編集ログは残り、再計算で再適用されます。よろしいですか？`,
+        `${step} ステップより後の履歴 ${discardedSteps} ステップ分（フレーム・チェックポイント・イベント）を破棄して、ここから再開します。編集ログ ${editLogRef.current.length} 件は残り、再計算で再適用されます。よろしいですか？`,
       )
     ) {
       return;
@@ -1548,11 +2816,7 @@ export default function App() {
     if (meta === null) return;
     setStorageMessage('保存中…');
     void (async () => {
-      const snapshot = await snapshotCurrentAsync(
-        meta.id,
-        meta.name,
-        'saved',
-      );
+      const snapshot = await snapshotCurrentAsync(meta.id, meta.name, 'saved');
       if (snapshot === null) return;
       const result = await saveHistory(snapshot);
       setStorageMessage(
@@ -1568,8 +2832,9 @@ export default function App() {
 
   const handleRestoreHistory = (summary: HistorySummary): void => {
     if (
-      !window.confirm(
-        `「${summary.name}」を復元します。現在の未保存の履歴は失われます。よろしいですか？`,
+      !confirmDiscard(
+        `保存「${summary.name}」の復元`,
+        '分岐・他の保存した履歴と自動保存は残ります。',
       )
     ) {
       return;
@@ -1650,6 +2915,613 @@ export default function App() {
     );
   };
 
+
+  // ---- M7 stage A: project files, autosave, exports ----
+
+  const currentView = (): Record<string, unknown> => ({
+    mode: viewMode,
+    layer,
+    projection,
+    exaggeration,
+    centerLatitudeDeg: centerLatitude,
+    centerLongitudeDeg: centerLongitude,
+    overlays: { ...overlays },
+  });
+
+  /**
+   * Initial-state layers from the retained step-0 frame
+   * (spec 9.2 layers): the large arrays a future manual
+   * edit (stage B/C) starts from. Cached per frame so
+   * autosave does not re-deflate on every edit.
+   */
+  const initialLayers = (): Record<string, LayerData> | undefined => {
+    const frame = worldRef.current?.frameStore.first ?? null;
+    if (frame === null || frame.step !== 0) return undefined;
+    if (layersCacheRef.current?.frame === frame) {
+      return layersCacheRef.current.layers;
+    }
+    const cellCount = frame.elevationM.length;
+    const plateId = new Uint16Array(cellCount);
+    const crustType = new Uint8Array(cellCount);
+    for (let cell = 0; cell < cellCount; cell += 1) {
+      plateId[cell] = frame.plateIds[frame.plateIndex[cell]!]!;
+      crustType[cell] = frame.packedTypes[cell]! & 1;
+    }
+    const layers = {
+      initialElevationM: encodeLayer(frame.elevationM),
+      initialPlateId: encodeLayer(plateId),
+      initialCrustType: encodeLayer(crustType),
+    };
+    layersCacheRef.current = { frame, layers };
+    return layers;
+  };
+
+  /**
+   * The project describing the current run (or, before any
+   * generation, the current form settings). When a history
+   * is active its initial config/process are authoritative:
+   * sliders moved since generation belong to the next run,
+   * and later process changes are already in the edit log.
+   */
+  const buildCurrentProject = (): ProjectFile => {
+    const currentWorld = worldRef.current;
+    const meta = historyMetaRef.current;
+    if (currentWorld !== null && meta !== null) {
+      return buildProject({
+        name: projectName,
+        seed: currentWorld.seed,
+        subdivision: currentWorld.subdivision,
+        initialConfig: meta.initialConfig,
+        initialProcess: meta.initialProcess,
+        durationMyr: currentWorld.durationMyr,
+        dtMyr: meta.dtMyr,
+        radiusKm: meta.radiusKm,
+        seaLevelM: meta.seaLevelM,
+        frameMemoryBudgetBytes: meta.frameBudgetBytes,
+        checkpointMemoryBudgetBytes: meta.checkpointBudgetBytes,
+        editLog: editLogRef.current,
+        positionMyr: positionRef.current,
+        completedSteps: completedStepsRef.current,
+        view: currentView(),
+        // Preserved layers survive a load -> save round trip
+        // verbatim; only a changed initial state regenerates
+        // the known snapshot layers (custom layers merge).
+        layers: layersDirtyRef.current ? initialLayers() : undefined,
+        crustMode: meta.crustMode,
+        manualInitial: meta.manualInitial,
+        preserveFrom: preservedProjectRef.current,
+      });
+    }
+    return buildProject({
+      name: projectName,
+      seed: seedIsValid ? parsedSeed : 1,
+      subdivision,
+      initialConfig: {
+        planet: INITIAL_CONFIG.planet,
+        initial: {
+          crust: {
+            landFraction,
+            continentCount,
+            sizeVariation: continentVariation,
+            coastRoughness,
+          },
+          plates: {
+            plateCountMin,
+            plateCountMax,
+            sizeVariation: plateVariation,
+            minFraction: plateMinFraction,
+            maxFraction: plateMaxFraction,
+            continentIntegrity,
+          },
+          motion: { minSpeedCmYr, maxSpeedCmYr },
+        },
+      },
+      initialProcess: currentProcessSettings(),
+      durationMyr,
+      dtMyr: SIMULATION_DEFAULTS.dtMyr,
+      radiusKm: PLANET_DEFAULTS.radiusKm,
+      seaLevelM: PLANET_DEFAULTS.seaLevelM,
+      frameMemoryBudgetBytes: Math.round(
+        frameBudgetMb * PLAYBACK_DEFAULTS.bytesPerMegabyte,
+      ),
+      checkpointMemoryBudgetBytes:
+        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      editLog: [],
+      positionMyr: 0,
+      completedSteps: 0,
+      view: currentView(),
+      preserveFrom: preservedProjectRef.current,
+    });
+  };
+
+  const refreshAutosaves = useCallback((): void => {
+    listAutosaves()
+      .then(setAutosaves)
+      .catch(() => {
+        // Autosave listing is best-effort; saving reports
+        // its own errors.
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshAutosaves();
+  }, [refreshAutosaves]);
+
+  // Autosave (spec 9.3): 2 s debounce after an edit,
+  // keeping the most recent 10 versions. The first render
+  // is not an edit, so it does not write a version.
+  useEffect(() => {
+    if (autosaverRef.current === null) {
+      autosaverRef.current = new DebouncedAutosaver({
+        onSaved: (record) => {
+          setLastAutosaveAt(record.savedAt);
+          refreshAutosaves();
+        },
+        onError: (error) => setIoMessage(error.message),
+      });
+    }
+    if (!autosaveStartedRef.current) {
+      autosaveStartedRef.current = true;
+      return;
+    }
+    autosaverRef.current.schedule(() => buildCurrentProject());
+    // buildCurrentProject reads the states listed below.
+  }, [
+    projectName,
+    seedText,
+    subdivision,
+    landFraction,
+    continentCount,
+    continentVariation,
+    coastRoughness,
+    plateCountMin,
+    plateCountMax,
+    plateVariation,
+    plateMinFraction,
+    plateMaxFraction,
+    continentIntegrity,
+    minSpeedCmYr,
+    maxSpeedCmYr,
+    durationMyr,
+    frameBudgetMb,
+    motionAlpha,
+    motionTau,
+    seaLevelMode,
+    eventToggles,
+    volcanoEnabled,
+    erosionEnabled,
+    erosionCoefficientK,
+    hotspotCount,
+    hotspotSeed,
+    editLogCount,
+    shapeLockedIds,
+    velocityLockedIds,
+    crustLockVersion,
+    viewMode,
+    layer,
+    projection,
+    exaggeration,
+    refreshAutosaves,
+  ]);
+
+  const applyParsedProject = (parsed: ParsedProject): void => {
+    const { runtime } = parsed;
+    preservedProjectRef.current = parsed.project;
+    saveHandleRef.current = null;
+    setProjectName(runtime.name);
+    setIoWarnings(parsed.warnings);
+    setSeedText(String(runtime.seed));
+    setSubdivision(runtime.subdivision);
+    const crust = runtime.initialConfig.initial.crust;
+    setLandFraction(crust.landFraction);
+    setContinentCount(crust.continentCount);
+    setContinentVariation(crust.sizeVariation);
+    setCoastRoughness(crust.coastRoughness);
+    const plates = runtime.initialConfig.initial.plates;
+    setPlateCountMin(plates.plateCountMin);
+    setPlateCountMax(plates.plateCountMax);
+    setPlateVariation(plates.sizeVariation);
+    setPlateMinFraction(plates.minFraction);
+    setPlateMaxFraction(plates.maxFraction);
+    setContinentIntegrity(plates.continentIntegrity);
+    const motion = runtime.initialConfig.initial.motion;
+    setMinSpeedCmYr(motion.minSpeedCmYr);
+    setMaxSpeedCmYr(motion.maxSpeedCmYr);
+    applyProcessToUi(runtime.initialProcess);
+    setDurationMyr(runtime.durationMyr);
+    setFrameBudgetMb(
+      runtime.frameMemoryBudgetBytes / PLAYBACK_DEFAULTS.bytesPerMegabyte,
+    );
+    const view = runtime.view;
+    if (view.mode === '2d' || view.mode === '3d') setViewMode(view.mode);
+    if (typeof view.layer === 'string') {
+      setLayer(view.layer as DisplayLayer);
+    }
+    if (typeof view.projection === 'string') {
+      setProjection(view.projection as MapProjection);
+    }
+    if (typeof view.exaggeration === 'number') {
+      setExaggeration(view.exaggeration);
+    }
+    if (typeof view.centerLatitudeDeg === 'number') {
+      setCenterLatitude(view.centerLatitudeDeg);
+    }
+    if (typeof view.centerLongitudeDeg === 'number') {
+      setCenterLongitude(view.centerLongitudeDeg);
+    }
+    if (
+      typeof view.overlays === 'object' &&
+      view.overlays !== null &&
+      !Array.isArray(view.overlays)
+    ) {
+      setOverlays({
+        ...INITIAL_OVERLAYS,
+        ...(view.overlays as Partial<MapOverlays>),
+      });
+    }
+    layersDirtyRef.current = false;
+    syncManualUi(runtime.initialConfig, runtime.manualInitial);
+    setVelocityLockedIds(
+      deriveVelocityLockedIds(runtime.manualInitial, runtime.editLog),
+    );
+    pendingProjectEditLogRef.current = runtime.editLog;
+    pendingPositionRef.current =
+      runtime.positionMyr > 0 ? runtime.positionMyr : null;
+    setRequest(
+      makeRequest(
+        request.generation + 1,
+        runtime.subdivision,
+        runtime.seed,
+        crust,
+        plates,
+        motion,
+        runtime.initialProcess,
+        runtime.durationMyr,
+        runtime.frameMemoryBudgetBytes,
+        {
+          planet: runtime.initialConfig.planet,
+          checkpointMemoryBudgetBytes: runtime.checkpointMemoryBudgetBytes,
+          editLog: runtime.editLog,
+          dtMyr: runtime.dtMyr,
+          radiusKm: runtime.radiusKm,
+          seaLevelM: runtime.seaLevelM,
+          crustMode: runtime.crustMode,
+          manualCrustLayer: runtime.manualCrustLayer,
+          manualInitial: runtime.manualInitial,
+        },
+      ),
+    );
+    setIoMessage(
+      `プロジェクト「${runtime.name}」を読み込みました（編集ログ ${runtime.editLog.length} 件）。「計算開始」で同じ実行を再現します。`,
+    );
+  };
+
+  // Restore the saved playback position once computation
+  // has reached it again after a project load.
+  useEffect(() => {
+    const target = pendingPositionRef.current;
+    if (target !== null && computedTimeMyr >= target) {
+      pendingPositionRef.current = null;
+      seekTo(target);
+    }
+  }, [computedTimeMyr, seekTo]);
+
+  const handleSaveProjectDownload = (): void => {
+    try {
+      const project = buildCurrentProject();
+      downloadText(
+        serializeProject(project),
+        `${projectName || IO_DEFAULTS.defaultProjectName}.tectosim.json`,
+      );
+      setIoMessage('プロジェクトファイルをダウンロードしました');
+    } catch (caught) {
+      setIoMessage(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
+  const handleSaveProjectOverwrite = (): void => {
+    void (async () => {
+      const project = buildCurrentProject();
+      const blob = new Blob([serializeProject(project)], {
+        type: 'application/json',
+      });
+      let handle = saveHandleRef.current;
+      if (handle === null) {
+        handle = await pickSaveFile(
+          `${projectName || IO_DEFAULTS.defaultProjectName}.tectosim.json`,
+          'tectosim project',
+          { 'application/json': ['.tectosim.json', '.json'] },
+        );
+        if (handle === null) {
+          setIoMessage(
+            '上書き保存先を選べませんでした。ダウンロード保存を使ってください',
+          );
+          return;
+        }
+        saveHandleRef.current = handle;
+      }
+      await writeToHandle(handle, blob);
+      setIoMessage(`「${handle.name}」に上書き保存しました`);
+    })().catch((caught: unknown) => {
+      setIoMessage(caught instanceof Error ? caught.message : String(caught));
+    });
+  };
+
+  const handleOpenFile = (file: File): void => {
+    if (/\.(png|jpe?g|raw)$/i.test(file.name)) {
+      handleImportImage(file);
+      return;
+    }
+    void (async () => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const isZip = bytes.length > 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+      if (file.name.endsWith('.tectohist') || isZip) {
+        // Fully validated before anything is applied, so a
+        // corrupt history file leaves the running state
+        // untouched.
+        const imported = await importHistoryFile(bytes);
+        if (
+          !confirmDiscard(
+            `履歴ファイル「${file.name}」の読み込み`,
+            '分岐・保存した履歴と自動保存は残ります。',
+          )
+        ) {
+          setIoMessage('読み込みをキャンセルしました（現在の履歴はそのままです）');
+          return;
+        }
+        preservedProjectRef.current = imported.project;
+        setProjectName(
+          typeof imported.project.meta.name === 'string'
+            ? imported.project.meta.name
+            : imported.snapshot.name,
+        );
+        setIoWarnings(imported.warnings);
+        if (imported.snapshot.manualCrustLayer === undefined) {
+          const runtime = parseProjectValue(imported.project).runtime;
+          imported.snapshot.crustMode ??= runtime.crustMode;
+          imported.snapshot.manualCrustLayer = runtime.manualCrustLayer;
+          imported.snapshot.manualInitial ??= runtime.manualInitial;
+        }
+        restoreSnapshot(imported.snapshot);
+        layersDirtyRef.current = false;
+        setIoMessage(
+          `履歴ファイル「${file.name}」を読み込みました（${imported.snapshot.completedSteps} ステップ計算済み）`,
+        );
+        return;
+      }
+      const parsed = parseProject(new TextDecoder().decode(bytes));
+      if (
+        !confirmDiscard(
+          `プロジェクト「${parsed.runtime.name}」の読み込み`,
+          '分岐・保存した履歴と自動保存は残ります。',
+        )
+      ) {
+        setIoMessage('読み込みをキャンセルしました（現在の履歴はそのままです）');
+        return;
+      }
+      applyParsedProject(parsed);
+    })().catch((caught: unknown) => {
+      setIoMessage(
+        `読み込めませんでした: ${caught instanceof Error ? caught.message : String(caught)}`,
+      );
+    });
+  };
+
+  const handleRestoreAutosave = (summary: AutosaveSummary): void => {
+    loadAutosave(summary.id)
+      .then((project) => {
+        const parsed = parseProjectValue(project);
+        if (
+          !confirmDiscard(
+            '自動保存の復元',
+            '分岐・保存した履歴と他の自動保存は残ります。',
+          )
+        ) {
+          setIoMessage('復元をキャンセルしました（現在の履歴はそのままです）');
+          return;
+        }
+        applyParsedProject(parsed);
+      })
+      .catch((caught: unknown) => {
+        setIoMessage(caught instanceof Error ? caught.message : String(caught));
+      });
+  };
+
+  const handleExportHistoryFile = (): void => {
+    const meta = historyMetaRef.current;
+    if (meta === null) return;
+    setIoMessage('履歴ファイルを書き出しています…');
+    void (async () => {
+      const snapshot = await snapshotCurrentAsync(meta.id, meta.name, 'saved');
+      if (snapshot === null) return;
+      const exported = await exportHistoryFile(
+        snapshot,
+        buildCurrentProject(),
+        (message) => setIoMessage(message),
+      );
+      downloadBytes(
+        exported.bytes,
+        `${projectName || IO_DEFAULTS.defaultProjectName}.tectohist`,
+        'application/zip',
+      );
+      setIoMessage(
+        `履歴ファイルを書き出しました（${(exported.bytes.byteLength / PLAYBACK_DEFAULTS.bytesPerMegabyte).toFixed(1)} MB、フレーム${exported.storedFrames}件・チェックポイント${exported.storedCheckpoints}件${exported.thinnedFrames || exported.thinnedCheckpoints ? '、容量のため間引きあり' : ''}）`,
+      );
+    })().catch((caught: unknown) => {
+      setIoMessage(caught instanceof Error ? caught.message : String(caught));
+    });
+  };
+
+  const requestExportState = (step: number): Promise<ExportSnapshot> =>
+    new Promise((resolve, reject) => {
+      pendingExportStateRef.current = { resolve, reject };
+      sendCommand({
+        type: 'exportState',
+        requestId: requestIdRef.current,
+        step,
+      });
+    });
+
+  const handleExport = (): void => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null || exportProgress !== null) return;
+    const step = Math.round(positionRef.current / currentWorld.dtMyr);
+    if (step > completedStepsRef.current) {
+      setIoMessage(
+        `ステップ ${step} はまだ計算されていません（計算済み ${completedStepsRef.current}）`,
+      );
+      return;
+    }
+    const signal = { cancelled: false };
+    exportSignalRef.current = signal;
+    const control: ExportControl = {
+      signal,
+      onProgress: (fraction, message) =>
+        setExportProgress({ fraction: 0.5 + fraction / 2, message }),
+    };
+    setExportProgress({ fraction: 0, message: '書き出しを準備しています' });
+    void (async () => {
+      const snapshot = await requestExportState(step);
+      const grid = currentWorld.grid;
+      const baseName = `${projectName || IO_DEFAULTS.defaultProjectName}-step${step}`;
+      const raster = {
+        width: Math.min(
+          PARAMETER_RANGES.exportImageWidth.max,
+          Math.max(2, Math.round(exportWidth) || 2),
+        ),
+        height: Math.min(
+          PARAMETER_RANGES.exportImageHeight.max,
+          Math.max(2, Math.round(exportHeight) || 2),
+        ),
+      };
+      if (exportFormat === 'png16' || exportFormat === 'png16-reimport') {
+        const reimport = exportFormat === 'png16-reimport';
+        const { png, metadata } = await exportHeightmapPng16(
+          grid,
+          snapshot,
+          {
+            ...raster,
+            elevationMinM: exportElevationMin,
+            elevationMaxM: exportElevationMax,
+            source: reimport ? 'base' : 'elevation',
+          },
+          control,
+        );
+        const suffix = reimport ? 'heightmap-reimport' : 'heightmap';
+        downloadBytes(png, `${baseName}-${suffix}.png`, 'image/png');
+        downloadText(
+          `${JSON.stringify(metadata, null, 2)}\n`,
+          `${baseName}-${suffix}.json`,
+        );
+      } else if (
+        exportFormat === 'raw-int16' ||
+        exportFormat === 'raw-float32'
+      ) {
+        const { raw, metadata } = await exportHeightmapRaw(
+          grid,
+          snapshot,
+          {
+            ...raster,
+            dataType: exportFormat === 'raw-int16' ? 'int16' : 'float32',
+          },
+          control,
+        );
+        downloadBytes(
+          raw,
+          `${baseName}-heightmap.raw`,
+          'application/octet-stream',
+        );
+        downloadText(
+          `${JSON.stringify(metadata, null, 2)}\n`,
+          `${baseName}-heightmap.json`,
+        );
+      } else if (
+        exportFormat === 'color-png' ||
+        exportFormat === 'color-jpeg'
+      ) {
+        const { rgba, png } = await exportColorImage(
+          grid,
+          snapshot,
+          {
+            ...raster,
+            layer: exportLayer,
+            projection: exportProjection,
+            centerLatitudeDeg: centerLatitude,
+            centerLongitudeDeg: centerLongitude,
+          },
+          control,
+        );
+        if (exportFormat === 'color-png') {
+          downloadBytes(png, `${baseName}-${exportLayer}.png`, 'image/png');
+        } else {
+          const canvas = document.createElement('canvas');
+          canvas.width = raster.width;
+          canvas.height = raster.height;
+          const context = canvas.getContext('2d');
+          if (context === null) throw new Error('canvasが使えません');
+          context.putImageData(
+            new ImageData(rgba, raster.width, raster.height),
+            0,
+            0,
+          );
+          const blob = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob(resolve, 'image/jpeg', 0.92),
+          );
+          if (blob === null) throw new Error('JPEGを生成できませんでした');
+          downloadBytes(
+            new Uint8Array(await blob.arrayBuffer()),
+            `${baseName}-${exportLayer}.jpg`,
+            'image/jpeg',
+          );
+        }
+      } else if (exportFormat === 'glb') {
+        const glb = await exportGlb(grid, snapshot, { exaggeration }, control);
+        downloadBytes(glb, `${baseName}.glb`, 'model/gltf-binary');
+      } else if (exportFormat === 'obj') {
+        const obj = await exportObj(grid, snapshot, { exaggeration }, control);
+        downloadText(obj, `${baseName}.obj`, 'text/plain');
+      } else if (exportFormat === 'cells-csv') {
+        downloadText(
+          await exportCellsCsv(grid, snapshot, control),
+          `${baseName}-cells.csv`,
+          'text/csv',
+        );
+      } else if (exportFormat === 'cells-json') {
+        downloadText(
+          await exportCellsJson(grid, snapshot, control),
+          `${baseName}-cells.json`,
+        );
+      } else {
+        downloadText(
+          await exportPlateInfoJson(
+            grid,
+            snapshot,
+            currentWorld.frameStore.allFrames(),
+            eventsRef.current,
+            control,
+          ),
+          `${baseName}-plates.json`,
+        );
+      }
+      setIoMessage(
+        `${EXPORT_FORMAT_LABELS[exportFormat]}を書き出しました（ステップ ${step}、${snapshot.timeMyr.toFixed(0)} Myr）`,
+      );
+    })()
+      .catch((caught: unknown) => {
+        setIoMessage(
+          caught instanceof ExportCancelledError
+            ? '書き出しを中止しました'
+            : `書き出しに失敗しました: ${caught instanceof Error ? caught.message : String(caught)}`,
+        );
+      })
+      .finally(() => setExportProgress(null));
+  };
+
+  const handleCancelExport = (): void => {
+    exportSignalRef.current.cancelled = true;
+    sendCommand({ type: 'cancelExport', requestId: requestIdRef.current });
+  };
+
   // Debug/verification hook for browser checks.
   useEffect(() => {
     const hook = {
@@ -1662,10 +3534,146 @@ export default function App() {
         checkpoints: checkpointCount,
         branches: branches.length,
         activeHistoryName,
+        projectName,
+        autosaves: autosaves.length,
+        exporting: exportProgress !== null,
+        ioMessage,
+        canUndo,
+        canRedo,
+        paintTool,
+        recomputing: recomputeProgress !== null,
       }),
     };
     (window as unknown as { __tectosim?: typeof hook }).__tectosim = hook;
-  }, [branches, activeHistoryName, checkpointCount]);
+  }, [
+    branches,
+    activeHistoryName,
+    checkpointCount,
+    projectName,
+    autosaves,
+    exportProgress,
+    ioMessage,
+    canUndo,
+    canRedo,
+    paintTool,
+    recomputeProgress,
+  ]);
+
+  keyboardActionRef.current = {
+    playPause: handlePlayPause,
+    frameStep: handleFrameStep,
+    speedStep: (direction) =>
+      handleSpeedChange(speed * (direction > 0 ? 2 : 0.5)),
+    setViewMode,
+  };
+
+  // Manual initial tools act on step 0 only (spec 4.5):
+  // ID painting and crust-lock painting edit drafts that
+  // the apply buttons turn into a regenerated initial
+  // state; seed/pole clicks fill the forms.
+  manualToolActionRef.current = (center, phase) => {
+    const currentWorld = worldRef.current;
+    if (currentWorld === null) return;
+    const latDeg = (Math.asin(Math.min(1, Math.max(-1, center[2]))) * 180) / Math.PI;
+    const lonDeg = (Math.atan2(center[1], center[0]) * 180) / Math.PI;
+    if (paintTool === 'seedPoint') {
+      if (phase !== 'start') return;
+      if (manualSeeds.length === 0) {
+        setManualSeeds([{ latDeg, lonDeg, weight: 1 }]);
+        setSelectedSeed(0);
+      } else {
+        setManualSeeds(
+          manualSeeds.map((seed, index) =>
+            index === selectedSeed ? { ...seed, latDeg, lonDeg } : seed,
+          ),
+        );
+      }
+      return;
+    }
+    if (paintTool === 'polePoint') {
+      if (phase !== 'start') return;
+      setPoleLatDeg(Math.round(latDeg * 10) / 10);
+      setPoleLonDeg(Math.round(lonDeg * 10) / 10);
+      return;
+    }
+    if (phase === 'end') return;
+    const grid = currentWorld.grid;
+    const radiusKm =
+      historyMetaRef.current?.radiusKm ?? PLANET_DEFAULTS.radiusKm;
+    const cosRadius = Math.cos(brushRadiusKm / radiusKm);
+    const withinBrush = (cell: number): boolean =>
+      grid.positions[cell * 3]! * center[0] +
+        grid.positions[cell * 3 + 1]! * center[1] +
+        grid.positions[cell * 3 + 2]! * center[2] >=
+      cosRadius;
+    if (paintTool === 'plateId') {
+      if (idDraftRef.current === null) {
+        idDraftRef.current = step0PlateIds();
+        if (idDraftRef.current === null) return;
+      }
+      const draft = idDraftRef.current;
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        if (withinBrush(cell)) draft[cell] = plateIdTarget;
+      }
+      setIdDraftVersion((version) => version + 1);
+      return;
+    }
+    if (paintTool === 'crustLock') {
+      const frame = step0Frame();
+      if (frame === null) return;
+      if (crustLockDraftRef.current === null) {
+        crustLockDraftRef.current = {
+          mask: new Uint8Array(grid.cellCount),
+          elevationM: new Int16Array(grid.cellCount),
+        };
+      }
+      const draft = crustLockDraftRef.current;
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        if (!withinBrush(cell)) continue;
+        draft.mask[cell] = 1;
+        draft.elevationM[cell] = frame.elevationM[cell]!;
+      }
+      setCrustLockVersion((version) => version + 1);
+    }
+  };
+
+  const generationWarnings = validateGenerationSettings({
+    crust: {
+      landFraction,
+      continentCount,
+      sizeVariation: continentVariation,
+      coastRoughness,
+    },
+    plates: {
+      plateCountMin,
+      plateCountMax,
+      sizeVariation: plateVariation,
+      minFraction: plateMinFraction,
+      maxFraction: plateMaxFraction,
+      continentIntegrity,
+      manualSeeds,
+    },
+    motion: { minSpeedCmYr, maxSpeedCmYr, manualMotion },
+    manualPlateCount:
+      idDraftRef.current === null
+        ? undefined
+        : idDraftRef.current.reduce(
+            (max, id) => Math.max(max, id),
+            0,
+          ) + 1,
+    shapeLockedPlateIds: shapeLockedIds,
+    velocityLockedPlateIds: velocityLockedIds,
+    crustLockCellCount:
+      crustLockDraftRef.current === null
+        ? undefined
+        : crustLockDraftRef.current.mask.reduce(
+            (sum, value) => sum + value,
+            0,
+          ),
+  });
+  const rows = plateRows();
+  void idDraftVersion;
+  void crustLockVersion;
 
   const activeCell =
     world !== null && selectedCell !== null
@@ -1683,7 +3691,25 @@ export default function App() {
       : null;
 
   return (
-    <main className="globe-app">
+    <main
+      className="globe-app"
+      onDragOver={(event) => {
+        event.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragOver(false);
+        const file = event.dataTransfer.files?.[0];
+        if (file) handleOpenFile(file);
+      }}
+    >
+      {dragOver && (
+        <div className="drop-overlay" aria-hidden="true">
+          プロジェクト／履歴／画像ファイルをドロップして開く・取り込む
+        </div>
+      )}
       <div
         className={`viewer-surface ${viewMode === '3d' ? 'viewer-active' : 'viewer-hidden'}`}
         ref={globeContainerRef}
@@ -1697,8 +3723,8 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M6</span>
-          <h1>時間管理と再生</h1>
+          <span className="eyebrow">TECTOSIM · M7-C2</span>
+          <h1>プレート手動指定・ロックと再生成</h1>
         </div>
 
         <div className="view-switch" role="group" aria-label="表示モード">
@@ -1758,6 +3784,31 @@ export default function App() {
             </div>
           </label>
 
+          <label className="compact-field">
+            <span>プリセット</span>
+            <div className="seed-input-row">
+              <select
+                value={presetId}
+                onChange={(event) =>
+                  setPresetId(event.target.value as PresetId)
+                }
+              >
+                {(Object.keys(PRESET_DEFAULTS) as PresetId[]).map((id) => (
+                  <option key={id} value={id}>
+                    {PRESET_DEFAULTS[id].label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleApplyPreset}
+              >
+                フォームへ反映
+              </button>
+            </div>
+          </label>
+
           <div
             className="settings-tabs"
             role="tablist"
@@ -1778,8 +3829,8 @@ export default function App() {
           </div>
           <div className="mode-indicators">
             <span className="mode-auto">自動</span>
-            <span className="mode-manual" aria-disabled="true">
-              手動 · M7
+            <span className="mode-manual">
+              地殻・プレート形状・運動とも手動指定可
             </span>
           </div>
 
@@ -1920,6 +3971,585 @@ export default function App() {
           >
             {isGenerating ? '生成中…' : '初期状態を生成'}
           </button>
+          {generationWarnings.length > 0 && (
+            <div className="validation-warnings" role="alert">
+              <strong>実行前検証</strong>
+              <ul>
+                {generationWarnings.map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+
+        <section className="simulation-section" aria-label="プレート手動指定とロック">
+          <div className="section-heading">
+            <h2>プレート手動指定・ロック</h2>
+            <span>M7-C2</span>
+          </div>
+          <p className="field-note">
+            初期状態（ステップ0）への指定です。適用すると初期状態から再生成されます（計算済みの履歴や編集が失われる場合は実行前に確認します）。ID塗りは保存されるIDレイヤーが正で、シード点は作成の補助です。
+          </p>
+          <h3>シード点</h3>
+          {manualSeeds.map((seed, index) => (
+            <div className="seed-input-row" key={index}>
+              <button
+                type="button"
+                className={selectedSeed === index ? 'selected' : ''}
+                onClick={() => setSelectedSeed(index)}
+              >
+                {index + 1}
+              </button>
+              <input
+                type="number"
+                aria-label={`シード点${index + 1} 緯度`}
+                value={Math.round(seed.latDeg * 10) / 10}
+                onChange={(event) =>
+                  setManualSeeds(
+                    manualSeeds.map((entry, i) =>
+                      i === index
+                        ? { ...entry, latDeg: Number(event.target.value) }
+                        : entry,
+                    ),
+                  )
+                }
+              />
+              <input
+                type="number"
+                aria-label={`シード点${index + 1} 経度`}
+                value={Math.round(seed.lonDeg * 10) / 10}
+                onChange={(event) =>
+                  setManualSeeds(
+                    manualSeeds.map((entry, i) =>
+                      i === index
+                        ? { ...entry, lonDeg: Number(event.target.value) }
+                        : entry,
+                    ),
+                  )
+                }
+              />
+              <input
+                type="number"
+                aria-label={`シード点${index + 1} 重み`}
+                step="0.1"
+                min="0.1"
+                value={seed.weight}
+                onChange={(event) =>
+                  setManualSeeds(
+                    manualSeeds.map((entry, i) =>
+                      i === index
+                        ? { ...entry, weight: Number(event.target.value) }
+                        : entry,
+                    ),
+                  )
+                }
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  setManualSeeds(
+                    manualSeeds.filter((_, i) => i !== index),
+                  )
+                }
+              >
+                削除
+              </button>
+            </div>
+          ))}
+          <div className="seed-input-row">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                setManualSeeds([
+                  ...manualSeeds,
+                  { latDeg: 0, lonDeg: 0, weight: 1 },
+                ]);
+                setSelectedSeed(manualSeeds.length);
+              }}
+            >
+              シード点を追加
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={manualSeeds.length < 2}
+              onClick={handleApplySeeds}
+            >
+              シード点で生成
+            </button>
+          </div>
+          <p className="field-note">
+            ツール「シード点」で地図をクリックすると選択中の点が移動します。
+          </p>
+          <h3>ID塗り</h3>
+          <label className="compact-field">
+            <span>塗るプレートID</span>
+            <input
+              type="number"
+              min="0"
+              value={plateIdTarget}
+              onChange={(event) =>
+                setPlateIdTarget(Math.max(0, Math.round(Number(event.target.value))))
+              }
+            />
+          </label>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={idDraftRef.current === null}
+            onClick={handleApplyIdDraft}
+          >
+            ID塗りを適用（連結性補正つき）
+          </button>
+          <h3>プレート一覧（初期状態）</h3>
+          <table className="plate-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>面積</th>
+                <th>大陸</th>
+                <th>極 lat/lon</th>
+                <th>最大速度</th>
+                <th>重心速度</th>
+                <th>形状🔒</th>
+                <th>運動🔒</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.id}</td>
+                  <td>{(row.areaFraction * 100).toFixed(1)}%</td>
+                  <td>{(row.continentFraction * 100).toFixed(0)}%</td>
+                  <td>
+                    {row.poleLatDeg.toFixed(0)}°/{row.poleLonDeg.toFixed(0)}°
+                  </td>
+                  <td>{row.maxSpeedCmYr.toFixed(1)}</td>
+                  <td>{row.centroidSpeedCmYr.toFixed(1)}</td>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`プレート${row.id} 形状ロック`}
+                      checked={shapeLockedIds.includes(row.id)}
+                      onChange={() => toggleLock('shape', row.id)}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`プレート${row.id} 運動ロック`}
+                      checked={velocityLockedIds.includes(row.id)}
+                      onChange={() => toggleLock('velocity', row.id)}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="field-note">
+            速度は cm/yr。ロック切替は再生成しません（形状ロックは次回の再生成から、運動ロックは現在のステップから効きます）。計算済みの履歴と編集は保持されます。
+          </p>
+          <h3>運動の手動指定</h3>
+          <label className="compact-field">
+            <span>プレート</span>
+            <select
+              value={motionPlateId}
+              onChange={(event) => {
+                const id = Number(event.target.value);
+                setMotionPlateId(id);
+                const row = rows.find((entry) => entry.id === id);
+                if (row !== undefined) {
+                  setPoleLatDeg(Math.round(row.poleLatDeg * 10) / 10);
+                  setPoleLonDeg(Math.round(row.poleLonDeg * 10) / 10);
+                  setPoleClockwise(false);
+                  setSpeedValueCmYr(
+                    Math.round(
+                      (speedMode === 'max'
+                        ? row.maxSpeedCmYr
+                        : row.centroidSpeedCmYr) * 10,
+                    ) / 10,
+                  );
+                }
+              }}
+            >
+              {rows.map((row) => (
+                <option key={row.id} value={row.id}>
+                  プレート {row.id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="seed-input-row">
+            <input
+              type="number"
+              aria-label="極 緯度"
+              value={poleLatDeg}
+              onChange={(event) => setPoleLatDeg(Number(event.target.value))}
+            />
+            <input
+              type="number"
+              aria-label="極 経度"
+              value={poleLonDeg}
+              onChange={(event) => setPoleLonDeg(Number(event.target.value))}
+            />
+            <select
+              aria-label="回転方向"
+              value={poleClockwise ? 'cw' : 'ccw'}
+              onChange={(event) =>
+                setPoleClockwise(event.target.value === 'cw')
+              }
+            >
+              <option value="ccw">反時計回り</option>
+              <option value="cw">時計回り</option>
+            </select>
+          </div>
+          <div className="seed-input-row">
+            <select
+              aria-label="速度の指定方法"
+              value={speedMode}
+              onChange={(event) =>
+                setSpeedMode(event.target.value as 'max' | 'centroid')
+              }
+            >
+              <option value="max">最大表面速度</option>
+              <option value="centroid">重心の表面速度</option>
+            </select>
+            <input
+              type="number"
+              aria-label="速度 cm/yr"
+              step="0.1"
+              min="0"
+              value={speedValueCmYr}
+              onChange={(event) =>
+                setSpeedValueCmYr(Number(event.target.value))
+              }
+            />
+            <span>cm/yr</span>
+          </div>
+          <p className="field-note">
+            ツール「回転軸」で地図をクリックすると極が移動します。最大・重心の両速度は一覧表に表示されます。
+          </p>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={handleApplyMotion}
+          >
+            運動を適用
+          </button>
+          <h3>地殻ロック・再生成</h3>
+          <p className="field-note">
+            ツール「地殻ロック」で塗った領域（
+            {crustLockDraftRef.current === null
+              ? 0
+              : crustLockDraftRef.current.mask.reduce(
+                  (sum, value) => sum + value,
+                  0,
+                )}
+            セル）はマスクとして保存され、再生成でも標高が保持されます。
+          </p>
+          <div className="seed-input-row">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={handleApplyCrustLock}
+            >
+              地殻ロックを適用
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={handleClearCrustLock}
+            >
+              地殻ロックを解除
+            </button>
+          </div>
+          <button
+            type="button"
+            className="generate-button"
+            onClick={handleRegenerateUnlocked}
+          >
+            ロックした要素以外を再生成
+          </button>
+        </section>
+
+
+        <section className="simulation-section" aria-label="プレート手動指定・ロックと再生成">
+          <div className="section-heading">
+            <h2>手描き・取り込み</h2>
+            <span>M7-C2</span>
+          </div>
+          <label className="compact-field">
+            <span>ツール</span>
+            <select
+              value={paintTool}
+              onChange={(event) =>
+                setPaintTool(
+                  event.target.value as
+                    | 'select'
+                    | 'elevation'
+                    | 'crustType'
+                    | 'eraser'
+                    | 'fill'
+                    | 'smooth'
+                    | 'plateId'
+                    | 'crustLock'
+                    | 'seedPoint'
+                    | 'polePoint',
+                )
+              }
+            >
+              <option value="select">選択（回転・移動）</option>
+              <option value="elevation">標高ブラシ</option>
+              <option value="crustType">地殻タイプブラシ</option>
+              <option value="eraser">消しゴム（海洋に戻す）</option>
+              <option value="fill">塗りつぶし（連結した同地殻タイプ）</option>
+              <option value="smooth">平滑化（近傍平均へ寄せる）</option>
+              <option value="plateId">プレートID塗り（初期状態）</option>
+              <option value="crustLock">地殻ロック塗り（初期状態）</option>
+              <option value="seedPoint">シード点（クリックで移動）</option>
+              <option value="polePoint">回転軸（クリックで極を設定）</option>
+            </select>
+          </label>
+          {paintTool !== 'fill' && (
+            <Slider
+              label="ブラシ半径"
+            min={PARAMETER_RANGES.brushRadiusKm.min}
+            max={PARAMETER_RANGES.brushRadiusKm.max}
+            step={10}
+            value={brushRadiusKm}
+              unit=" km"
+              onChange={setBrushRadiusKm}
+            />
+          )}
+          <Slider
+            label="強さ"
+            min={PARAMETER_RANGES.brushStrength.min}
+            max={PARAMETER_RANGES.brushStrength.max}
+            step={0.05}
+            value={brushStrength}
+            onChange={setBrushStrength}
+          />
+          {paintTool === 'fill' && (
+            <label className="compact-field">
+              <span>塗りつぶす属性</span>
+              <select
+                value={fillAttribute}
+                onChange={(event) =>
+                  setFillAttribute(
+                    event.target.value as 'elevation' | 'crustType',
+                  )
+                }
+              >
+                <option value="crustType">地殻タイプ</option>
+                <option value="elevation">標高</option>
+              </select>
+            </label>
+          )}
+          {(paintTool === 'elevation' ||
+            (paintTool === 'fill' && fillAttribute === 'elevation')) && (
+            <Slider
+              label="目標標高（海面基準）"
+              min={PARAMETER_RANGES.brushElevationM.min}
+              max={PARAMETER_RANGES.brushElevationM.max}
+              step={100}
+              value={brushElevationM}
+              unit=" m"
+              onChange={setBrushElevationM}
+            />
+          )}
+          {(paintTool === 'crustType' ||
+            (paintTool === 'fill' && fillAttribute === 'crustType')) && (
+            <label className="compact-field">
+              <span>塗る地殻</span>
+              <select
+                value={brushCrustType}
+                onChange={(event) =>
+                  setBrushCrustType(Number(event.target.value))
+                }
+              >
+                <option value={1}>大陸地殻</option>
+                <option value={0}>海洋地殻</option>
+              </select>
+            </label>
+          )}
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={!canUndo}
+              onClick={handleUndo}
+            >
+              取り消し (Ctrl+Z)
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={!canRedo}
+              onClick={handleRedo}
+            >
+              やり直し (Ctrl+Y)
+            </button>
+          </div>
+          {recomputeProgress !== null && (
+            <div className="export-progress" role="status">
+              <progress
+                value={
+                  recomputeProgress.totalSteps > 0
+                    ? recomputeProgress.recomputedSteps /
+                      recomputeProgress.totalSteps
+                    : 0
+                }
+                max={1}
+              />
+              <span>
+                {recomputeProgress.reason === 'undo'
+                  ? '取り消し'
+                  : recomputeProgress.reason === 'redo'
+                    ? 'やり直し'
+                    : '途中編集'}
+                の再計算中 {recomputeProgress.recomputedSteps}/
+                {recomputeProgress.totalSteps} ステップ
+              </span>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleCancelRecompute}
+              >
+                キャンセル（操作前に戻す）
+              </button>
+            </div>
+          )}
+          <p className="field-note">
+            表示中のステップに塗ります。塗った内容はサンプル（地殻）に
+            反映され、プレートと一緒に動き、編集ログに記録されます。
+            消しゴムは海洋（未塗装）に戻し、塗りつぶしはクリック点と
+            連結した同じ地殻タイプの領域を塗り、平滑化は標高を近傍
+            平均へ寄せます。途中のステップを編集すると、それ以降の
+            フレームとチェックポイントは無効になります。陸地目標は
+            塗った後の陸地割合に合わせ直します。取り消し・やり直し・
+            途中編集の再計算は進捗表示つきで、キャンセルすると
+            編集ログも状態も操作前に戻ります。
+          </p>
+          <label className="compact-field">
+            <span>画像の取り込み方</span>
+            <select
+              value={importMode}
+              onChange={(event) =>
+                setImportMode(
+                  event.target.value as 'elevation' | 'landSeaMask',
+                )
+              }
+            >
+              <option value="elevation">標高（線形変換）</option>
+              <option value="landSeaMask">陸海マスク（しきい値）</option>
+            </select>
+          </label>
+          {importMode === 'elevation' ? (
+            <>
+              <label className="compact-field">
+                <span>最小標高 m</span>
+                <input
+                  type="number"
+                  step={100}
+                  value={importMinM}
+                  onChange={(event) =>
+                    setImportMinM(Number(event.target.value))
+                  }
+                />
+              </label>
+              <label className="compact-field">
+                <span>最大標高 m</span>
+                <input
+                  type="number"
+                  step={100}
+                  value={importMaxM}
+                  onChange={(event) =>
+                    setImportMaxM(Number(event.target.value))
+                  }
+                />
+              </label>
+            </>
+          ) : (
+            <Slider
+              label="陸海しきい値"
+              min={0}
+              max={1}
+              step={0.01}
+              value={importThreshold}
+              onChange={setImportThreshold}
+            />
+          )}
+          <label>
+            <input
+              type="checkbox"
+              checked={importInvert}
+              onChange={(event) => setImportInvert(event.target.checked)}
+            />
+            明暗を反転
+          </label>
+          <label className="compact-field">
+            <span>RAW幅</span>
+            <input
+              type="number"
+              min={2}
+              step={1}
+              value={importRawWidth}
+              onChange={(event) =>
+                setImportRawWidth(Number(event.target.value))
+              }
+            />
+          </label>
+          <label className="compact-field">
+            <span>RAW高さ</span>
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={importRawHeight}
+              onChange={(event) =>
+                setImportRawHeight(Number(event.target.value))
+              }
+            />
+          </label>
+          <label className="compact-field">
+            <span>RAW形式</span>
+            <select
+              value={importRawFormat}
+              onChange={(event) =>
+                setImportRawFormat(
+                  event.target.value as 'int16' | 'float32',
+                )
+              }
+            >
+              <option value="int16">Int16</option>
+              <option value="float32">Float32</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={world === null}
+            onClick={() => importFileRef.current?.click()}
+          >
+            画像を取り込む（PNG/JPEG/RAW、正距円筒2:1）
+          </button>
+          <input
+            ref={importFileRef}
+            type="file"
+            accept=".png,.jpg,.jpeg,.raw,image/png,image/jpeg"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) handleImportImage(file);
+            }}
+          />
+          <p className="field-note">
+            表示中のステップに取り込みます。16bit PNGは精度を保って
+            読みます。JPEGは8bitです。
+          </p>
         </section>
 
         <section className="simulation-section" aria-label="計算と再生">
@@ -2203,6 +4833,266 @@ export default function App() {
               {storageMessage}
             </p>
           )}
+        </section>
+
+        <section
+          className="simulation-section"
+          aria-label="プロジェクトファイル"
+        >
+          <div className="section-heading">
+            <h2>プロジェクト</h2>
+            <span>M7-A</span>
+          </div>
+          <label className="compact-field">
+            <span>プロジェクト名</span>
+            <input
+              type="text"
+              value={projectName}
+              onChange={(event) => setProjectName(event.target.value)}
+            />
+          </label>
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={handleSaveProjectDownload}
+            >
+              プロジェクトを保存
+            </button>
+            {fileSystemAccessAvailable() && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleSaveProjectOverwrite}
+              >
+                上書き保存
+              </button>
+            )}
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              ファイルを開く
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null}
+              onClick={handleExportHistoryFile}
+            >
+              履歴ファイル .tectohist を書き出し
+            </button>
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".tectosim.json,.json,.tectohist"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) handleOpenFile(file);
+            }}
+          />
+          <p className="field-note">
+            .tectosim.json（設定＋編集ログ）または .tectohist（履歴zip）を
+            ドラッグ＆ドロップでも開けます。編集は2秒後に自動保存され、
+            直近10版を保持します。
+            {lastAutosaveAt !== null &&
+              ` 最終自動保存 ${new Date(lastAutosaveAt).toLocaleTimeString()}`}
+          </p>
+          {autosaves.length > 0 && (
+            <ul className="history-list" aria-label="自動保存">
+              {autosaves.slice(0, 3).map((summary) => (
+                <li key={summary.id}>
+                  <span className="history-name">{summary.name}</span>
+                  <span>
+                    {new Date(summary.savedAt).toLocaleString()} · seed{' '}
+                    {summary.seed} · n={summary.subdivision}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => handleRestoreAutosave(summary)}
+                  >
+                    復元
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {ioWarnings.length > 0 && (
+            <ul className="io-warnings" aria-label="読み込み警告">
+              {ioWarnings.map((warning, index) => (
+                <li key={index}>
+                  {warning.path}: {warning.message}
+                </li>
+              ))}
+            </ul>
+          )}
+          {ioMessage !== null && (
+            <p className="field-note" role="status">
+              {ioMessage}
+            </p>
+          )}
+        </section>
+
+        <section className="simulation-section" aria-label="書き出し">
+          <div className="section-heading">
+            <h2>書き出し</h2>
+            <span>
+              ステップ{' '}
+              {world === null
+                ? '-'
+                : Math.round(playbackPositionMyr / world.dtMyr)}{' '}
+              / 計算済み {completedSteps}
+            </span>
+          </div>
+          <label className="compact-field">
+            <span>形式</span>
+            <select
+              value={exportFormat}
+              onChange={(event) =>
+                setExportFormat(event.target.value as ExportFormat)
+              }
+            >
+              {(Object.keys(EXPORT_FORMAT_LABELS) as ExportFormat[]).map(
+                (format) => (
+                  <option key={format} value={format}>
+                    {EXPORT_FORMAT_LABELS[format]}
+                  </option>
+                ),
+              )}
+            </select>
+          </label>
+          {(exportFormat === 'color-png' || exportFormat === 'color-jpeg') && (
+            <>
+              <label className="compact-field">
+                <span>レイヤー</span>
+                <select
+                  value={exportLayer}
+                  onChange={(event) =>
+                    setExportLayer(event.target.value as DisplayLayer)
+                  }
+                >
+                  {(Object.keys(LAYER_LABELS) as DisplayLayer[]).map((item) => (
+                    <option key={item} value={item}>
+                      {LAYER_LABELS[item]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="compact-field">
+                <span>図法</span>
+                <select
+                  value={exportProjection}
+                  onChange={(event) =>
+                    setExportProjection(event.target.value as MapProjection)
+                  }
+                >
+                  {(Object.keys(PROJECTION_LABELS) as MapProjection[]).map(
+                    (item) => (
+                      <option key={item} value={item}>
+                        {PROJECTION_LABELS[item]}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </label>
+            </>
+          )}
+          {(exportFormat === 'png16' ||
+            exportFormat === 'png16-reimport' ||
+            exportFormat === 'raw-int16' ||
+            exportFormat === 'raw-float32' ||
+            exportFormat === 'color-png' ||
+            exportFormat === 'color-jpeg') && (
+            <div className="map-center-fields">
+              <label className="compact-field">
+                <span>幅 px</span>
+                <input
+                  type="number"
+                  min={64}
+                  max={16384}
+                  step={64}
+                  value={exportWidth}
+                  onChange={(event) =>
+                    setExportWidth(Number(event.target.value))
+                  }
+                />
+              </label>
+              <label className="compact-field">
+                <span>高さ px</span>
+                <input
+                  type="number"
+                  min={32}
+                  max={8192}
+                  step={64}
+                  value={exportHeight}
+                  onChange={(event) =>
+                    setExportHeight(Number(event.target.value))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {(exportFormat === 'png16' ||
+            exportFormat === 'png16-reimport') && (
+            <div className="map-center-fields">
+              <label className="compact-field">
+                <span>標高下限 m</span>
+                <input
+                  type="number"
+                  step={500}
+                  value={exportElevationMin}
+                  onChange={(event) =>
+                    setExportElevationMin(Number(event.target.value))
+                  }
+                />
+              </label>
+              <label className="compact-field">
+                <span>標高上限 m</span>
+                <input
+                  type="number"
+                  step={500}
+                  value={exportElevationMax}
+                  onChange={(event) =>
+                    setExportElevationMax(Number(event.target.value))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          <div className="history-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={world === null || exportProgress !== null}
+              onClick={handleExport}
+            >
+              現在の再生位置を書き出し
+            </button>
+            {exportProgress !== null && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleCancelExport}
+              >
+                中止
+              </button>
+            )}
+          </div>
+          {exportProgress !== null && (
+            <div className="export-progress" role="status">
+              <progress value={exportProgress.fraction} max={1} />
+              <span>{exportProgress.message}</span>
+            </div>
+          )}
+          <p className="field-note">
+            フレームにない厚さ・年齢などは、チェックポイントから
+            再計算して書き出します。書き出し中も再生・表示操作ができます。
+          </p>
         </section>
 
         <section className="display-section" aria-label="表示設定">

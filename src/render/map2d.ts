@@ -33,6 +33,11 @@ export interface Map2DOptions {
   overlays: MapOverlays;
   onSelectCell?: (cell: number) => void;
   onCenterChange?: (latitudeDeg: number, longitudeDeg: number) => void;
+  /** Brush point on the sphere (unit vector, z north). */
+  onPaintPoint?: (
+    center: [number, number, number],
+    phase: 'hover' | 'start' | 'move' | 'end',
+  ) => void;
 }
 
 export interface Map2D {
@@ -42,6 +47,12 @@ export interface Map2D {
   setOverlays(overlays: MapOverlays): void;
   setSelectedCell(cell: number | null): void;
   setCenter(latitudeDeg: number, longitudeDeg: number): void;
+  /** Hand-drawing mode: drag paints instead of panning. */
+  setPaintMode(
+    enabled: boolean,
+    brushRadiusKm: number,
+    planetRadiusKm: number,
+  ): void;
   dispose(): void;
 }
 
@@ -365,6 +376,21 @@ function writeColor(
     target[offset + 2] = color[2];
   }
   target[offset + 3] = 255;
+}
+
+/**
+ * Writes one cell's display-layer colour as RGBA bytes.
+ * Shared by the 2D map and colour-image export (spec 9.4)
+ * so exported images match the on-screen layer colours.
+ */
+export function writeLayerColor(
+  layer: DisplayLayer,
+  cell: number,
+  state: GeneratedInitialState,
+  target: Uint8ClampedArray,
+  offset: number,
+): void {
+  writeColor(layer, cell, state, target, offset);
 }
 
 function projectToPixel(
@@ -729,6 +755,11 @@ export function createMap2D(
   );
   let disposed = false;
   let selectedCell = -1;
+  let paintMode = false;
+  let painting = false;
+  let brushRadiusKm = 300;
+  let planetRadiusKm = 6371;
+  let brushCenter: [number, number, number] | null = null;
 
   const render = (): void => {
     if (disposed) return;
@@ -829,6 +860,58 @@ export function createMap2D(
         arrowTotalArea,
       );
     }
+    if (paintMode && brushCenter !== null) {
+      // Brush preview: project the geodesic small circle.
+      const [cx, cy, cz] = brushCenter;
+      const helper: [number, number, number] =
+        Math.abs(cz) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+      let ux = cy * helper[2] - cz * helper[1];
+      let uy = cz * helper[0] - cx * helper[2];
+      let uz = cx * helper[1] - cy * helper[0];
+      const uLength = Math.hypot(ux, uy, uz) || 1;
+      ux /= uLength; uy /= uLength; uz /= uLength;
+      const vx = cy * uz - cz * uy;
+      const vy = cz * ux - cx * uz;
+      const vz = cx * uy - cy * ux;
+      const angular = brushRadiusKm / planetRadiusKm;
+      const cosA = Math.cos(angular);
+      const sinA = Math.sin(angular);
+      context.beginPath();
+      let previous: readonly [number, number] | null = null;
+      for (let index = 0; index <= 64; index += 1) {
+        const theta = (index / 64) * Math.PI * 2;
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+        const x = cx * cosA + (ux * cosT + vx * sinT) * sinA;
+        const y = cy * cosA + (uy * cosT + vy * sinT) * sinA;
+        const z = cz * cosA + (uz * cosT + vz * sinT) * sinA;
+        const latitude = Math.asin(Math.max(-1, Math.min(1, z)));
+        const longitude = Math.atan2(y, x);
+        const position = projectToPixel(
+          projection,
+          latitude,
+          longitude,
+          centerLatitude,
+          centerLongitude,
+          width,
+          height,
+        );
+        if (
+          position === null ||
+          (previous !== null &&
+            Math.abs(position[0] - previous[0]) > width / 2)
+        ) {
+          previous = null;
+          continue;
+        }
+        if (previous === null) context.moveTo(position[0], position[1]);
+        else context.lineTo(position[0], position[1]);
+        previous = position;
+      }
+      context.strokeStyle = '#fff';
+      context.lineWidth = 1.5;
+      context.stroke();
+    }
     if (selectedCell >= 0) {
       const position = projectToPixel(
         projection,
@@ -852,7 +935,49 @@ export function createMap2D(
   const resizeObserver = new ResizeObserver(() => render());
   resizeObserver.observe(container);
 
+  const pickPoint = (
+    event: PointerEvent,
+  ): [number, number, number] | null => {
+    const bounds = canvas.getBoundingClientRect();
+    const x =
+      projection === 'orthographic'
+        ? ((event.clientX - bounds.left - bounds.width / 2) /
+            (bounds.height / 2)) *
+          (canvas.height / bounds.height)
+        : ((event.clientX - bounds.left) / bounds.width) * 2 - 1;
+    const y =
+      projection === 'orthographic'
+        ? ((bounds.height / 2 - (event.clientY - bounds.top)) /
+            (bounds.height / 2)) *
+          (canvas.height / bounds.height)
+        : 1 - ((event.clientY - bounds.top) / bounds.height) * 2;
+    const position = inverseProjection(
+      projection,
+      x,
+      y,
+      centerLatitude,
+      centerLongitude,
+    );
+    if (position === null) return null;
+    const [latitude, longitude] = position;
+    return [
+      Math.cos(latitude) * Math.cos(longitude),
+      Math.cos(latitude) * Math.sin(longitude),
+      Math.sin(latitude),
+    ];
+  };
   const pointerDown = (event: PointerEvent): void => {
+    if (paintMode) {
+      const center = pickPoint(event);
+      brushCenter = center;
+      if (center !== null) {
+        painting = true;
+        canvas.setPointerCapture(event.pointerId);
+        options.onPaintPoint?.(center, 'start');
+      }
+      render();
+      return;
+    }
     dragging = true;
     pointerX = event.clientX;
     pointerY = event.clientY;
@@ -861,6 +986,15 @@ export function createMap2D(
     canvas.setPointerCapture(event.pointerId);
   };
   const pointerMove = (event: PointerEvent): void => {
+    if (paintMode) {
+      const center = pickPoint(event);
+      brushCenter = center;
+      if (center !== null) {
+        options.onPaintPoint?.(center, painting ? 'move' : 'hover');
+      }
+      render();
+      return;
+    }
     if (!dragging) return;
     const deltaX = event.clientX - pointerX;
     const deltaY = event.clientY - pointerY;
@@ -879,6 +1013,14 @@ export function createMap2D(
     render();
   };
   const pointerUp = (event: PointerEvent): void => {
+    if (paintMode) {
+      if (painting) {
+        painting = false;
+        const center = pickPoint(event);
+        if (center !== null) options.onPaintPoint?.(center, 'end');
+      }
+      return;
+    }
     if (!dragging) {
       return;
     }
@@ -976,6 +1118,16 @@ export function createMap2D(
       }
       centerLatitude = (latitudeDeg * Math.PI) / 180;
       centerLongitude = (longitudeDeg * Math.PI) / 180;
+      render();
+    },
+    setPaintMode(enabled, nextBrushRadiusKm, nextPlanetRadiusKm): void {
+      paintMode = enabled;
+      brushRadiusKm = nextBrushRadiusKm;
+      planetRadiusKm = nextPlanetRadiusKm;
+      if (!enabled) {
+        painting = false;
+        brushCenter = null;
+      }
       render();
     },
     dispose(): void {

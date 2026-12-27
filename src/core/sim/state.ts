@@ -261,6 +261,8 @@ export interface SimInitInput {
   omega0: Float64Array;
   elevationM: Float32Array;
   boundaryType: Uint8Array;
+  /** Motion locks (spec 4.7, M7-C2); absent = none locked. */
+  velocityLocked?: Uint8Array;
 }
 
 export interface PlateTable {
@@ -1038,6 +1040,11 @@ export function createSimState(
   };
   plates.omega.set(init.omega0);
   plates.omega0.set(init.omega0);
+  if (init.velocityLocked !== undefined) {
+    plates.velocityLocked.set(
+      init.velocityLocked.subarray(0, plateCount),
+    );
+  }
   for (let plate = 0; plate < plateCount; plate += 1) {
     plates.id[plate] = plate;
     plates.active[plate] = 1;

@@ -800,7 +800,150 @@ export const PARAMETER_RANGES = {
   hotspotCount: { min: 0, max: 20 },
   erosionCoefficientK: { min: 0, max: 2000 },
   frameMemoryBudgetMb: { min: 16, max: 2000 },
+  // Project-file validation ranges (spec 9.2, M7 stage A).
+  // Values outside a range are clamped with a warning that
+  // names the JSON path; wrong types fall back to defaults.
+  seaLevelM: { min: -2000, max: 2000 },
+  rotationPeriodHours: { min: 1, max: 1000 },
+  motionAlpha: { min: 0, max: 1 },
+  motionTauMyr: { min: 0.1, max: 100 },
+  memoryBudgetBytes: { min: 1_000_000, max: 4_000_000_000 },
+  frameIntervalSteps: { min: 1, max: 1024 },
+  checkpointIntervalSteps: { min: 1, max: 1000 },
+  exportImageWidth: { min: 64, max: 16384 },
+  exportImageHeight: { min: 32, max: 8192 },
+  exportElevationM: { min: -20000, max: 20000 },
+  // Hand-drawing / image import (spec 4.3, 8.4, 9.5; M7-B).
+  brushRadiusKm: { min: 10, max: 3000 },
+  brushStrength: { min: 0, max: 1 },
+  brushElevationM: { min: -11000, max: 9000 },
 } as const;
+
+// Hand-drawing, undo/redo and image import (spec 4.3, 7.7,
+// 8.4, 9.5; M7 stage B). Edits are recorded in the edit log
+// and applied to crust samples (the world grid is rebuilt
+// from samples every step), never to world fields directly.
+export const EDIT_DEFAULTS = {
+  /** Brush radius, geodesic km (spec 4.3 default). */
+  brushRadiusKm: 300,
+  brushStrength: 1,
+  /** Elevation brush target, m above sea level. */
+  brushElevationM: 1000,
+  /**
+   * Elevation a crust-type brush / land-sea mask blends
+   * toward, m above sea level: continental paint aims at
+   * lowland, oceanic paint at abyssal depth. The spec 4.3
+   * elevation -> crust inference then derives type,
+   * thickness and age, so partial strength crosses the
+   * -1000 m type threshold gradually.
+   */
+  continentalPaintElevationM: 500,
+  oceanicPaintElevationM: -4000,
+  /** Spec 4.3 continental thickness clamp, km. */
+  paintContinentalThicknessMinKm: 20,
+  paintContinentalThicknessMaxKm: 70,
+  /** Spec 4.3 oceanic depth clamp for age inference, km. */
+  paintOceanicDepthMinKm: 2.5,
+  paintOceanicDepthMaxKm: 5.4,
+  /** Spec 4.3 continental/oceanic elevation threshold, m. */
+  paintCrustThresholdM: -1000,
+  /** Undo/redo depth in edit groups (spec 8.4 default). */
+  undoMaxGroups: 100,
+  /**
+   * Byte cap for the redo stack (edit-log entries only; no
+   * sample/frame/checkpoint copies are kept for undo, so
+   * undo adds no retained history beyond the log itself and
+   * the 600 MB frame+checkpoint budget is untouched).
+   * Oldest redo groups are dropped past this cap.
+   */
+  redoMemoryBudgetBytes: 16_000_000,
+  /** Image-import linear conversion defaults (spec 9.5). */
+  importElevationMinM: -11000,
+  importElevationMaxM: 9000,
+  importMaskThreshold: 0.5,
+} as const;
+
+// Project files, autosave and exports (spec chapter 9,
+// M7 stage A). The project file is the reproducible source
+// (settings + edit log); autosave keeps the most recent
+// project states in IndexedDB; exports are derived views of
+// one computed step and never feed back into the simulation.
+export const IO_DEFAULTS = {
+  /** App version stamped into project files (meta/appVersion). */
+  appVersion: '0.1.0',
+  /** Autosave debounce after an edit, ms (spec 9.3). */
+  autosaveDebounceMs: 2000,
+  /** Autosave generations retained (spec 9.3). */
+  autosaveKeepVersions: 10,
+  /** Default project name when the user has not named one. */
+  defaultProjectName: 'my-world',
+} as const;
+
+export const EXPORT_DEFAULTS = {
+  /** Heightmap / RAW image size (spec 9.4: 2:1 equirectangular). */
+  heightmapWidth: 4096,
+  heightmapHeight: 2048,
+  /** Colour image size; projections keep the 2:1 canvas. */
+  colorWidth: 2048,
+  colorHeight: 1024,
+  /** Elevation range mapped to 0..65535 in 16-bit PNG (spec 9.4). */
+  elevationMinM: -11000,
+  elevationMaxM: 9000,
+  /**
+   * Inverse-distance weighting exponent for grid -> image
+   * sampling (spec 9.4: nearest 3 cells). Measured at
+   * n=7, 4096x2048 (M7 stage A): power 2 gave a 16-bit PNG
+   * round-trip max error of 0.5 m on smooth synthetic
+   * terrain but 140 m on generated initial terrain (sharp
+   * coasts); power 4 gave 0.15 m smooth and 3.3 m actual,
+   * comfortably within the 50 m target (spec 9.7e), while
+   * still interpolating between cells away from centres.
+   */
+  idwPower: 4,
+  /** Rows encoded between yields to the event loop, so the
+   * UI stays operable during a large export. */
+  chunkRows: 64,
+  /** Cells formatted between yields for CSV/JSON/OBJ text. */
+  chunkCells: 8192,
+} as const;
+
+// Presets (spec 8.5, M7 stage C2). All preset numbers live
+// in this one table; the UI applies a preset by copying
+// these values into the generation form, and the project
+// file then stores the resulting parameters (a preset is
+// not a separate runtime mode). The spec names the four
+// presets but gives no numbers, so the values are anchored
+// to INITIAL_GENERATION_DEFAULTS: "earth" is exactly the
+// defaults, and the others move one theme at a time within
+// PARAMETER_RANGES.
+export const PRESET_DEFAULTS = {
+  earth: {
+    label: '地球風',
+    crust: { landFraction: 0.3, continentCount: 5, sizeVariation: 0.5, coastRoughness: 0.5 },
+    plates: { plateCountMin: 8, plateCountMax: 14, sizeVariation: 0.8, minFraction: 0.005, maxFraction: 0.25, continentIntegrity: 0.8 },
+    motion: { minSpeedCmYr: 1, maxSpeedCmYr: 10 },
+  },
+  manySmallContinents: {
+    label: '小大陸が多数',
+    crust: { landFraction: 0.3, continentCount: 10, sizeVariation: 0.3, coastRoughness: 0.6 },
+    plates: { plateCountMin: 12, plateCountMax: 18, sizeVariation: 0.6, minFraction: 0.005, maxFraction: 0.18, continentIntegrity: 0.9 },
+    motion: { minSpeedCmYr: 1, maxSpeedCmYr: 8 },
+  },
+  supercontinent: {
+    label: '超大陸',
+    crust: { landFraction: 0.35, continentCount: 1, sizeVariation: 0.2, coastRoughness: 0.4 },
+    plates: { plateCountMin: 6, plateCountMax: 9, sizeVariation: 1.0, minFraction: 0.01, maxFraction: 0.4, continentIntegrity: 0.2 },
+    motion: { minSpeedCmYr: 1, maxSpeedCmYr: 6 },
+  },
+  oceanPlanet: {
+    label: '海が広い惑星',
+    crust: { landFraction: 0.12, continentCount: 4, sizeVariation: 0.7, coastRoughness: 0.5 },
+    plates: { plateCountMin: 10, plateCountMax: 16, sizeVariation: 0.9, minFraction: 0.005, maxFraction: 0.3, continentIntegrity: 0.8 },
+    motion: { minSpeedCmYr: 2, maxSpeedCmYr: 10 },
+  },
+} as const;
+
+export type PresetId = keyof typeof PRESET_DEFAULTS;
 
 export const DEFAULTS = {
   planet: PLANET_DEFAULTS,

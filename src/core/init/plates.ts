@@ -191,10 +191,21 @@ function assignCells(
   }
 }
 
-function makeEveryPlateConnected(
+/**
+ * Spec 4.4 step 6 connectivity correction: every plate
+ * becomes a single connected region by merging enclaves
+ * into the adjacent plate with the most contact. Locked
+ * cells (`lockedCells` mask, shape lock spec 4.7 / M7-C2)
+ * are never reassigned: every component containing locked
+ * cells stays with its plate, and unlocked enclaves merge
+ * away. With no locked cells this is exactly the original
+ * correction, so generated shapes are unchanged.
+ */
+export function correctPlateConnectivity(
   grid: SphereGrid,
   plateId: Uint16Array,
   plateCount: number,
+  lockedCells?: Uint8Array,
 ): void {
   const visited = new Uint8Array(grid.cellCount);
   const componentQueue = new Uint32Array(grid.cellCount);
@@ -204,6 +215,8 @@ function makeEveryPlateConnected(
   const adjacentCounts = new Uint32Array(plateCount);
   const largestSize = new Uint32Array(plateCount);
   const largestComponent = new Int32Array(plateCount);
+  const componentLabel: number[] = [];
+  const componentHasLocked: boolean[] = [];
   largestComponent.fill(-1);
   componentHead.fill(-1);
   componentNext.fill(-1);
@@ -243,6 +256,17 @@ function makeEveryPlateConnected(
       largestSize[label] = tail;
       largestComponent[label] = id;
     }
+    componentLabel[id] = label;
+    let hasLocked = false;
+    if (lockedCells !== undefined) {
+      for (let index = 0; index < tail; index += 1) {
+        if (lockedCells[componentQueue[index]!] === 1) {
+          hasLocked = true;
+          break;
+        }
+      }
+    }
+    componentHasLocked[id] = hasLocked;
     componentCount += 1;
   }
 
@@ -251,14 +275,34 @@ function makeEveryPlateConnected(
   const mergeQueue = new Uint32Array(componentCount);
   let queueHead = 0;
   let queueTail = 0;
+  const plateHasLockedComponent = new Uint8Array(plateCount);
+  for (let id = 0; id < componentCount; id += 1) {
+    if (componentHasLocked[id] === true) {
+      plateHasLockedComponent[componentLabel[id]!] = 1;
+    }
+  }
   for (let plate = 0; plate < plateCount; plate += 1) {
-    const root = largestComponent[plate]!;
-    if (root < 0) {
+    if (largestComponent[plate]! < 0) {
       throw new Error(`Plate ${plate} has no connected component`);
     }
-    componentOwner[root] = plate;
-    mergeQueue[queueTail] = root;
-    queueTail += 1;
+    if (plateHasLockedComponent[plate] === 1) {
+      // Locked components stay with their plate verbatim.
+      for (let id = 0; id < componentCount; id += 1) {
+        if (
+          componentLabel[id] === plate &&
+          componentHasLocked[id] === true
+        ) {
+          componentOwner[id] = plate;
+          mergeQueue[queueTail] = id;
+          queueTail += 1;
+        }
+      }
+    } else {
+      const root = largestComponent[plate]!;
+      componentOwner[root] = plate;
+      mergeQueue[queueTail] = root;
+      queueTail += 1;
+    }
   }
 
   while (queueHead < queueTail) {
@@ -1011,7 +1055,7 @@ export function applyContinentIntegrity(
   if (stats.movedCells > 0) {
     // Re-apply the step-6 connectivity correction (4.4): moves may
     // have split the plates they took cells from.
-    makeEveryPlateConnected(grid, plateId, plateCount);
+    correctPlateConnectivity(grid, plateId, plateCount);
     // Rebalance plate areas toward their targets (acceptance:
     // within +/-30%) by moving oceanic boundary cells only, so
     // unified landmasses are never split again; then re-apply
@@ -1023,7 +1067,7 @@ export function applyContinentIntegrity(
       crustType,
       targetFractions,
     );
-    makeEveryPlateConnected(grid, plateId, plateCount);
+    correctPlateConnectivity(grid, plateId, plateCount);
   }
   return stats;
 }
@@ -1178,6 +1222,6 @@ export function generatePlates(
     plateId,
   );
   correctUndersizedRegions(grid, plateId, targetFractions);
-  makeEveryPlateConnected(grid, plateId, plateCount);
+  correctPlateConnectivity(grid, plateId, plateCount);
   return { plateId, plateCount, seedPositions, targetFractions };
 }

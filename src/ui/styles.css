@@ -765,3 +765,65 @@ p {
     bottom: 26rem;
   }
 }
+
+/* M7 stage A: project files, autosave, exports. */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(16, 24, 32, 0.72);
+  color: #e8f2f8;
+  font-size: 1.1rem;
+  pointer-events: none;
+}
+
+.io-warnings {
+  margin: 0.5rem 0;
+  padding-left: 1.1rem;
+  color: #f0c674;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.export-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.export-progress progress {
+  flex: 1;
+}
+
+/* M7 stage C2: plate table and pre-run validation. */
+.plate-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+.plate-table th,
+.plate-table td {
+  padding: 2px 4px;
+  text-align: right;
+  border-bottom: 1px solid rgba(128, 140, 160, 0.25);
+}
+.plate-table th:first-child,
+.plate-table td:first-child {
+  text-align: left;
+}
+.validation-warnings {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(220, 160, 60, 0.6);
+  border-radius: 6px;
+  font-size: 0.82rem;
+}
+.validation-warnings ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
