@@ -36,6 +36,7 @@ import {
 } from '../io/history.ts';
 import type {
   ComputeStatus,
+  CrustEditPayload,
   EditLogEntry,
   ExportSnapshot,
   ManualCrustLayer,
@@ -221,6 +222,7 @@ function makeRequest(
 
 type ExportFormat =
   | 'png16'
+  | 'png16-reimport'
   | 'raw-int16'
   | 'raw-float32'
   | 'color-png'
@@ -233,6 +235,7 @@ type ExportFormat =
 
 const EXPORT_FORMAT_LABELS: Record<ExportFormat, string> = {
   png16: '標高画像 16bit PNG',
+  'png16-reimport': '標高画像 16bit PNG（再取り込み用・平滑化前、試行）',
   'raw-int16': '標高RAW Int16',
   'raw-float32': '標高RAW Float32',
   'color-png': 'カラー画像 PNG',
@@ -621,8 +624,16 @@ export default function App() {
   } | null>(null);
   // M7 stage B: hand-drawing / undo-redo / image import.
   const [paintTool, setPaintTool] = useState<
-    'select' | 'elevation' | 'crustType'
+    'select' | 'elevation' | 'crustType' | 'eraser' | 'fill' | 'smooth'
   >('select');
+  const [fillAttribute, setFillAttribute] = useState<
+    'elevation' | 'crustType'
+  >('crustType');
+  const [recomputeProgress, setRecomputeProgress] = useState<{
+    reason: 'edit' | 'undo' | 'redo';
+    recomputedSteps: number;
+    totalSteps: number;
+  } | null>(null);
   const [brushRadiusKm, setBrushRadiusKm] = useState<number>(
     EDIT_DEFAULTS.brushRadiusKm,
   );
@@ -655,6 +666,7 @@ export default function App() {
   );
   const paintSettingsRef = useRef({
     tool: paintTool,
+    fillAttribute,
     radiusKm: brushRadiusKm,
     strength: brushStrength,
     elevationM: brushElevationM,
@@ -662,6 +674,7 @@ export default function App() {
   });
   paintSettingsRef.current = {
     tool: paintTool,
+    fillAttribute,
     radiusKm: brushRadiusKm,
     strength: brushStrength,
     elevationM: brushElevationM,
@@ -775,32 +788,56 @@ export default function App() {
     }
   };
 
-  const sendBrushStamp = (
+  const sendPaintStamp = (
     center: [number, number, number],
     strokeId: string,
     step: number,
   ): void => {
     const settings = paintSettingsRef.current;
     if (settings.tool === 'select') return;
+    const crust: CrustEditPayload =
+      settings.tool === 'eraser' || settings.tool === 'smooth'
+        ? {
+            type: settings.tool,
+            center,
+            radiusKm: settings.radiusKm,
+            strength: settings.strength,
+          }
+        : settings.tool === 'fill'
+          ? {
+              type: 'fill' as const,
+              attribute: settings.fillAttribute,
+              center,
+              strength: settings.strength,
+              elevationM:
+                settings.fillAttribute === 'elevation'
+                  ? settings.elevationM
+                  : undefined,
+              crustType:
+                settings.fillAttribute === 'crustType'
+                  ? settings.crustType
+                  : undefined,
+            }
+          : {
+              type: 'brush' as const,
+              attribute: settings.tool,
+              center,
+              radiusKm: settings.radiusKm,
+              strength: settings.strength,
+              elevationM:
+                settings.tool === 'elevation'
+                  ? settings.elevationM
+                  : undefined,
+              crustType:
+                settings.tool === 'crustType'
+                  ? settings.crustType
+                  : undefined,
+            };
     sendCommand({
       type: 'edit',
       requestId: requestIdRef.current,
       step,
-      edit: {
-        kind: 'crust',
-        strokeId,
-        crust: {
-          type: 'brush',
-          attribute: settings.tool,
-          center,
-          radiusKm: settings.radiusKm,
-          strength: settings.strength,
-          elevationM:
-            settings.tool === 'elevation' ? settings.elevationM : undefined,
-          crustType:
-            settings.tool === 'crustType' ? settings.crustType : undefined,
-        },
-      },
+      edit: { kind: 'crust', strokeId, crust },
     });
   };
 
@@ -819,11 +856,16 @@ export default function App() {
         strokeCounterRef.current += 1;
         const id = `stroke-${Date.now()}-${strokeCounterRef.current}`;
         strokeRef.current = { id, step, lastCenter: center };
-        sendBrushStamp(center, id, step);
+        sendPaintStamp(center, id, step);
         return;
       }
       const stroke = strokeRef.current;
       if (stroke === null) return;
+      if (settings.tool === 'fill') {
+        // Fill is a click tool: one region per click.
+        if (phase === 'end') strokeRef.current = null;
+        return;
+      }
       const dot =
         center[0] * stroke.lastCenter[0] +
         center[1] * stroke.lastCenter[1] +
@@ -837,10 +879,10 @@ export default function App() {
         return;
       }
       stroke.lastCenter = center;
-      sendBrushStamp(center, stroke.id, stroke.step);
+      sendPaintStamp(center, stroke.id, stroke.step);
       if (phase === 'end') strokeRef.current = null;
     },
-    // displayedStep/pauseForEdit/sendBrushStamp read refs and
+    // displayedStep/pauseForEdit/sendPaintStamp read refs and
     // stable setters only.
     [sendCommand],
   );
@@ -852,6 +894,9 @@ export default function App() {
   const handleRedo = (): void => {
     pauseForEdit();
     sendCommand({ type: 'redoEdit', requestId: requestIdRef.current });
+  };
+  const handleCancelRecompute = (): void => {
+    sendCommand({ type: 'cancelRecompute', requestId: requestIdRef.current });
   };
 
   useEffect(() => {
@@ -1056,6 +1101,18 @@ export default function App() {
           });
         } else if (event.type === 'seekCancelled') {
           setSeekProgress(null);
+        } else if (event.type === 'recomputeProgress') {
+          setRecomputeProgress({
+            reason: event.reason,
+            recomputedSteps: event.recomputedSteps,
+            totalSteps: event.totalRecomputeSteps,
+          });
+        } else if (event.type === 'recomputeCancelled') {
+          setRecomputeProgress(null);
+          strokeRef.current = null;
+          setIoMessage(
+            '再計算をキャンセルしました（編集ログと状態は操作前に戻っています）',
+          );
         } else if (event.type === 'editApplied') {
           editLogRef.current = [...editLogRef.current, event.entry];
           setEditLogCount(editLogRef.current.length);
@@ -1071,6 +1128,7 @@ export default function App() {
         } else if (event.type === 'historyReplaced') {
           const currentWorld = worldRef.current;
           setSeekProgress(null);
+          setRecomputeProgress(null);
           completedStepsRef.current = event.completedSteps;
           setCompletedSteps(event.completedSteps);
           computeStatusRef.current =
@@ -1160,6 +1218,7 @@ export default function App() {
           pendingExportStateRef.current?.reject(new Error(event.message));
           pendingExportStateRef.current = null;
           setSeekProgress(null);
+          setRecomputeProgress(null);
           setError(event.message);
           setIsGenerating(false);
           playingRef.current = false;
@@ -2614,7 +2673,8 @@ export default function App() {
           Math.max(2, Math.round(exportHeight) || 2),
         ),
       };
-      if (exportFormat === 'png16') {
+      if (exportFormat === 'png16' || exportFormat === 'png16-reimport') {
+        const reimport = exportFormat === 'png16-reimport';
         const { png, metadata } = await exportHeightmapPng16(
           grid,
           snapshot,
@@ -2622,13 +2682,15 @@ export default function App() {
             ...raster,
             elevationMinM: exportElevationMin,
             elevationMaxM: exportElevationMax,
+            source: reimport ? 'base' : 'elevation',
           },
           control,
         );
-        downloadBytes(png, `${baseName}-heightmap.png`, 'image/png');
+        const suffix = reimport ? 'heightmap-reimport' : 'heightmap';
+        downloadBytes(png, `${baseName}-${suffix}.png`, 'image/png');
         downloadText(
           `${JSON.stringify(metadata, null, 2)}\n`,
-          `${baseName}-heightmap.json`,
+          `${baseName}-${suffix}.json`,
         );
       } else if (
         exportFormat === 'raw-int16' ||
@@ -2758,6 +2820,7 @@ export default function App() {
         canUndo,
         canRedo,
         paintTool,
+        recomputing: recomputeProgress !== null,
       }),
     };
     (window as unknown as { __tectosim?: typeof hook }).__tectosim = hook;
@@ -2772,6 +2835,7 @@ export default function App() {
     canUndo,
     canRedo,
     paintTool,
+    recomputeProgress,
   ]);
 
   const activeCell =
@@ -2822,7 +2886,7 @@ export default function App() {
 
       <aside className="control-panel">
         <div className="title-block">
-          <span className="eyebrow">TECTOSIM · M7-B</span>
+          <span className="eyebrow">TECTOSIM · M7-C1</span>
           <h1>手描きと画像の取り込み</h1>
         </div>
 
@@ -3051,7 +3115,7 @@ export default function App() {
         <section className="simulation-section" aria-label="手描きと画像の取り込み">
           <div className="section-heading">
             <h2>手描き・取り込み</h2>
-            <span>M7-B</span>
+            <span>M7-C1</span>
           </div>
           <label className="compact-field">
             <span>ツール</span>
@@ -3059,33 +3123,61 @@ export default function App() {
               value={paintTool}
               onChange={(event) =>
                 setPaintTool(
-                  event.target.value as 'select' | 'elevation' | 'crustType',
+                  event.target.value as
+                    | 'select'
+                    | 'elevation'
+                    | 'crustType'
+                    | 'eraser'
+                    | 'fill'
+                    | 'smooth',
                 )
               }
             >
               <option value="select">選択（回転・移動）</option>
               <option value="elevation">標高ブラシ</option>
               <option value="crustType">地殻タイプブラシ</option>
+              <option value="eraser">消しゴム（海洋に戻す）</option>
+              <option value="fill">塗りつぶし（連結した同地殻タイプ）</option>
+              <option value="smooth">平滑化（近傍平均へ寄せる）</option>
             </select>
           </label>
-          <Slider
-            label="ブラシ半径"
+          {paintTool !== 'fill' && (
+            <Slider
+              label="ブラシ半径"
             min={PARAMETER_RANGES.brushRadiusKm.min}
             max={PARAMETER_RANGES.brushRadiusKm.max}
             step={10}
             value={brushRadiusKm}
-            unit=" km"
-            onChange={setBrushRadiusKm}
-          />
+              unit=" km"
+              onChange={setBrushRadiusKm}
+            />
+          )}
           <Slider
-            label="ブラシの強さ"
+            label="強さ"
             min={PARAMETER_RANGES.brushStrength.min}
             max={PARAMETER_RANGES.brushStrength.max}
             step={0.05}
             value={brushStrength}
             onChange={setBrushStrength}
           />
-          {paintTool === 'elevation' && (
+          {paintTool === 'fill' && (
+            <label className="compact-field">
+              <span>塗りつぶす属性</span>
+              <select
+                value={fillAttribute}
+                onChange={(event) =>
+                  setFillAttribute(
+                    event.target.value as 'elevation' | 'crustType',
+                  )
+                }
+              >
+                <option value="crustType">地殻タイプ</option>
+                <option value="elevation">標高</option>
+              </select>
+            </label>
+          )}
+          {(paintTool === 'elevation' ||
+            (paintTool === 'fill' && fillAttribute === 'elevation')) && (
             <Slider
               label="目標標高（海面基準）"
               min={PARAMETER_RANGES.brushElevationM.min}
@@ -3096,7 +3188,8 @@ export default function App() {
               onChange={setBrushElevationM}
             />
           )}
-          {paintTool === 'crustType' && (
+          {(paintTool === 'crustType' ||
+            (paintTool === 'fill' && fillAttribute === 'crustType')) && (
             <label className="compact-field">
               <span>塗る地殻</span>
               <select
@@ -3128,12 +3221,45 @@ export default function App() {
               やり直し (Ctrl+Y)
             </button>
           </div>
+          {recomputeProgress !== null && (
+            <div className="export-progress" role="status">
+              <progress
+                value={
+                  recomputeProgress.totalSteps > 0
+                    ? recomputeProgress.recomputedSteps /
+                      recomputeProgress.totalSteps
+                    : 0
+                }
+                max={1}
+              />
+              <span>
+                {recomputeProgress.reason === 'undo'
+                  ? '取り消し'
+                  : recomputeProgress.reason === 'redo'
+                    ? 'やり直し'
+                    : '途中編集'}
+                の再計算中 {recomputeProgress.recomputedSteps}/
+                {recomputeProgress.totalSteps} ステップ
+              </span>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleCancelRecompute}
+              >
+                キャンセル（操作前に戻す）
+              </button>
+            </div>
+          )}
           <p className="field-note">
             表示中のステップに塗ります。塗った内容はサンプル（地殻）に
             反映され、プレートと一緒に動き、編集ログに記録されます。
-            途中のステップを編集すると、それ以降のフレームと
-            チェックポイントは無効になります。陸地目標は塗った後の
-            陸地割合に合わせ直します。
+            消しゴムは海洋（未塗装）に戻し、塗りつぶしはクリック点と
+            連結した同じ地殻タイプの領域を塗り、平滑化は標高を近傍
+            平均へ寄せます。途中のステップを編集すると、それ以降の
+            フレームとチェックポイントは無効になります。陸地目標は
+            塗った後の陸地割合に合わせ直します。取り消し・やり直し・
+            途中編集の再計算は進捗表示つきで、キャンセルすると
+            編集ログも状態も操作前に戻ります。
           </p>
           <label className="compact-field">
             <span>画像の取り込み方</span>
@@ -3706,6 +3832,7 @@ export default function App() {
             </>
           )}
           {(exportFormat === 'png16' ||
+            exportFormat === 'png16-reimport' ||
             exportFormat === 'raw-int16' ||
             exportFormat === 'raw-float32' ||
             exportFormat === 'color-png' ||
@@ -3739,7 +3866,8 @@ export default function App() {
               </label>
             </div>
           )}
-          {exportFormat === 'png16' && (
+          {(exportFormat === 'png16' ||
+            exportFormat === 'png16-reimport') && (
             <div className="map-center-fields">
               <label className="compact-field">
                 <span>標高下限 m</span>

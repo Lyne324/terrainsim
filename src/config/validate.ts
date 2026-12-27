@@ -437,11 +437,21 @@ function validateEditLog(
         });
         return;
       }
-      if (crust.type === 'brush') {
-        if (crust.attribute !== 'elevation' && crust.attribute !== 'crustType') {
+      if (
+        crust.type === 'brush' ||
+        crust.type === 'eraser' ||
+        crust.type === 'fill' ||
+        crust.type === 'smooth'
+      ) {
+        const hasAttribute = crust.type === 'brush' || crust.type === 'fill';
+        if (
+          hasAttribute &&
+          crust.attribute !== 'elevation' &&
+          crust.attribute !== 'crustType'
+        ) {
           warnings.push({
             path: `${path}.edit.crust.attribute`,
-            message: `Unknown brush attribute ${JSON.stringify(crust.attribute)}; using "elevation"`,
+            message: `Unknown ${crust.type} attribute ${JSON.stringify(crust.attribute)}; using "elevation"`,
           });
           crust.attribute = 'elevation';
         }
@@ -461,13 +471,15 @@ function validateEditLog(
           });
           return;
         }
-        numberField(
-          crust,
-          'radiusKm',
-          `${path}.edit.crust.radiusKm`,
-          { ...PARAMETER_RANGES.brushRadiusKm, fallback: EDIT_DEFAULTS.brushRadiusKm },
-          warnings,
-        );
+        if (crust.type !== 'fill') {
+          numberField(
+            crust,
+            'radiusKm',
+            `${path}.edit.crust.radiusKm`,
+            { ...PARAMETER_RANGES.brushRadiusKm, fallback: EDIT_DEFAULTS.brushRadiusKm },
+            warnings,
+          );
+        }
         numberField(
           crust,
           'strength',
@@ -475,7 +487,7 @@ function validateEditLog(
           { ...PARAMETER_RANGES.brushStrength, fallback: EDIT_DEFAULTS.brushStrength },
           warnings,
         );
-        if (crust.attribute === 'elevation') {
+        if (hasAttribute && crust.attribute === 'elevation') {
           numberField(
             crust,
             'elevationM',
@@ -483,7 +495,7 @@ function validateEditLog(
             { ...PARAMETER_RANGES.brushElevationM, fallback: EDIT_DEFAULTS.brushElevationM },
             warnings,
           );
-        } else {
+        } else if (hasAttribute) {
           numberField(
             crust,
             'crustType',

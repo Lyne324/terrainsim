@@ -34,6 +34,17 @@
 // history (branch switch, IndexedDB restore): the
 // checkpoint series and edit log are replaced and the main
 // state is recomputed to the history tip, replaying edits.
+//
+// M7 stage C1: undo/redo and past-step crust edits recompute
+// asynchronously in scheduled chunks with recomputeProgress
+// events. The recompute runs in a scratch state against the
+// post-operation edit log; the main state, checkpoints and
+// redo stack are only replaced when it completes, so
+// cancelRecompute restores the edit log and state to
+// exactly what they were before the operation (Simeji's C1
+// decision). Commands arriving during a recompute queue in
+// order (brush strokes send one stamp per command) and are
+// dropped if the recompute is cancelled.
 
 import { inflateSync } from 'fflate';
 import { EDIT_DEFAULTS, PLAYBACK_DEFAULTS } from '../config/defaults.ts';
@@ -44,7 +55,10 @@ import {
 } from '../core/init/index.ts';
 import {
   applyBrushCrustEdit,
+  applyEraserCrustEdit,
+  applyFillCrustEdit,
   applyImageCrustEdit,
+  applySmoothCrustEdit,
   captureCheckpoint,
   computeForces,
   createSimState,
@@ -58,6 +72,7 @@ import {
   type SimState,
 } from '../core/sim.ts';
 import { computeBaseElevation } from '../core/isostasy.ts';
+import { computeElevation } from '../core/sim/fields.ts';
 import {
   CheckpointStore,
   chooseCheckpointIntervalSteps,
@@ -118,9 +133,33 @@ interface RecomputeJob {
   cancelled: boolean;
 }
 
+/** Async undo/redo/past-step-edit recompute (M7 stage C1). */
+interface EditRecomputeJob {
+  reason: 'edit' | 'undo' | 'redo';
+  targetStep: number;
+  startStep: number;
+  scratch: SimState;
+  process: SimulationProcessSettings;
+  /** False when scratch is a regenerated base state whose
+   * step-0 crust edits still need arrival application. */
+  startIncludesCrust: boolean;
+  hadCheckpointAtTarget: boolean;
+  newEditLog: EditLogEntry[];
+  newRedoStack: EditLogEntry[][];
+  /** Pre-operation values, restored verbatim on cancel. */
+  previousEditLog: EditLogEntry[];
+  previousRedoStack: EditLogEntry[][];
+  previousUndoFloorIndex: number;
+  previousStatus: ComputeStatus;
+  cancelled: boolean;
+}
+
 function exportSnapshotTransferables(snapshot: ExportSnapshot): ArrayBuffer[] {
   return [
     snapshot.elevationM.buffer as ArrayBuffer,
+    ...(snapshot.elevationBaseM !== undefined
+      ? [snapshot.elevationBaseM.buffer as ArrayBuffer]
+      : []),
     snapshot.plateId.buffer as ArrayBuffer,
     snapshot.crustType.buffer as ArrayBuffer,
     snapshot.thicknessKm.buffer as ArrayBuffer,
@@ -166,6 +205,8 @@ export class SimulationWorkerEngine {
    * undoable (spec 8.4: the most recent 100 hands).
    */
   private undoFloorIndex = 0;
+  private editJob: EditRecomputeJob | null = null;
+  private commandQueue: WorkerCommand[] = [];
   private seekJob: RecomputeJob | null = null;
   private seekQueue: { kind: 'seek' | 'export'; targetStep: number }[] = [];
   private status: ComputeStatus = 'ready';
@@ -206,6 +247,16 @@ export class SimulationWorkerEngine {
 
   handle(command: WorkerCommand): void {
     try {
+      if (
+        this.editJob !== null &&
+        command.type !== 'cancelRecompute' &&
+        command.type !== 'init'
+      ) {
+        // Preserve command order across an async edit
+        // recompute (brush stamps, undo, run, seek, ...).
+        this.commandQueue.push(command);
+        return;
+      }
       switch (command.type) {
         case 'init':
           this.init(command);
@@ -233,6 +284,10 @@ export class SimulationWorkerEngine {
         case 'redoEdit':
           this.requireCurrent(command.requestId);
           this.redoEdit();
+          break;
+        case 'cancelRecompute':
+          this.requireCurrent(command.requestId);
+          this.cancelRecompute();
           break;
         case 'seek':
           this.requireCurrent(command.requestId);
@@ -384,6 +439,8 @@ export class SimulationWorkerEngine {
 
   private init(command: Extract<WorkerCommand, { type: 'init' }>): void {
     this.running = false;
+    this.editJob = null;
+    this.commandQueue = [];
     this.seekJob = null;
     this.seekQueue = [];
     this.requestId = command.requestId;
@@ -586,13 +643,20 @@ export class SimulationWorkerEngine {
       return previousProcess;
     }
     if (edit.kind === 'crust') {
-      if (edit.crust.type === 'brush') {
-        applyBrushCrustEdit(sim, edit.crust);
+      const crust = edit.crust;
+      if (crust.type === 'brush') {
+        applyBrushCrustEdit(sim, crust);
+      } else if (crust.type === 'eraser') {
+        applyEraserCrustEdit(sim, crust);
+      } else if (crust.type === 'fill') {
+        applyFillCrustEdit(sim, crust);
+      } else if (crust.type === 'smooth') {
+        applySmoothCrustEdit(sim, crust);
       } else {
         applyImageCrustEdit(
           sim,
-          edit.crust.attribute,
-          this.decodeImageLayer(edit.crust.layer),
+          crust.attribute,
+          this.decodeImageLayer(crust.layer),
         );
       }
       return previousProcess;
@@ -844,7 +908,9 @@ export class SimulationWorkerEngine {
    * step is invalidated (checkpoints and, on the main
    * thread, frames), the edit is applied to the samples of
    * the state at the step, and the frame/checkpoint at the
-   * step are replaced with the painted state.
+   * step are replaced with the painted state. At the tip
+   * this is immediate; at a past step it recomputes
+   * asynchronously with progress/cancel (M7 stage C1).
    */
   private crustEdit(
     edit: Extract<WorkerEdit, { kind: 'crust' }>,
@@ -856,15 +922,20 @@ export class SimulationWorkerEngine {
         `Cannot edit crust at step ${step} (computed to step ${sim.step})`,
       );
     }
+    if (step < sim.step) {
+      // The new timeline supersedes future edit-log entries
+      // and any redo history. Replaying the post-edit log to
+      // `step` applies the new entry on arrival, exactly as
+      // the old synchronous path applied it after recompute.
+      const newEditLog = this.editLog.filter((entry) => entry.step <= step);
+      newEditLog.push({ step, edit: structuredClone(edit) });
+      this.startEditRecompute('edit', step, newEditLog, []);
+      return;
+    }
     this.running = false;
     this.seekJob = null;
     this.seekQueue = [];
-    let hadCheckpointAtStep = this.checkpoints!.steps().includes(step);
-    if (step < sim.step) {
-      hadCheckpointAtStep = this.recomputeMainToStep(step, false);
-    }
-    // The new timeline supersedes future edit-log entries
-    // and any redo history.
+    const hadCheckpointAtStep = this.checkpoints!.steps().includes(step);
     this.editLog = this.editLog.filter((entry) => entry.step <= step);
     this.redoStack = [];
     this.process = this.applyEdit(sim, edit, this.process!);
@@ -878,11 +949,13 @@ export class SimulationWorkerEngine {
 
   /**
    * Undoes the most recent crust-edit group (one brush
-   * stroke or one image import) by removing it from the log
-   * and recomputing the state at its step. No sample/frame/
-   * checkpoint copies are kept for undo: the group entries
-   * move to the redo stack, so retained memory beyond the
-   * edit log itself does not grow (600 MB budget intact).
+   * stroke, tool stroke or image import) by removing it
+   * from the log and recomputing the state at its step,
+   * asynchronously with progress/cancel (M7 stage C1). No
+   * sample/frame/checkpoint copies are kept for undo: the
+   * group entries move to the redo stack, so retained
+   * memory beyond the edit log itself does not grow
+   * (600 MB budget intact).
    */
   private undoEdit(): void {
     if (!this.canUndo()) {
@@ -890,42 +963,239 @@ export class SimulationWorkerEngine {
     }
     const groups = this.crustGroups();
     const group = groups[groups.length - 1]!;
-    const removed = this.editLog.splice(group.start, group.end - group.start);
-    this.redoStack.push(removed);
+    const newEditLog = [...this.editLog];
+    const removed = newEditLog.splice(group.start, group.end - group.start);
+    const newRedoStack = [...this.redoStack, removed];
     // Cap redo memory: oldest groups drop first.
     const redoBytes = () =>
-      this.redoStack.reduce(
+      newRedoStack.reduce(
         (sum, entries) => sum + JSON.stringify(entries).length,
         0,
       );
     while (
-      this.redoStack.length > EDIT_DEFAULTS.undoMaxGroups ||
+      newRedoStack.length > EDIT_DEFAULTS.undoMaxGroups ||
       redoBytes() > EDIT_DEFAULTS.redoMemoryBudgetBytes
     ) {
-      this.redoStack.shift();
+      newRedoStack.shift();
     }
-    this.running = false;
-    this.seekJob = null;
-    this.seekQueue = [];
-    const hadCheckpointAtStep = this.recomputeMainToStep(group.step, true);
-    this.postHistoryReplaced('undo');
-    this.recaptureCheckpointIfDue(hadCheckpointAtStep);
+    this.startEditRecompute('undo', group.step, newEditLog, newRedoStack);
   }
 
   /** Redoes the most recently undone crust-edit group. */
   private redoEdit(): void {
-    const group = this.redoStack.pop();
+    const group = this.redoStack[this.redoStack.length - 1];
     if (group === undefined) {
       throw new RangeError('やり直せる編集がありません');
     }
     const step = group[0]!.step;
-    this.editLog.push(...group);
+    this.startEditRecompute(
+      'redo',
+      step,
+      [...this.editLog, ...group],
+      this.redoStack.slice(0, -1),
+    );
+  }
+
+  /**
+   * Starts an async recompute to `targetStep` replaying
+   * `newEditLog`, in a scratch state. The main state,
+   * checkpoints and redo stack are untouched until the
+   * recompute completes and commits; cancelling (or an
+   * error) restores the pre-operation edit log and state
+   * exactly. The checkpoint at the target is never used as
+   * the start (it contains the pre-operation timeline at
+   * that step); replay starts from the nearest checkpoint
+   * before it, or the regenerated step-0 base.
+   */
+  private startEditRecompute(
+    reason: 'edit' | 'undo' | 'redo',
+    targetStep: number,
+    newEditLog: EditLogEntry[],
+    newRedoStack: EditLogEntry[][],
+  ): void {
+    const hadCheckpointAtTarget = this.checkpoints!
+      .steps()
+      .includes(targetStep);
+    const checkpoint = this.checkpoints!.atOrBefore(targetStep - 1);
+    if (checkpoint === null && this.initParams === null) {
+      throw new RangeError(
+        'No retained checkpoint before the edit and no initial parameters to regenerate from',
+      );
+    }
+    const previousEditLog = this.editLog;
+    const previousRedoStack = this.redoStack;
+    const previousUndoFloorIndex = this.undoFloorIndex;
+    const previousStatus = this.status;
+    // Replay helpers read this.editLog; swap in the
+    // post-operation log for the duration of the job. The
+    // pre-operation log is restored verbatim on cancel.
+    this.editLog = newEditLog;
+    let scratch: SimState;
+    let process: SimulationProcessSettings;
+    let startIncludesCrust: boolean;
+    try {
+      if (checkpoint !== null) {
+        scratch = this.createScratchState(checkpoint);
+        restoreCheckpoint(scratch, checkpoint);
+        process = this.processBeforeStep(checkpoint.step);
+        startIncludesCrust = true;
+      } else {
+        scratch = this.createBaseState(this.initParams!);
+        process = { ...this.initialProcess! };
+        startIncludesCrust = false;
+      }
+    } catch (caught) {
+      this.editLog = previousEditLog;
+      throw caught;
+    }
     this.running = false;
     this.seekJob = null;
     this.seekQueue = [];
-    const hadCheckpointAtStep = this.recomputeMainToStep(step, true);
-    this.postHistoryReplaced('redo');
-    this.recaptureCheckpointIfDue(hadCheckpointAtStep);
+    this.scratch = null;
+    this.scratchCheckpointStep = -1;
+    const job: EditRecomputeJob = {
+      reason,
+      targetStep,
+      startStep: scratch.step,
+      scratch,
+      process,
+      startIncludesCrust,
+      hadCheckpointAtTarget,
+      newEditLog,
+      newRedoStack,
+      previousEditLog,
+      previousRedoStack,
+      previousUndoFloorIndex,
+      previousStatus,
+      cancelled: false,
+    };
+    this.editJob = job;
+    this.postEditRecomputeProgress(job);
+    this.scheduleEditRecomputeChunk(job);
+  }
+
+  private postEditRecomputeProgress(job: EditRecomputeJob): void {
+    this.post({
+      type: 'recomputeProgress',
+      requestId: this.requestId,
+      reason: job.reason,
+      targetStep: job.targetStep,
+      recomputedSteps: job.scratch.step - job.startStep,
+      totalRecomputeSteps: job.targetStep - job.startStep,
+    });
+  }
+
+  private cancelRecompute(): void {
+    if (this.editJob !== null) {
+      this.editJob.cancelled = true;
+    }
+  }
+
+  /** Restores the pre-operation log/state after cancel. */
+  private rollbackEditRecompute(job: EditRecomputeJob): void {
+    this.editLog = job.previousEditLog;
+    this.redoStack = job.previousRedoStack;
+    this.undoFloorIndex = job.previousUndoFloorIndex;
+    this.status = job.previousStatus;
+    this.editJob = null;
+    // Queued commands were issued against the operation
+    // being cancelled (e.g. later stamps of the same
+    // stroke); dropping them keeps cancel atomic.
+    this.commandQueue = [];
+    this.post({
+      type: 'recomputeCancelled',
+      requestId: this.requestId,
+      reason: job.reason,
+      targetStep: job.targetStep,
+    });
+    this.postProgress();
+  }
+
+  private scheduleEditRecomputeChunk(job: EditRecomputeJob): void {
+    const requestId = this.requestId;
+    this.schedule(() => {
+      if (requestId !== this.requestId || this.editJob !== job) return;
+      if (job.cancelled) {
+        this.rollbackEditRecompute(job);
+        return;
+      }
+      try {
+        const scratch = job.scratch;
+        if (!job.startIncludesCrust && scratch.step >= job.targetStep) {
+          // Regenerated base at the target (step 0): crust
+          // edits there are part of the state and apply on
+          // arrival. When stepping forward instead, the
+          // first stepWithEditLog call applies them in log
+          // order before the transition, as recomputeMainToStep
+          // does.
+          job.process = this.applyArrivalEdits(
+            scratch,
+            scratch.step,
+            job.process,
+          );
+          job.startIncludesCrust = true;
+        }
+        const startedAt = performance.now();
+        while (scratch.step < job.targetStep) {
+          job.process = this.stepWithEditLog(
+            scratch,
+            scratch.step + 1,
+            job.process,
+            job.startIncludesCrust,
+          );
+          job.startIncludesCrust = true;
+          if (
+            performance.now() - startedAt >=
+            PLAYBACK_DEFAULTS.workerYieldIntervalMs
+          ) {
+            break;
+          }
+        }
+      } catch (caught) {
+        const message =
+          caught instanceof Error ? caught.message : String(caught);
+        this.rollbackEditRecompute(job);
+        this.post({
+          type: 'error',
+          requestId: this.requestId,
+          message,
+        });
+        return;
+      }
+      this.postEditRecomputeProgress(job);
+      if (job.scratch.step >= job.targetStep) {
+        this.commitEditRecompute(job);
+        return;
+      }
+      this.scheduleEditRecomputeChunk(job);
+    });
+  }
+
+  /** Commits a finished edit recompute to the main state. */
+  private commitEditRecompute(job: EditRecomputeJob): void {
+    const sim = this.sim!;
+    this.editLog = job.newEditLog;
+    this.redoStack = job.newRedoStack;
+    this.updateUndoFloor();
+    restoreCheckpoint(sim, captureCheckpoint(job.scratch));
+    this.scratch = null;
+    this.scratchCheckpointStep = -1;
+    this.checkpoints!.truncateAfter(job.targetStep - 1);
+    this.editPointer = this.editLog.findIndex(
+      (entry) => entry.step >= job.targetStep,
+    );
+    if (this.editPointer < 0) this.editPointer = this.editLog.length;
+    this.process = this.processBeforeStep(job.targetStep);
+    this.syncProcessFromConfig();
+    this.status =
+      job.targetStep >= this.totalSteps ? 'complete' : 'paused';
+    this.editJob = null;
+    this.postHistoryReplaced(job.reason);
+    this.recaptureCheckpointIfDue(job.hadCheckpointAtTarget);
+    // Drain commands queued during the recompute, in order.
+    while (this.commandQueue.length > 0 && this.editJob === null) {
+      this.handle(this.commandQueue.shift()!);
+    }
   }
 
   /**
@@ -1270,6 +1540,12 @@ export class SimulationWorkerEngine {
 
   private captureExportSnapshot(sim: SimState): ExportSnapshot {
     const { grid, fields, plates } = sim;
+    // Refresh elevation composition so work.elevationBase
+    // holds e_base for the current fields (the re-import
+    // heightmap trial, M7-C1). computeElevation is a pure
+    // function of fields/boundary state, so the smoothed
+    // fields.elevation is reproduced unchanged.
+    computeElevation(sim);
     const radiusSquared = sim.config.radiusKm * sim.config.radiusKm;
     const areaByPlate = new Float64Array(plates.capacity);
     const continentByPlate = new Float64Array(plates.capacity);
@@ -1331,6 +1607,7 @@ export class SimulationWorkerEngine {
       radiusKm: sim.config.radiusKm,
       subdivision: this.subdivision,
       elevationM: fields.elevation.slice(),
+      elevationBaseM: sim.work.elevationBase.slice(),
       plateId: fields.plateId.slice(),
       crustType: fields.crustType.slice(),
       thicknessKm: fields.thickness.slice(),

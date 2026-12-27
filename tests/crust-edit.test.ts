@@ -18,13 +18,17 @@ import {
 } from '../src/core/init/index.ts';
 import {
   applyBrushCrustEdit,
+  applyEraserCrustEdit,
+  applyFillCrustEdit,
   applyImageCrustEdit,
+  applySmoothCrustEdit,
   createSimState,
   deriveCrustFromElevation,
   hashSimState,
   stepSimulation,
 } from '../src/core/sim.ts';
 import { exportHeightmapPng16 } from '../src/io/export.ts';
+import { computeElevation } from '../src/core/sim/fields.ts';
 import {
   decodePng,
   decodeRaw,
@@ -284,6 +288,8 @@ describe('worker crust edits: recompute, resume, undo/redo', () => {
       step: 12,
       edit: brushEntry(12).edit,
     });
+    // Past-step edits recompute asynchronously (M7-C1).
+    harness.drain();
     expect(harness.engine.stateForDiagnostics!.step).toBe(12);
     const replaced = harness.events.filter(
       (event) => event.type === 'historyReplaced',
@@ -345,17 +351,21 @@ describe('worker crust edits: recompute, resume, undo/redo', () => {
     const paintedHash = hashSimState(harness.engine.stateForDiagnostics!);
     expect(paintedHash).not.toBe(baseHash);
     harness.engine.handle({ type: 'undoEdit', requestId: 1 });
+    harness.drain();
     expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(baseHash);
     harness.engine.handle({ type: 'redoEdit', requestId: 1 });
+    harness.drain();
     expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(
       paintedHash,
     );
     // Undo after advancing truncates back to the paint step.
     runTo(harness, 20);
     harness.engine.handle({ type: 'undoEdit', requestId: 1 });
+    harness.drain();
     expect(harness.engine.stateForDiagnostics!.step).toBe(0);
     expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(baseHash);
     harness.engine.handle({ type: 'redoEdit', requestId: 1 });
+    harness.drain();
     expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(
       paintedHash,
     );
@@ -526,6 +536,363 @@ describe('project save/load with crust edits (spec 9.2/9.3)', () => {
   }, 60_000);
 });
 
+
+describe('eraser, fill and smooth tools (spec 4.3, M7-C1)', () => {
+  const makeState = () => {
+    const grid = createSphereGrid(5);
+    const state = createSimState(
+      generateInitialState(grid, DEFAULT_INITIAL_GENERATION_CONFIG, 1),
+      grid,
+      { motionAlpha: 0 },
+      1,
+    );
+    return { grid, state };
+  };
+
+  it('eraser returns painted continent to ocean (unpainted)', () => {
+    const { state } = makeState();
+    applyBrushCrustEdit(state, {
+      type: 'brush',
+      attribute: 'elevation',
+      center: [1, 0, 0],
+      radiusKm: 700,
+      strength: 1,
+      elevationM: 3000,
+    });
+    const paintedThick = () => {
+      let count = 0;
+      for (let i = 0; i < state.samples.aliveCount; i += 1) {
+        const sample = state.samples.aliveList[i]!;
+        const offset = sample * 3;
+        if (
+          state.samples.world[offset]! > 0.99 &&
+          state.samples.thickness[sample]! > 45
+        ) {
+          count += 1;
+        }
+      }
+      return count;
+    };
+    expect(paintedThick()).toBeGreaterThan(0);
+    const erased = applyEraserCrustEdit(state, {
+      type: 'eraser',
+      center: [1, 0, 0],
+      radiusKm: 700,
+      strength: 1,
+    });
+    expect(erased).toBeGreaterThan(0);
+    expect(paintedThick()).toBe(0);
+    // Centre samples are oceanic again.
+    let oceanic = 0;
+    let centre = 0;
+    for (let i = 0; i < state.samples.aliveCount; i += 1) {
+      const sample = state.samples.aliveList[i]!;
+      if (state.samples.world[sample * 3]! > 0.999) {
+        centre += 1;
+        if (state.samples.crustType[sample] === 0) oceanic += 1;
+      }
+    }
+    expect(centre).toBeGreaterThan(0);
+    expect(oceanic).toBe(centre);
+  }, 60_000);
+
+  it('fill paints only the connected same-crust-type region', () => {
+    const { grid, state } = makeState();
+    // Two separate painted continents.
+    for (const center of [
+      [1, 0, 0],
+      [-1, 0, 0],
+    ] as [number, number, number][]) {
+      applyBrushCrustEdit(state, {
+        type: 'brush',
+        attribute: 'crustType',
+        center,
+        radiusKm: 600,
+        strength: 1,
+        crustType: 1,
+      });
+    }
+    const thickNear = (sign: number): number => {
+      let count = 0;
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        if (
+          sign * grid.positions[cell * 3]! > 0.99 &&
+          state.fields.thickness[cell]! > 36
+        ) {
+          count += 1;
+        }
+      }
+      return count;
+    };
+    expect(thickNear(1)).toBeGreaterThan(0);
+    expect(thickNear(-1)).toBeGreaterThan(0);
+    // Fill the +x continent back to ocean; the -x continent
+    // is a disconnected same-type region and must survive.
+    const painted = applyFillCrustEdit(state, {
+      type: 'fill',
+      attribute: 'crustType',
+      center: [1, 0, 0],
+      strength: 1,
+      crustType: 0,
+    });
+    expect(painted).toBeGreaterThan(0);
+    expect(thickNear(1)).toBe(0);
+    expect(thickNear(-1)).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('smooth pulls elevation toward the neighbourhood mean', () => {
+    const { grid, state } = makeState();
+    applyBrushCrustEdit(state, {
+      type: 'brush',
+      attribute: 'elevation',
+      center: [1, 0, 0],
+      radiusKm: 500,
+      strength: 1,
+      elevationM: 6000,
+    });
+    const peakBefore = Math.max(...state.fields.elevation);
+    const varianceNear = (): number => {
+      let sum = 0;
+      let sumSq = 0;
+      let count = 0;
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        if (grid.positions[cell * 3]! < 0.95) continue;
+        const value = state.fields.elevation[cell]!;
+        sum += value;
+        sumSq += value * value;
+        count += 1;
+      }
+      const mean = sum / count;
+      return sumSq / count - mean * mean;
+    };
+    const varianceBefore = varianceNear();
+    const smoothed = applySmoothCrustEdit(state, {
+      type: 'smooth',
+      center: [1, 0, 0],
+      radiusKm: 900,
+      strength: 1,
+    });
+    expect(smoothed).toBeGreaterThan(0);
+    expect(Math.max(...state.fields.elevation)).toBeLessThan(peakBefore);
+    expect(varianceNear()).toBeLessThan(varianceBefore);
+  }, 60_000);
+
+  it('new tools replay through recompute/resume/branch/save-load', () => {
+    const editLog: EditLogEntry[] = [
+      brushEntry(0),
+      {
+        step: 5,
+        edit: {
+          kind: 'crust',
+          strokeId: 'fill-1',
+          crust: {
+            type: 'fill',
+            attribute: 'crustType',
+            center: [1, 0, 0],
+            strength: 1,
+            crustType: 0,
+          },
+        },
+      },
+      {
+        step: 8,
+        edit: {
+          kind: 'crust',
+          strokeId: 'smooth-1',
+          crust: {
+            type: 'smooth',
+            center: [0, 1, 0],
+            radiusKm: 900,
+            strength: 0.8,
+          },
+        },
+      },
+      {
+        step: 11,
+        edit: {
+          kind: 'crust',
+          strokeId: 'erase-1',
+          crust: {
+            type: 'eraser',
+            center: [0, 0, 1],
+            radiusKm: 800,
+            strength: 1,
+          },
+        },
+      },
+    ];
+    const through = makeHarness();
+    init(through, { durationMyr: 20, editLog });
+    runTo(through, 20);
+    const throughHash = hashSimState(through.engine.stateForDiagnostics!);
+
+    // Resume from step 10 and run again.
+    through.engine.handle({ type: 'resumeFrom', requestId: 1, step: 10 });
+    runTo(through, 20);
+    expect(hashSimState(through.engine.stateForDiagnostics!)).toBe(
+      throughHash,
+    );
+
+    // Branch via exported checkpoints + edit log.
+    through.engine.handle({
+      type: 'exportCheckpoints',
+      requestId: 1,
+      maxBytes: Number.MAX_SAFE_INTEGER,
+    });
+    const checkpoints = through.events
+      .filter((event) => event.type === 'checkpointsExported')
+      .at(-1)!.checkpoints;
+    const branch = makeHarness();
+    init(branch, { durationMyr: 20 });
+    branch.engine.handle({
+      type: 'loadHistory',
+      requestId: 1,
+      checkpoints: checkpoints.map((checkpoint) =>
+        checkpoint.buffer.slice(0),
+      ),
+      editLog,
+      targetStep: 20,
+      totalSteps: 20,
+      frameIntervalSteps: 1,
+      process: defaultProcess(),
+      initParams: {
+        seed: 1,
+        subdivision: 5,
+        initialConfig: DEFAULT_INITIAL_GENERATION_CONFIG,
+        dtMyr: 1,
+        radiusKm: 6371,
+        seaLevelM: 0,
+      },
+    });
+    expect(hashSimState(branch.engine.stateForDiagnostics!)).toBe(
+      throughHash,
+    );
+
+    // Save -> load -> run.
+    const project = buildProject({
+      name: 'tools-run',
+      seed: 1,
+      subdivision: 5,
+      initialConfig: DEFAULT_INITIAL_GENERATION_CONFIG,
+      initialProcess: defaultProcess(),
+      durationMyr: 20,
+      dtMyr: 1,
+      radiusKm: 6371,
+      seaLevelM: 0,
+      frameMemoryBudgetBytes: PLAYBACK_DEFAULTS.frameMemoryBudgetBytes,
+      checkpointMemoryBudgetBytes:
+        PLAYBACK_DEFAULTS.checkpointMemoryBudgetBytes,
+      editLog,
+      positionMyr: 0,
+      completedSteps: 0,
+      view: {},
+    });
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed.runtime.editLog).toEqual(editLog);
+    const replay = makeHarness();
+    init(replay, { durationMyr: 20, editLog: parsed.runtime.editLog });
+    runTo(replay, 20);
+    expect(hashSimState(replay.engine.stateForDiagnostics!)).toBe(
+      throughHash,
+    );
+  }, 120_000);
+
+  it('undo -> redo with the new tools restores the exact hash', () => {
+    const harness = makeHarness();
+    init(harness, { durationMyr: 20 });
+    const baseHash = hashSimState(harness.engine.stateForDiagnostics!);
+    harness.engine.handle({
+      type: 'edit',
+      requestId: 1,
+      step: 0,
+      edit: {
+        kind: 'crust',
+        strokeId: 'erase-1',
+        crust: {
+          type: 'eraser',
+          center: [1, 0, 0],
+          radiusKm: 900,
+          strength: 1,
+        },
+      },
+    });
+    const editedHash = hashSimState(harness.engine.stateForDiagnostics!);
+    expect(editedHash).not.toBe(baseHash);
+    harness.engine.handle({ type: 'undoEdit', requestId: 1 });
+    harness.drain();
+    expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(baseHash);
+    harness.engine.handle({ type: 'redoEdit', requestId: 1 });
+    harness.drain();
+    expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(
+      editedHash,
+    );
+  }, 60_000);
+});
+
+describe('edit recompute progress and cancel (M7-C1)', () => {
+  it('cancelling a past-step edit restores log and state', () => {
+    const harness = makeHarness();
+    init(harness, { durationMyr: 60 });
+    runTo(harness, 60);
+    const beforeHash = hashSimState(harness.engine.stateForDiagnostics!);
+    const beforeLog = harness.engine.editLogForDiagnostics;
+    harness.engine.handle({
+      type: 'edit',
+      requestId: 1,
+      step: 40,
+      edit: brushEntry(40).edit,
+    });
+    // Progress is reported and nothing has changed yet.
+    const progress = harness.events.filter(
+      (event) => event.type === 'recomputeProgress',
+    );
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.at(-1)).toMatchObject({ reason: 'edit', targetStep: 40 });
+    expect(harness.engine.stateForDiagnostics!.step).toBe(60);
+    expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(
+      beforeHash,
+    );
+    harness.engine.handle({ type: 'cancelRecompute', requestId: 1 });
+    harness.drain();
+    const cancelled = harness.events.filter(
+      (event) => event.type === 'recomputeCancelled',
+    );
+    expect(cancelled.at(-1)).toMatchObject({ reason: 'edit', targetStep: 40 });
+    expect(harness.engine.stateForDiagnostics!.step).toBe(60);
+    expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(
+      beforeHash,
+    );
+    expect(harness.engine.editLogForDiagnostics).toEqual(beforeLog);
+  }, 120_000);
+
+  it('cancelling undo restores log, redo stack and state', () => {
+    const harness = makeHarness();
+    init(harness, { durationMyr: 60, editLog: [brushEntry(40)] });
+    runTo(harness, 60);
+    const beforeHash = hashSimState(harness.engine.stateForDiagnostics!);
+    const beforeLog = harness.engine.editLogForDiagnostics;
+    harness.engine.handle({ type: 'undoEdit', requestId: 1 });
+    expect(
+      harness.events.some((event) => event.type === 'recomputeProgress'),
+    ).toBe(true);
+    harness.engine.handle({ type: 'cancelRecompute', requestId: 1 });
+    harness.drain();
+    expect(harness.engine.stateForDiagnostics!.step).toBe(60);
+    expect(hashSimState(harness.engine.stateForDiagnostics!)).toBe(
+      beforeHash,
+    );
+    expect(harness.engine.editLogForDiagnostics).toEqual(beforeLog);
+    // Undo still works after a cancelled attempt.
+    harness.engine.handle({ type: 'undoEdit', requestId: 1 });
+    harness.drain();
+    expect(harness.engine.stateForDiagnostics!.step).toBe(40);
+    expect(harness.engine.editLogForDiagnostics).toEqual([]);
+    harness.engine.handle({ type: 'redoEdit', requestId: 1 });
+    harness.drain();
+    expect(harness.engine.editLogForDiagnostics).toEqual(beforeLog);
+  }, 120_000);
+});
+
 describe('image import (spec 9.5)', () => {
   it('rejects non-2:1 images and decodes RAW', () => {
     const grid = createSphereGrid(5);
@@ -650,6 +1017,95 @@ describe('image import (spec 9.5)', () => {
     // generated-terrain error exceeds 50 m at coast cells
     // (reported, criterion unchanged).
     expect(imageMax).toBeLessThan(50);
+    expect(maxError).toBeGreaterThan(50);
+  }, 120_000);
+
+  it('re-import PNG16 (base elevation) error at n=7 (M7-C1 trial)', async () => {
+    const grid = createSphereGrid(7);
+    const make = () =>
+      createSimState(
+        generateInitialState(grid, DEFAULT_INITIAL_GENERATION_CONFIG, 1),
+        grid,
+        {},
+        1,
+      );
+    const state = make();
+    const before = Float32Array.from(state.fields.elevation);
+    computeElevation(state);
+    const snapshot = {
+      step: 0,
+      timeMyr: 0,
+      seaLevelM: state.seaLevelM,
+      radiusKm: 6371,
+      subdivision: 7,
+      elevationM: state.fields.elevation,
+      elevationBaseM: Float32Array.from(state.work.elevationBase),
+      crustType: state.fields.crustType,
+      thicknessKm: state.fields.thickness,
+      ageMyr: state.fields.age,
+      plateId: state.fields.plateId,
+      boundaryType: state.fields.boundaryType,
+      volcanicKm: state.fields.volcanic,
+      sedimentKm: state.fields.sediment,
+      plates: [],
+      events: [],
+      hotspots: {
+        count: 0,
+        position: new Float64Array(0),
+        strength: new Float64Array(0),
+      },
+    };
+    const { png, metadata } = await exportHeightmapPng16(grid, snapshot, {
+      width: 4096,
+      height: 2048,
+      elevationMinM: -11000,
+      elevationMaxM: 9000,
+      source: 'base',
+    });
+    // Distinguished from the default export by metadata.
+    expect(metadata.format).toBe('tectosim-heightmap-png16-reimport');
+    expect(String(metadata.elevationSource)).toContain('e_base');
+    const values = sampleImageToCells(grid, decodePng(png), {
+      mode: 'elevation',
+      elevationMinM: -11000,
+      elevationMaxM: 9000,
+    }) as Int16Array;
+    let imageMax = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      imageMax = Math.max(
+        imageMax,
+        Math.abs(
+          values[cell]! - (snapshot.elevationBaseM[cell]! - state.seaLevelM),
+        ),
+      );
+    }
+    const restored = make();
+    applyImageCrustEdit(restored, 'elevation', values);
+    let maxError = 0;
+    let sumError = 0;
+    let over50 = 0;
+    for (let cell = 0; cell < grid.cellCount; cell += 1) {
+      const error = Math.abs(restored.fields.elevation[cell]! - before[cell]!);
+      maxError = Math.max(maxError, error);
+      sumError += error;
+      if (error > 50) over50 += 1;
+    }
+    console.info(
+      `PNG16 re-import (base) n=7: image-only max ${imageMax.toFixed(2)} m; ` +
+        `after sample application max ${maxError.toFixed(1)} m, ` +
+        `mean ${(sumError / grid.cellCount).toFixed(1)} m, ` +
+        `over 50 m: ${over50}/${grid.cellCount} cells`,
+    );
+    // Much better than the default export (mean 91.5 m,
+    // 23489 cells over 50 m) but the 50 m target is still
+    // not met on generated terrain: trench deepening is not
+    // re-applied at the same cells after crust re-derivation
+    // (subducting-plate choice flips), and thin continental
+    // / shallow cells flip crust type. Adoption on hold;
+    // criterion unchanged (see M7-C1 report).
+    expect(imageMax).toBeLessThan(50);
+    expect(sumError / grid.cellCount).toBeLessThan(20);
+    expect(over50).toBeLessThan(23489);
     expect(maxError).toBeGreaterThan(50);
   }, 120_000);
 

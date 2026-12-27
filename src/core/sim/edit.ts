@@ -89,7 +89,61 @@ export interface ImageCrustEdit {
   };
 }
 
-export type CrustEditPayload = BrushCrustEdit | ImageCrustEdit;
+/**
+ * Eraser stamp (spec 4.3, M7 stage C1): returns samples to
+ * the unpainted state, i.e. oceanic crust. Simeji's C1
+ * decision: erasing goes to ocean, not back to the value
+ * before painting (that is undo's job). Blends toward the
+ * oceanic paint elevation by strength * falloff, exactly
+ * like a crust-type brush set to oceanic, but recorded as
+ * its own edit type so the log stays readable.
+ */
+export interface EraserCrustEdit {
+  type: 'eraser';
+  center: [number, number, number];
+  radiusKm: number;
+  strength: number;
+}
+
+/**
+ * Fill (spec 4.3, M7 stage C1): paints the connected region
+ * of cells sharing the clicked cell's crust type (Simeji's
+ * C1 definition) toward the elevation / crust-type target.
+ * The region is derived from the state at replay time, so
+ * recompute reproduces it exactly. Strength blends like a
+ * brush (1 = full replacement).
+ */
+export interface FillCrustEdit {
+  type: 'fill';
+  attribute: 'elevation' | 'crustType';
+  center: [number, number, number];
+  strength: number;
+  elevationM?: number;
+  crustType?: number;
+}
+
+/**
+ * Smooth stamp (spec 4.3, M7 stage C1): pulls each sample's
+ * surface elevation toward the mean field elevation of its
+ * cell and the adjacent cells (Simeji's C1 definition:
+ * neighbourhood mean, strength specified), with the same
+ * geodesic radius and cosine falloff as the brush. Targets
+ * are read from the pre-edit fields, so the result does
+ * not depend on sample visit order.
+ */
+export interface SmoothCrustEdit {
+  type: 'smooth';
+  center: [number, number, number];
+  radiusKm: number;
+  strength: number;
+}
+
+export type CrustEditPayload =
+  | BrushCrustEdit
+  | ImageCrustEdit
+  | EraserCrustEdit
+  | FillCrustEdit
+  | SmoothCrustEdit;
 
 export interface DerivedCrust {
   crustType: number;
@@ -206,51 +260,70 @@ function paintSample(
   samples.sediment[sample] = samples.sediment[sample]! * (1 - amount);
 }
 
-/**
- * Applies one brush stamp to alive samples whose world
- * position lies within the geodesic radius of the centre.
- * Samples are selected by world position (not by cell), so
- * the brush is the same size in km at any latitude
- * (spec 8.8b) and painted samples move with their plate.
- * Returns the number of samples painted.
- */
-export function applyBrushCrustEdit(
+function paintTargetElevationM(
   state: SimState,
-  edit: BrushCrustEdit,
+  attribute: 'elevation' | 'crustType',
+  elevationM: number | undefined,
+  crustType: number | undefined,
 ): number {
-  const [cx, cy, cz] = edit.center;
+  return attribute === 'elevation'
+    ? state.seaLevelM +
+        clamp(
+          elevationM ?? EDIT_DEFAULTS.brushElevationM,
+          PARAMETER_RANGES.brushElevationM.min,
+          PARAMETER_RANGES.brushElevationM.max,
+        )
+    : state.seaLevelM +
+        (crustType === CRUST_CONTINENTAL
+          ? EDIT_DEFAULTS.continentalPaintElevationM
+          : EDIT_DEFAULTS.oceanicPaintElevationM);
+}
+
+function checkedStamp(
+  center: [number, number, number],
+  radiusKm: number,
+  strength: number,
+): { unit: [number, number, number]; radiusKm: number; strength: number } {
+  const [cx, cy, cz] = center;
   const centerLength = Math.hypot(cx, cy, cz);
   if (!(centerLength > 0) || !Number.isFinite(centerLength)) {
     throw new RangeError('Brush centre must be a finite non-zero vector');
   }
-  const radiusKm = clamp(
-    edit.radiusKm,
+  const radius = clamp(
+    radiusKm,
     PARAMETER_RANGES.brushRadiusKm.min,
     PARAMETER_RANGES.brushRadiusKm.max,
   );
-  const strength = clamp(edit.strength, 0, 1);
-  if (!Number.isFinite(radiusKm) || !Number.isFinite(strength)) {
+  const amount = clamp(strength, 0, 1);
+  if (!Number.isFinite(radius) || !Number.isFinite(amount)) {
     throw new RangeError('Brush radius/strength must be finite');
   }
-  const targetElevationM =
-    edit.attribute === 'elevation'
-      ? state.seaLevelM +
-        clamp(
-          edit.elevationM ?? EDIT_DEFAULTS.brushElevationM,
-          PARAMETER_RANGES.brushElevationM.min,
-          PARAMETER_RANGES.brushElevationM.max,
-        )
-      : state.seaLevelM +
-        (edit.crustType === CRUST_CONTINENTAL
-          ? EDIT_DEFAULTS.continentalPaintElevationM
-          : EDIT_DEFAULTS.oceanicPaintElevationM);
-  const ux = cx / centerLength;
-  const uy = cy / centerLength;
-  const uz = cz / centerLength;
-  const angularRadius = radiusKm / state.config.radiusKm;
-  const cosRadius = Math.cos(angularRadius);
+  return {
+    unit: [cx / centerLength, cy / centerLength, cz / centerLength],
+    radiusKm: radius,
+    strength: amount,
+  };
+}
+
+/**
+ * Visits alive samples within the geodesic radius of a
+ * stamp centre with amount = strength * cosine falloff.
+ * Samples are selected by world position (not by cell), so
+ * stamps are the same size in km at any latitude
+ * (spec 8.8b) and painted samples move with their plate.
+ */
+function forEachStampSample(
+  state: SimState,
+  center: [number, number, number],
+  radiusKm: number,
+  strength: number,
+  visit: (sample: number, amount: number) => void,
+): number {
+  const stamp = checkedStamp(center, radiusKm, strength);
+  const [ux, uy, uz] = stamp.unit;
+  const cosRadius = Math.cos(stamp.radiusKm / state.config.radiusKm);
   const samples = state.samples;
-  let painted = 0;
+  let visited = 0;
   for (let index = 0; index < samples.aliveCount; index += 1) {
     const sample = samples.aliveList[index]!;
     const offset = sample * 3;
@@ -262,11 +335,159 @@ export function applyBrushCrustEdit(
     const distanceKm =
       Math.acos(clamp(dot, -1, 1)) * state.config.radiusKm;
     const falloff =
-      0.5 * (1 + Math.cos((Math.PI * distanceKm) / radiusKm));
-    const amount = strength * falloff;
+      0.5 * (1 + Math.cos((Math.PI * distanceKm) / stamp.radiusKm));
+    const amount = stamp.strength * falloff;
     if (amount <= 0) continue;
-    paintSample(state, sample, targetElevationM, amount);
-    painted += 1;
+    visit(sample, amount);
+    visited += 1;
+  }
+  return visited;
+}
+
+/**
+ * Applies one brush stamp (spec 4.3). Returns the number
+ * of samples painted.
+ */
+export function applyBrushCrustEdit(
+  state: SimState,
+  edit: BrushCrustEdit,
+): number {
+  const targetElevationM = paintTargetElevationM(
+    state,
+    edit.attribute,
+    edit.elevationM,
+    edit.crustType,
+  );
+  const painted = forEachStampSample(
+    state,
+    edit.center,
+    edit.radiusKm,
+    edit.strength,
+    (sample, amount) => paintSample(state, sample, targetElevationM, amount),
+  );
+  finishCrustEdit(state);
+  return painted;
+}
+
+/**
+ * Applies one eraser stamp: samples blend back to oceanic
+ * crust (the unpainted state). Returns samples erased.
+ */
+export function applyEraserCrustEdit(
+  state: SimState,
+  edit: EraserCrustEdit,
+): number {
+  const targetElevationM =
+    state.seaLevelM + EDIT_DEFAULTS.oceanicPaintElevationM;
+  const erased = forEachStampSample(
+    state,
+    edit.center,
+    edit.radiusKm,
+    edit.strength,
+    (sample, amount) => paintSample(state, sample, targetElevationM, amount),
+  );
+  finishCrustEdit(state);
+  return erased;
+}
+
+/**
+ * Applies one smooth stamp: each sample's surface elevation
+ * is pulled toward the mean field elevation of its cell and
+ * the adjacent cells, by strength * falloff, and the crust
+ * is re-derived from the blended elevation. Returns the
+ * number of samples smoothed.
+ */
+export function applySmoothCrustEdit(
+  state: SimState,
+  edit: SmoothCrustEdit,
+): number {
+  updateSampleCells(state);
+  const { grid, fields, samples } = state;
+  // Neighbourhood means from the pre-edit fields.
+  const meanElevationM = new Float32Array(grid.cellCount);
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const start = grid.neighborOffsets[cell]!;
+    const end = grid.neighborOffsets[cell + 1]!;
+    let sum = fields.elevation[cell]!;
+    for (let edge = start; edge < end; edge += 1) {
+      sum += fields.elevation[grid.neighborIndices[edge]!]!;
+    }
+    meanElevationM[cell] = sum / (1 + (end - start));
+  }
+  const smoothed = forEachStampSample(
+    state,
+    edit.center,
+    edit.radiusKm,
+    edit.strength,
+    (sample, amount) =>
+      paintSample(state, sample, meanElevationM[samples.cell[sample]!]!, amount),
+  );
+  finishCrustEdit(state);
+  return smoothed;
+}
+
+/**
+ * Applies a fill: the connected region of cells sharing the
+ * clicked cell's crust type is painted toward the target.
+ * Connectivity is over the grid adjacency graph; samples are
+ * painted by their current cell, so the fill moves with the
+ * plates afterwards. Returns the number of samples painted.
+ */
+export function applyFillCrustEdit(
+  state: SimState,
+  edit: FillCrustEdit,
+): number {
+  const { unit } = checkedStamp(edit.center, EDIT_DEFAULTS.brushRadiusKm, edit.strength);
+  const strength = clamp(edit.strength, 0, 1);
+  if (!Number.isFinite(strength)) {
+    throw new RangeError('Fill strength must be finite');
+  }
+  const { grid, fields, samples } = state;
+  // Clicked cell: nearest cell centre to the click vector.
+  let clicked = 0;
+  let bestDot = -Infinity;
+  for (let cell = 0; cell < grid.cellCount; cell += 1) {
+    const offset = cell * 3;
+    const dot =
+      grid.positions[offset]! * unit[0] +
+      grid.positions[offset + 1]! * unit[1] +
+      grid.positions[offset + 2]! * unit[2];
+    if (dot > bestDot) {
+      bestDot = dot;
+      clicked = cell;
+    }
+  }
+  const regionType = fields.crustType[clicked]!;
+  const inRegion = new Uint8Array(grid.cellCount);
+  const stack = [clicked];
+  inRegion[clicked] = 1;
+  while (stack.length > 0) {
+    const cell = stack.pop()!;
+    const start = grid.neighborOffsets[cell]!;
+    const end = grid.neighborOffsets[cell + 1]!;
+    for (let edge = start; edge < end; edge += 1) {
+      const neighbor = grid.neighborIndices[edge]!;
+      if (inRegion[neighbor] === 1) continue;
+      if (fields.crustType[neighbor] !== regionType) continue;
+      inRegion[neighbor] = 1;
+      stack.push(neighbor);
+    }
+  }
+  const targetElevationM = paintTargetElevationM(
+    state,
+    edit.attribute,
+    edit.elevationM,
+    edit.crustType,
+  );
+  updateSampleCells(state);
+  let painted = 0;
+  if (strength > 0) {
+    for (let index = 0; index < samples.aliveCount; index += 1) {
+      const sample = samples.aliveList[index]!;
+      if (inRegion[samples.cell[sample]!] !== 1) continue;
+      paintSample(state, sample, targetElevationM, strength);
+      painted += 1;
+    }
   }
   finishCrustEdit(state);
   return painted;

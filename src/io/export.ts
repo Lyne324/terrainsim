@@ -409,6 +409,21 @@ export async function encodePngRgba(
 export interface HeightmapOptions extends RasterOptions {
   elevationMinM?: number;
   elevationMaxM?: number;
+  /**
+   * 'elevation' (default): the smoothed surface elevation,
+   * unchanged from M7 stage A. 'base' (M7-C1 trial): the
+   * base elevation e_base before transition smoothing,
+   * trench deepening and volcanic/sediment composition,
+   * exported as a separate re-import kind distinguished by
+   * filename and metadata. Re-importing it re-derives crust
+   * from e_base and re-applies smoothing once, instead of
+   * double-counting the smoothing already in the default
+   * export (the M7-B round-trip error). Measured at n=7 it
+   * still exceeds the 50 m target on generated terrain
+   * (trench placement and crust-type flips on re-derivation
+   * dominate), so adoption is on hold; see the M7-C1 report.
+   */
+  source?: 'elevation' | 'base';
 }
 
 export interface ExportMetadata {
@@ -456,9 +471,18 @@ export async function exportHeightmapPng16(
   const min = options.elevationMinM ?? EXPORT_DEFAULTS.elevationMinM;
   const max = options.elevationMaxM ?? EXPORT_DEFAULTS.elevationMaxM;
   if (!(max > min)) throw new RangeError('標高範囲が不正です');
+  const reimport = options.source === 'base';
+  const sourceElevation =
+    reimport && snapshot.elevationBaseM !== undefined
+      ? snapshot.elevationBaseM
+      : snapshot.elevationM;
+  const relative = new Float32Array(sourceElevation.length);
+  for (let cell = 0; cell < relative.length; cell += 1) {
+    relative[cell] = sourceElevation[cell]! - snapshot.seaLevelM;
+  }
   const { values } = await rasterizeScalar(
     grid,
-    relativeElevation(snapshot),
+    relative,
     { ...options, projection: 'equirectangular' },
     control,
   );
@@ -483,7 +507,15 @@ export async function exportHeightmapPng16(
   return {
     png,
     metadata: {
-      ...baseMetadata(snapshot, 'tectosim-heightmap-png16'),
+      ...baseMetadata(
+        snapshot,
+        reimport
+          ? 'tectosim-heightmap-png16-reimport'
+          : 'tectosim-heightmap-png16',
+      ),
+      elevationSource: reimport
+        ? 'base elevation e_base before transition smoothing, trench deepening and volcanic/sediment composition (re-import trial, M7-C1)'
+        : 'smoothed surface elevation',
       width: options.width,
       height: options.height,
       projection: 'equirectangular',

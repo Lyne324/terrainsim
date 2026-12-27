@@ -327,6 +327,41 @@ function editFromRecord(record: JsonRecord): WorkerEdit | null {
       };
     }
     if (
+      (crust.type === 'eraser' || crust.type === 'smooth') &&
+      Array.isArray(crust.center)
+    ) {
+      const [x, y, z] = crust.center as number[];
+      return {
+        kind: 'crust',
+        strokeId,
+        crust: {
+          type: crust.type,
+          center: [x!, y!, z!],
+          radiusKm: crust.radiusKm as number,
+          strength: crust.strength as number,
+        },
+      };
+    }
+    if (
+      crust.type === 'fill' &&
+      (crust.attribute === 'elevation' || crust.attribute === 'crustType') &&
+      Array.isArray(crust.center)
+    ) {
+      const [x, y, z] = crust.center as number[];
+      return {
+        kind: 'crust',
+        strokeId,
+        crust: {
+          type: 'fill',
+          attribute: crust.attribute,
+          center: [x!, y!, z!],
+          strength: crust.strength as number,
+          elevationM: crust.elevationM as number | undefined,
+          crustType: crust.crustType as number | undefined,
+        },
+      };
+    }
+    if (
       crust.type === 'image' &&
       (crust.attribute === 'elevation' ||
         crust.attribute === 'landSeaMask') &&

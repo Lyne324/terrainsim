@@ -34,7 +34,14 @@
 import type { InitialGenerationConfig } from '../core/init/types.ts';
 import type { CrustEditPayload } from '../core/sim/edit.ts';
 
-export type { BrushCrustEdit, CrustEditPayload, ImageCrustEdit } from '../core/sim/edit.ts';
+export type {
+  BrushCrustEdit,
+  CrustEditPayload,
+  EraserCrustEdit,
+  FillCrustEdit,
+  ImageCrustEdit,
+  SmoothCrustEdit,
+} from '../core/sim/edit.ts';
 
 /**
  * Manual crust layer from a project file (spec 4.3/9.2):
@@ -164,6 +171,15 @@ export interface ExportSnapshot {
   radiusKm: number;
   subdivision: number;
   elevationM: Float32Array;
+  /**
+   * Base elevation (e_base, m, absolute) before transition
+   * smoothing, trench deepening and volcanic/sediment
+   * composition. The re-import heightmap export (M7-C1
+   * trial) writes this instead of the smoothed elevation.
+   * Optional for snapshots constructed outside the worker;
+   * the worker always supplies it.
+   */
+  elevationBaseM?: Float32Array;
   plateId: Uint16Array;
   crustType: Uint8Array;
   thicknessKm: Float32Array;
@@ -219,6 +235,13 @@ export type WorkerCommand =
     }
   | { type: 'undoEdit'; requestId: number }
   | { type: 'redoEdit'; requestId: number }
+  /**
+   * Cancels a running undo/redo/past-step-edit recompute
+   * (M7-C1). The edit log and computation state return to
+   * exactly what they were before the operation started;
+   * queued edit commands are dropped with it.
+   */
+  | { type: 'cancelRecompute'; requestId: number }
   | { type: 'seek'; requestId: number; timeMyr: number }
   | { type: 'cancelSeek'; requestId: number }
   | {
@@ -315,6 +338,21 @@ export type WorkerEvent =
       totalRecomputeSteps: number;
     }
   | { type: 'seekCancelled'; requestId: number; targetStep: number }
+  | {
+      /** Progress of an undo/redo/past-step-edit recompute. */
+      type: 'recomputeProgress';
+      requestId: number;
+      reason: 'edit' | 'undo' | 'redo';
+      targetStep: number;
+      recomputedSteps: number;
+      totalRecomputeSteps: number;
+    }
+  | {
+      type: 'recomputeCancelled';
+      requestId: number;
+      reason: 'edit' | 'undo' | 'redo';
+      targetStep: number;
+    }
   | {
       type: 'exportProgress';
       requestId: number;

@@ -214,9 +214,9 @@ export const PROJECT_JSON_SCHEMA = {
               crust: {
                 type: 'object',
                 additionalProperties: true,
-                required: ['type', 'attribute'],
+                required: ['type'],
                 properties: {
-                  type: { enum: ['brush', 'image'] },
+                  type: { enum: ['brush', 'image', 'eraser', 'fill', 'smooth'] },
                   attribute: {
                     enum: ['elevation', 'crustType', 'landSeaMask'],
                   },
