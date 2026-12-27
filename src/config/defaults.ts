@@ -813,6 +813,54 @@ export const PARAMETER_RANGES = {
   exportImageWidth: { min: 64, max: 16384 },
   exportImageHeight: { min: 32, max: 8192 },
   exportElevationM: { min: -20000, max: 20000 },
+  // Hand-drawing / image import (spec 4.3, 8.4, 9.5; M7-B).
+  brushRadiusKm: { min: 10, max: 3000 },
+  brushStrength: { min: 0, max: 1 },
+  brushElevationM: { min: -11000, max: 9000 },
+} as const;
+
+// Hand-drawing, undo/redo and image import (spec 4.3, 7.7,
+// 8.4, 9.5; M7 stage B). Edits are recorded in the edit log
+// and applied to crust samples (the world grid is rebuilt
+// from samples every step), never to world fields directly.
+export const EDIT_DEFAULTS = {
+  /** Brush radius, geodesic km (spec 4.3 default). */
+  brushRadiusKm: 300,
+  brushStrength: 1,
+  /** Elevation brush target, m above sea level. */
+  brushElevationM: 1000,
+  /**
+   * Elevation a crust-type brush / land-sea mask blends
+   * toward, m above sea level: continental paint aims at
+   * lowland, oceanic paint at abyssal depth. The spec 4.3
+   * elevation -> crust inference then derives type,
+   * thickness and age, so partial strength crosses the
+   * -1000 m type threshold gradually.
+   */
+  continentalPaintElevationM: 500,
+  oceanicPaintElevationM: -4000,
+  /** Spec 4.3 continental thickness clamp, km. */
+  paintContinentalThicknessMinKm: 20,
+  paintContinentalThicknessMaxKm: 70,
+  /** Spec 4.3 oceanic depth clamp for age inference, km. */
+  paintOceanicDepthMinKm: 2.5,
+  paintOceanicDepthMaxKm: 5.4,
+  /** Spec 4.3 continental/oceanic elevation threshold, m. */
+  paintCrustThresholdM: -1000,
+  /** Undo/redo depth in edit groups (spec 8.4 default). */
+  undoMaxGroups: 100,
+  /**
+   * Byte cap for the redo stack (edit-log entries only; no
+   * sample/frame/checkpoint copies are kept for undo, so
+   * undo adds no retained history beyond the log itself and
+   * the 600 MB frame+checkpoint budget is untouched).
+   * Oldest redo groups are dropped past this cap.
+   */
+  redoMemoryBudgetBytes: 16_000_000,
+  /** Image-import linear conversion defaults (spec 9.5). */
+  importElevationMinM: -11000,
+  importElevationMaxM: 9000,
+  importMaskThreshold: 0.5,
 } as const;
 
 // Project files, autosave and exports (spec chapter 9,

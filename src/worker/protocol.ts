@@ -32,6 +32,23 @@
 // and the state recomputed to the history tip.
 
 import type { InitialGenerationConfig } from '../core/init/types.ts';
+import type { CrustEditPayload } from '../core/sim/edit.ts';
+
+export type { BrushCrustEdit, CrustEditPayload, ImageCrustEdit } from '../core/sim/edit.ts';
+
+/**
+ * Manual crust layer from a project file (spec 4.3/9.2):
+ * when initial.crust.mode is 'manual', these per-cell
+ * arrays are authoritative for the initial crust and the
+ * generation parameters only supply plates/motion. In
+ * 'auto' mode layers are a snapshot and are not applied.
+ */
+export interface ManualCrustLayer {
+  /** Absolute elevation per cell, m. */
+  elevationM?: Int16Array;
+  /** Crust type per cell (0 oceanic, 1 continental). */
+  crustType?: Uint8Array;
+}
 import type { HotspotSnapshot, PlaybackFrame } from '../playback/frame.ts';
 
 /**
@@ -65,14 +82,38 @@ export type WorkerEdit =
       plateId: number;
       /** Angular velocity, world frame, rad/Myr. */
       omega: [number, number, number];
+    }
+  | {
+      kind: 'crust';
+      crust: CrustEditPayload;
+      /**
+       * Brush-stroke grouping for undo: consecutive crust
+       * entries with the same strokeId undo/redo as one
+       * hand. Absent for image imports (one hand each).
+       */
+      strokeId?: string;
+    }
+  | {
+      /**
+       * An edit kind this version does not understand,
+       * preserved verbatim from a project file so a
+       * load -> save round trip does not lose it (spec 9.2
+       * unknown-field preservation). Applying it is a no-op.
+       */
+      kind: 'unknown';
+      raw: Record<string, unknown>;
     };
 
 /**
  * One recorded edit (spec 7.7). `step` is the computation
- * step at which the edit was applied: it affects the
- * transition from `step` to `step + 1` and later steps.
- * Recompute from a checkpoint at or before `step` replays
- * the entry when the scratch state reaches `step`.
+ * step at which the edit was applied. Process/omega edits
+ * affect the transition from `step` to `step + 1`; crust
+ * edits (hand-drawing / image import, M7 stage B) are part
+ * of the state at `step` itself, so the frame and any
+ * checkpoint at `step` already include them and recompute
+ * applies them on arrival at `step`. Recompute from a
+ * checkpoint at or before `step` replays the entry when
+ * the scratch state reaches `step`.
  */
 export interface EditLogEntry {
   step: number;
@@ -159,11 +200,25 @@ export type WorkerCommand =
       /** Planet radius / fixed sea level (project planet). */
       radiusKm?: number;
       seaLevelM?: number;
+      /** Manual initial crust (project layers, mode manual). */
+      manualCrustLayer?: ManualCrustLayer;
     }
   | { type: 'run'; requestId: number }
   | { type: 'pause'; requestId: number }
   | { type: 'cancel'; requestId: number }
-  | { type: 'edit'; requestId: number; edit: WorkerEdit }
+  | {
+      type: 'edit';
+      requestId: number;
+      edit: WorkerEdit;
+      /**
+       * Step the edit applies at (crust edits at a past
+       * displayed step). History after the step is
+       * invalidated. Defaults to the computation tip.
+       */
+      step?: number;
+    }
+  | { type: 'undoEdit'; requestId: number }
+  | { type: 'redoEdit'; requestId: number }
   | { type: 'seek'; requestId: number; timeMyr: number }
   | { type: 'cancelSeek'; requestId: number }
   | {
@@ -193,6 +248,20 @@ export type WorkerCommand =
       totalSteps: number;
       frameIntervalSteps: number;
       process: SimulationProcessSettings;
+      /**
+       * Initial-generation parameters of this history, so
+       * undo/recompute can regenerate the step-0 base state
+       * when no retained checkpoint precedes the edit.
+       */
+      initParams?: {
+        seed: number;
+        subdivision: number;
+        initialConfig: InitialGenerationConfig;
+        dtMyr?: number;
+        radiusKm?: number;
+        seaLevelM?: number;
+        manualCrustLayer?: ManualCrustLayer;
+      };
     };
 
 export type ComputeStatus =
@@ -266,10 +335,14 @@ export type WorkerEvent =
   | {
       type: 'historyReplaced';
       requestId: number;
-      reason: 'resume' | 'load';
+      reason: 'resume' | 'load' | 'edit' | 'undo' | 'redo';
       metadata: WorkerMetadata;
       frame: PlaybackFrame;
       completedSteps: number;
+      /** Full edit log after the change (edit/undo/redo). */
+      editLog?: EditLogEntry[];
+      canUndo?: boolean;
+      canRedo?: boolean;
     }
   | {
       type: 'checkpointReady';
@@ -277,6 +350,14 @@ export type WorkerEvent =
       step: number;
       timeMyr: number;
       byteLength: number;
+      retainedCount: number;
+      retainedBytes: number;
+      intervalSteps: number;
+    }
+  | {
+      /** Retained-checkpoint count/bytes after truncation. */
+      type: 'checkpointInfo';
+      requestId: number;
       retainedCount: number;
       retainedBytes: number;
       intervalSteps: number;

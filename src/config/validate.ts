@@ -19,6 +19,7 @@
 
 import {
   CLIMATE_DEFAULTS,
+  EDIT_DEFAULTS,
   INITIAL_GENERATION_DEFAULTS,
   PARAMETER_RANGES,
   PLANET_DEFAULTS,
@@ -322,10 +323,11 @@ function validateInitialLayer(
       message: `Unknown mode ${JSON.stringify(mode)}; using "auto"`,
     });
     entry.mode = 'auto';
-  } else if (mode === 'manual') {
-    // Hand-drawn/manual initial state is M7 stage B/C. The
-    // data (including layers) is preserved; generation
-    // falls back to the auto params so the file still opens.
+  } else if (mode === 'manual' && layer !== 'crust') {
+    // Manual plate shape / motion is M7 stage C. The data
+    // (including layers) is preserved; generation falls
+    // back to the auto params so the file still opens.
+    // Manual crust (stage B) is applied from layers.
     warnings.push({
       path: `${path}.mode`,
       message:
@@ -418,6 +420,107 @@ function validateEditLog(
           message: 'Expected [x, y, z] finite numbers; dropping the entry',
         });
         return;
+      }
+    } else if (edit.kind === 'crust') {
+      if (edit.strokeId !== undefined && typeof edit.strokeId !== 'string') {
+        warnings.push({
+          path: `${path}.edit.strokeId`,
+          message: 'Expected a string; removing the field',
+        });
+        delete edit.strokeId;
+      }
+      const crust = edit.crust;
+      if (!isRecord(crust)) {
+        warnings.push({
+          path: `${path}.edit.crust`,
+          message: 'Expected a crust edit object; dropping the entry',
+        });
+        return;
+      }
+      if (crust.type === 'brush') {
+        if (crust.attribute !== 'elevation' && crust.attribute !== 'crustType') {
+          warnings.push({
+            path: `${path}.edit.crust.attribute`,
+            message: `Unknown brush attribute ${JSON.stringify(crust.attribute)}; using "elevation"`,
+          });
+          crust.attribute = 'elevation';
+        }
+        const center = crust.center;
+        if (
+          !Array.isArray(center) ||
+          center.length !== 3 ||
+          !center.every(
+            (component) =>
+              typeof component === 'number' && Number.isFinite(component),
+          ) ||
+          Math.hypot(center[0] as number, center[1] as number, center[2] as number) === 0
+        ) {
+          warnings.push({
+            path: `${path}.edit.crust.center`,
+            message: 'Expected a non-zero [x, y, z] vector; dropping the entry',
+          });
+          return;
+        }
+        numberField(
+          crust,
+          'radiusKm',
+          `${path}.edit.crust.radiusKm`,
+          { ...PARAMETER_RANGES.brushRadiusKm, fallback: EDIT_DEFAULTS.brushRadiusKm },
+          warnings,
+        );
+        numberField(
+          crust,
+          'strength',
+          `${path}.edit.crust.strength`,
+          { ...PARAMETER_RANGES.brushStrength, fallback: EDIT_DEFAULTS.brushStrength },
+          warnings,
+        );
+        if (crust.attribute === 'elevation') {
+          numberField(
+            crust,
+            'elevationM',
+            `${path}.edit.crust.elevationM`,
+            { ...PARAMETER_RANGES.brushElevationM, fallback: EDIT_DEFAULTS.brushElevationM },
+            warnings,
+          );
+        } else {
+          numberField(
+            crust,
+            'crustType',
+            `${path}.edit.crust.crustType`,
+            { min: 0, max: 1, fallback: 1, integer: true },
+            warnings,
+          );
+        }
+      } else if (crust.type === 'image') {
+        if (crust.attribute !== 'elevation' && crust.attribute !== 'landSeaMask') {
+          warnings.push({
+            path: `${path}.edit.crust.attribute`,
+            message: `Unknown image attribute ${JSON.stringify(crust.attribute)}; dropping the entry`,
+          });
+          return;
+        }
+        const layer = crust.layer;
+        if (
+          !isRecord(layer) ||
+          (layer.type !== 'int16' && layer.type !== 'uint8') ||
+          typeof layer.length !== 'number' ||
+          !Number.isInteger(layer.length) ||
+          layer.length < 0 ||
+          layer.encoding !== 'deflate+base64' ||
+          typeof layer.data !== 'string'
+        ) {
+          warnings.push({
+            path: `${path}.edit.crust.layer`,
+            message: 'Malformed image layer; dropping the entry',
+          });
+          return;
+        }
+      } else {
+        warnings.push({
+          path: `${path}.edit.crust.type`,
+          message: `Unknown crust edit type ${JSON.stringify(crust.type)}; the entry is preserved but not applied`,
+        });
       }
     } else {
       warnings.push({

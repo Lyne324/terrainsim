@@ -35,13 +35,20 @@
 // checkpoint series and edit log are replaced and the main
 // state is recomputed to the history tip, replaying edits.
 
-import { PLAYBACK_DEFAULTS } from '../config/defaults.ts';
+import { inflateSync } from 'fflate';
+import { EDIT_DEFAULTS, PLAYBACK_DEFAULTS } from '../config/defaults.ts';
 import { createSphereGrid } from '../core/grid.ts';
-import { generateInitialState } from '../core/init/index.ts';
 import {
+  generateInitialState,
+  type InitialGenerationConfig,
+} from '../core/init/index.ts';
+import {
+  applyBrushCrustEdit,
+  applyImageCrustEdit,
   captureCheckpoint,
   computeForces,
   createSimState,
+  deriveCrustFromElevation,
   deserializeCheckpoint,
   initializeHotspots,
   restoreCheckpoint,
@@ -50,6 +57,7 @@ import {
   type CheckpointData,
   type SimState,
 } from '../core/sim.ts';
+import { computeBaseElevation } from '../core/isostasy.ts';
 import {
   CheckpointStore,
   chooseCheckpointIntervalSteps,
@@ -67,6 +75,7 @@ import type {
   EditLogEntry,
   ExportPlateInfo,
   ExportSnapshot,
+  ManualCrustLayer,
   SimEventRecord,
   SimulationProcessSettings,
   WorkerCommand,
@@ -74,6 +83,21 @@ import type {
   WorkerEvent,
   WorkerMetadata,
 } from './protocol.ts';
+
+/** Initial-generation parameters, kept so undo/recompute can
+ * regenerate the step-0 base state when no retained
+ * checkpoint precedes an edit (M7 stage B). */
+interface EngineInitParams {
+  seed: number;
+  subdivision: number;
+  initialConfig: InitialGenerationConfig;
+  process: SimulationProcessSettings;
+  durationMyr: number;
+  dtMyr?: number;
+  radiusKm?: number;
+  seaLevelM?: number;
+  manualCrustLayer?: ManualCrustLayer;
+}
 
 export type WorkerPost = (
   event: WorkerEvent,
@@ -134,6 +158,14 @@ export class SimulationWorkerEngine {
    */
   private editPointer = 0;
   private emittedEventCount = 0;
+  private initParams: EngineInitParams | null = null;
+  /** Undone crust-edit groups available for redo (M7-B). */
+  private redoStack: EditLogEntry[][] = [];
+  /**
+   * Edit-log index below which crust edits are no longer
+   * undoable (spec 8.4: the most recent 100 hands).
+   */
+  private undoFloorIndex = 0;
   private seekJob: RecomputeJob | null = null;
   private seekQueue: { kind: 'seek' | 'export'; targetStep: number }[] = [];
   private status: ComputeStatus = 'ready';
@@ -192,7 +224,15 @@ export class SimulationWorkerEngine {
           break;
         case 'edit':
           this.requireCurrent(command.requestId);
-          this.edit(command.edit);
+          this.edit(command.edit, command.step);
+          break;
+        case 'undoEdit':
+          this.requireCurrent(command.requestId);
+          this.undoEdit();
+          break;
+        case 'redoEdit':
+          this.requireCurrent(command.requestId);
+          this.redoEdit();
           break;
         case 'seek':
           this.requireCurrent(command.requestId);
@@ -246,31 +286,75 @@ export class SimulationWorkerEngine {
     }
   }
 
-  private init(command: Extract<WorkerCommand, { type: 'init' }>): void {
-    this.running = false;
-    this.seekJob = null;
-    this.seekQueue = [];
-    this.requestId = command.requestId;
-    if (!(command.durationMyr > 0)) {
-      throw new RangeError('Duration must be positive');
-    }
-    const grid = createSphereGrid(command.subdivision);
+  /**
+   * Builds the step-0 base state from initial-generation
+   * parameters: generated plates/motion, manual crust layer
+   * when present (spec 4.3: in manual mode layers are
+   * authoritative for crust; generation parameters supply
+   * plates/motion only), hotspots and force arrows. Crust
+   * edits at step 0 are NOT included; callers apply them on
+   * arrival so undo can regenerate the pre-paint base.
+   */
+  private createBaseState(params: EngineInitParams): SimState {
+    const grid = createSphereGrid(params.subdivision);
     const initial = generateInitialState(
       grid,
-      command.initialConfig,
-      command.seed,
+      params.initialConfig,
+      params.seed,
     );
-    const process = command.process;
+    const manual = params.manualCrustLayer;
+    if (manual?.elevationM !== undefined) {
+      if (manual.elevationM.length !== grid.cellCount) {
+        throw new RangeError(
+          `Manual crust layer has ${manual.elevationM.length} cells, grid has ${grid.cellCount}`,
+        );
+      }
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        const derived = deriveCrustFromElevation(manual.elevationM[cell]!);
+        initial.crustType[cell] = derived.crustType;
+        initial.thickness[cell] = derived.thicknessKm;
+        initial.age[cell] = derived.ageMyr;
+      }
+      computeBaseElevation(
+        initial.crustType,
+        initial.thickness,
+        initial.age,
+        initial.elevationM,
+      );
+    } else if (manual?.crustType !== undefined) {
+      if (manual.crustType.length !== grid.cellCount) {
+        throw new RangeError(
+          `Manual crust layer has ${manual.crustType.length} cells, grid has ${grid.cellCount}`,
+        );
+      }
+      for (let cell = 0; cell < grid.cellCount; cell += 1) {
+        const continental = manual.crustType[cell] === 1;
+        initial.crustType[cell] = continental ? 1 : 0;
+        initial.thickness[cell] = continental
+          ? deriveCrustFromElevation(EDIT_DEFAULTS.continentalPaintElevationM).thicknessKm
+          : deriveCrustFromElevation(EDIT_DEFAULTS.oceanicPaintElevationM).thicknessKm;
+        initial.age[cell] = continental
+          ? 0
+          : deriveCrustFromElevation(EDIT_DEFAULTS.oceanicPaintElevationM).ageMyr;
+      }
+      computeBaseElevation(
+        initial.crustType,
+        initial.thickness,
+        initial.age,
+        initial.elevationM,
+      );
+    }
+    const process = params.process;
     const sim = createSimState(
       initial,
       grid,
       {
-        ...(command.dtMyr !== undefined ? { dtMyr: command.dtMyr } : {}),
-        ...(command.radiusKm !== undefined
-          ? { radiusKm: command.radiusKm }
+        ...(params.dtMyr !== undefined ? { dtMyr: params.dtMyr } : {}),
+        ...(params.radiusKm !== undefined
+          ? { radiusKm: params.radiusKm }
           : {}),
-        ...(command.seaLevelM !== undefined
-          ? { seaLevelM: command.seaLevelM }
+        ...(params.seaLevelM !== undefined
+          ? { seaLevelM: params.seaLevelM }
           : {}),
         motionAlpha: process.motionAlpha,
         motionRelaxationTauMyr: process.motionRelaxationTauMyr,
@@ -286,32 +370,68 @@ export class SimulationWorkerEngine {
         erosionCoefficientK: process.erosionCoefficientK,
         hotspotCount: process.hotspotCount,
       },
-      command.seed,
+      params.seed,
     );
-    if (process.hotspotSeed !== command.seed) {
+    if (process.hotspotSeed !== params.seed) {
       initializeHotspots(sim, process.hotspotSeed);
     }
     // Populate force-by-type for the initial frame's arrows,
     // as the pre-worker UI did. This writes only work buffers
     // that the first step recomputes, so results are unchanged.
     computeForces(sim);
+    return sim;
+  }
+
+  private init(command: Extract<WorkerCommand, { type: 'init' }>): void {
+    this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
+    this.requestId = command.requestId;
+    if (!(command.durationMyr > 0)) {
+      throw new RangeError('Duration must be positive');
+    }
+    const params: EngineInitParams = {
+      seed: command.seed,
+      subdivision: command.subdivision,
+      initialConfig: structuredClone(command.initialConfig),
+      process: { ...command.process },
+      durationMyr: command.durationMyr,
+      dtMyr: command.dtMyr,
+      radiusKm: command.radiusKm,
+      seaLevelM: command.seaLevelM,
+      manualCrustLayer: command.manualCrustLayer
+        ? {
+            elevationM: command.manualCrustLayer.elevationM?.slice(),
+            crustType: command.manualCrustLayer.crustType?.slice(),
+          }
+        : undefined,
+    };
+    const sim = this.createBaseState(params);
+    const grid = sim.grid;
+    const process = command.process;
 
     this.sim = sim;
+    this.initParams = params;
     this.process = { ...process };
     this.initialProcess = { ...process };
     this.seed = command.seed;
     this.subdivision = command.subdivision;
     this.scratch = null;
     this.scratchCheckpointStep = -1;
+    this.redoStack = [];
     // Project-file load (spec 9.2): the recorded edit log
     // replays as computation advances (pump), reproducing
     // the original edited run. Entries are copied so the
-    // caller's array is never mutated.
+    // caller's array is never mutated. Crust edits at step 0
+    // are part of the step-0 state and apply on arrival,
+    // before the first frame/checkpoint are captured.
     this.editLog = (command.editLog ?? []).map((entry) => ({
       step: entry.step,
       edit: structuredClone(entry.edit),
     }));
     this.editPointer = 0;
+    this.updateUndoFloor();
+    this.process = this.applyArrivalEdits(sim, 0, this.process);
     this.emittedEventCount = 0;
     this.totalSteps = Math.max(
       1,
@@ -381,6 +501,72 @@ export class SimulationWorkerEngine {
     this.postProgress();
   }
 
+  /** Decodes an image-import layer (deflate+base64). */
+  private decodeImageLayer(layer: {
+    type: 'int16' | 'uint8';
+    length: number;
+    encoding: 'deflate+base64';
+    data: string;
+  }): Int16Array | Uint8Array {
+    if (layer.encoding !== 'deflate+base64') {
+      throw new RangeError(`Unsupported image layer encoding ${layer.encoding}`);
+    }
+    const binary = atob(layer.data);
+    const compressed = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      compressed[index] = binary.charCodeAt(index);
+    }
+    const inflated = inflateSync(compressed);
+    const bytesPerElement = layer.type === 'int16' ? 2 : 1;
+    if (inflated.byteLength !== layer.length * bytesPerElement) {
+      throw new RangeError(
+        `Image layer length mismatch: expected ${layer.length * bytesPerElement} bytes, got ${inflated.byteLength}`,
+      );
+    }
+    const copy = new Uint8Array(inflated);
+    if (layer.type === 'uint8') return copy;
+    const values = new Int16Array(layer.length);
+    new Uint8Array(values.buffer).set(copy);
+    return values;
+  }
+
+  /**
+   * Index of the last crust entry at `step`, or -1. Crust
+   * edits are part of the state at their step, so on arrival
+   * at a step the entries up to and including the last crust
+   * entry are applied in log order (a process edit recorded
+   * before the paint at the same step was already in force
+   * when the user painted); later process entries at the
+   * step stay pending for the transition to the next step.
+   */
+  private lastCrustIndexAtStep(step: number): number {
+    let result = -1;
+    for (let index = 0; index < this.editLog.length; index += 1) {
+      const entry = this.editLog[index]!;
+      if (entry.step === step && entry.edit.kind === 'crust') {
+        result = index;
+      }
+    }
+    return result;
+  }
+
+  /** Applies arrival entries at `step` (see above). */
+  private applyArrivalEdits(
+    sim: SimState,
+    step: number,
+    process: SimulationProcessSettings,
+  ): SimulationProcessSettings {
+    const lastCrust = this.lastCrustIndexAtStep(step);
+    if (lastCrust < 0) return process;
+    let current = process;
+    for (let index = 0; index <= lastCrust; index += 1) {
+      const entry = this.editLog[index]!;
+      if (entry.step !== step) continue;
+      current = this.applyEdit(sim, entry.edit, current);
+    }
+    return current;
+  }
+
   /**
    * Applies one edit to a state. `previousProcess` is the
    * process settings in force before the edit, needed to
@@ -395,6 +581,22 @@ export class SimulationWorkerEngine {
     edit: WorkerEdit,
     previousProcess: SimulationProcessSettings,
   ): SimulationProcessSettings {
+    if (edit.kind === 'unknown') {
+      // Preserved from a project file; not applied.
+      return previousProcess;
+    }
+    if (edit.kind === 'crust') {
+      if (edit.crust.type === 'brush') {
+        applyBrushCrustEdit(sim, edit.crust);
+      } else {
+        applyImageCrustEdit(
+          sim,
+          edit.crust.attribute,
+          this.decodeImageLayer(edit.crust.layer),
+        );
+      }
+      return previousProcess;
+    }
     if (edit.kind === 'frameInterval') {
       // Display-only: no simulation state changes.
       return previousProcess;
@@ -441,8 +643,17 @@ export class SimulationWorkerEngine {
     return { ...settings };
   }
 
-  private edit(edit: WorkerEdit): void {
+  private edit(edit: WorkerEdit, step?: number): void {
     const sim = this.sim!;
+    if (edit.kind === 'crust') {
+      this.crustEdit(edit, step ?? sim.step);
+      return;
+    }
+    if (step !== undefined && step !== sim.step) {
+      throw new RangeError(
+        'Only crust edits can be applied at a past step',
+      );
+    }
     if (edit.kind === 'frameInterval') {
       if (!Number.isInteger(edit.intervalSteps) || edit.intervalSteps < 1) {
         throw new RangeError('Frame interval must be a positive integer');
@@ -461,14 +672,260 @@ export class SimulationWorkerEngine {
       }
     }
     // A new edit supersedes any not-yet-replayed future
-    // entries left over from before a resume.
+    // entries left over from before a resume, and any redo
+    // history.
     this.editLog = this.editLog.filter(
       (existing, index) => index < this.editPointer || existing.step < sim.step,
     );
+    this.redoStack = [];
     const entry: EditLogEntry = { step: sim.step, edit };
     this.editLog.push(entry);
     this.editPointer = this.editLog.length;
     this.post({ type: 'editApplied', requestId: this.requestId, entry });
+  }
+
+  /** Crust-edit groups in the log, as [start, end) ranges. */
+  private crustGroups(): { start: number; end: number; step: number }[] {
+    const groups: { start: number; end: number; step: number }[] = [];
+    let index = 0;
+    while (index < this.editLog.length) {
+      const entry = this.editLog[index]!;
+      if (entry.edit.kind !== 'crust') {
+        index += 1;
+        continue;
+      }
+      const strokeId = entry.edit.strokeId;
+      let end = index + 1;
+      if (strokeId !== undefined) {
+        while (end < this.editLog.length) {
+          const next = this.editLog[end]!;
+          if (
+            next.edit.kind !== 'crust' ||
+            next.edit.strokeId !== strokeId ||
+            next.step !== entry.step
+          ) {
+            break;
+          }
+          end += 1;
+        }
+      }
+      groups.push({ start: index, end, step: entry.step });
+      index = end;
+    }
+    return groups;
+  }
+
+  /** Keeps only the most recent undoMaxGroups hands undoable. */
+  private updateUndoFloor(): void {
+    const groups = this.crustGroups();
+    this.undoFloorIndex =
+      groups.length > EDIT_DEFAULTS.undoMaxGroups
+        ? groups[groups.length - EDIT_DEFAULTS.undoMaxGroups]!.start
+        : 0;
+  }
+
+  private canUndo(): boolean {
+    const last = this.editLog[this.editLog.length - 1];
+    if (last === undefined || last.edit.kind !== 'crust') return false;
+    const groups = this.crustGroups();
+    const group = groups[groups.length - 1]!;
+    return group.start >= this.undoFloorIndex;
+  }
+
+  private postCheckpointInfo(): void {
+    const store = this.checkpoints!;
+    this.post({
+      type: 'checkpointInfo',
+      requestId: this.requestId,
+      retainedCount: store.length,
+      retainedBytes: store.byteLength,
+      intervalSteps: this.checkpointIntervalSteps,
+    });
+  }
+
+  /**
+   * Moves the main state to `targetStep`, recomputing from
+   * the nearest retained checkpoint (or the regenerated
+   * step-0 base when none precedes the target, e.g. undoing
+   * a step-0 paint) and replaying the edit log with arrival
+   * semantics for crust edits. Checkpoints after the target
+   * are discarded; with discardCheckpointAtTarget the
+   * checkpoint at the target is discarded too (it contains
+   * the edit being undone/redone). Returns whether a
+   * checkpoint existed at the target.
+   */
+  private recomputeMainToStep(
+    targetStep: number,
+    discardCheckpointAtTarget: boolean,
+  ): boolean {
+    const sim = this.sim!;
+    const hadCheckpointAtTarget = this.checkpoints!
+      .steps()
+      .includes(targetStep);
+    const checkpoint = this.checkpoints!.atOrBefore(
+      discardCheckpointAtTarget ? targetStep - 1 : targetStep,
+    );
+    let scratch: SimState;
+    let process: SimulationProcessSettings;
+    let startIncludesCrust: boolean;
+    if (checkpoint !== null) {
+      scratch = this.createScratchState(checkpoint);
+      restoreCheckpoint(scratch, checkpoint);
+      process = this.processBeforeStep(checkpoint.step);
+      startIncludesCrust = true;
+    } else {
+      if (this.initParams === null) {
+        throw new RangeError(
+          'No retained checkpoint before the edit and no initial parameters to regenerate from',
+        );
+      }
+      scratch = this.createBaseState(this.initParams);
+      process = { ...this.initialProcess! };
+      startIncludesCrust = false;
+    }
+    this.stepWithEditLog(scratch, targetStep, process, startIncludesCrust);
+    restoreCheckpoint(sim, captureCheckpoint(scratch));
+    this.scratch = null;
+    this.scratchCheckpointStep = -1;
+    this.checkpoints!.truncateAfter(
+      discardCheckpointAtTarget ? targetStep - 1 : targetStep,
+    );
+    this.editPointer = this.editLog.findIndex(
+      (entry) => entry.step >= targetStep,
+    );
+    if (this.editPointer < 0) this.editPointer = this.editLog.length;
+    this.process = this.processBeforeStep(targetStep);
+    this.syncProcessFromConfig();
+    this.status = targetStep >= this.totalSteps ? 'complete' : 'paused';
+    return hadCheckpointAtTarget;
+  }
+
+  /** Recaptures the checkpoint at the current step when one
+   * belongs there, else just reports the retained series. */
+  private recaptureCheckpointIfDue(hadCheckpointAtStep: boolean): void {
+    const step = this.sim!.step;
+    if (
+      hadCheckpointAtStep ||
+      step % this.checkpointIntervalSteps === 0 ||
+      step === this.totalSteps
+    ) {
+      this.captureAndEmitCheckpoint();
+    } else {
+      this.postCheckpointInfo();
+    }
+  }
+
+  private postHistoryReplaced(
+    reason: 'edit' | 'undo' | 'redo',
+  ): void {
+    const sim = this.sim!;
+    const frame = captureFrame(sim);
+    this.post(
+      {
+        type: 'historyReplaced',
+        requestId: this.requestId,
+        reason,
+        metadata: this.metadata(),
+        frame,
+        completedSteps: sim.step,
+        editLog: structuredClone(this.editLog),
+        canUndo: this.canUndo(),
+        canRedo: this.redoStack.length > 0,
+      },
+      frameTransferables(frame),
+    );
+    this.postEventLog(true);
+    this.postProgress();
+  }
+
+  /**
+   * Applies a crust edit at `step` (the displayed step,
+   * possibly before the computation tip): history after the
+   * step is invalidated (checkpoints and, on the main
+   * thread, frames), the edit is applied to the samples of
+   * the state at the step, and the frame/checkpoint at the
+   * step are replaced with the painted state.
+   */
+  private crustEdit(
+    edit: Extract<WorkerEdit, { kind: 'crust' }>,
+    step: number,
+  ): void {
+    const sim = this.sim!;
+    if (!Number.isInteger(step) || step < 0 || step > sim.step) {
+      throw new RangeError(
+        `Cannot edit crust at step ${step} (computed to step ${sim.step})`,
+      );
+    }
+    this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
+    let hadCheckpointAtStep = this.checkpoints!.steps().includes(step);
+    if (step < sim.step) {
+      hadCheckpointAtStep = this.recomputeMainToStep(step, false);
+    }
+    // The new timeline supersedes future edit-log entries
+    // and any redo history.
+    this.editLog = this.editLog.filter((entry) => entry.step <= step);
+    this.redoStack = [];
+    this.process = this.applyEdit(sim, edit, this.process!);
+    this.editLog.push({ step, edit: structuredClone(edit) });
+    this.editPointer = this.editLog.length;
+    this.updateUndoFloor();
+    this.status = step >= this.totalSteps ? 'complete' : 'paused';
+    this.postHistoryReplaced('edit');
+    this.recaptureCheckpointIfDue(hadCheckpointAtStep);
+  }
+
+  /**
+   * Undoes the most recent crust-edit group (one brush
+   * stroke or one image import) by removing it from the log
+   * and recomputing the state at its step. No sample/frame/
+   * checkpoint copies are kept for undo: the group entries
+   * move to the redo stack, so retained memory beyond the
+   * edit log itself does not grow (600 MB budget intact).
+   */
+  private undoEdit(): void {
+    if (!this.canUndo()) {
+      throw new RangeError('取り消せる手描き・取り込み編集がありません');
+    }
+    const groups = this.crustGroups();
+    const group = groups[groups.length - 1]!;
+    const removed = this.editLog.splice(group.start, group.end - group.start);
+    this.redoStack.push(removed);
+    // Cap redo memory: oldest groups drop first.
+    const redoBytes = () =>
+      this.redoStack.reduce(
+        (sum, entries) => sum + JSON.stringify(entries).length,
+        0,
+      );
+    while (
+      this.redoStack.length > EDIT_DEFAULTS.undoMaxGroups ||
+      redoBytes() > EDIT_DEFAULTS.redoMemoryBudgetBytes
+    ) {
+      this.redoStack.shift();
+    }
+    this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
+    const hadCheckpointAtStep = this.recomputeMainToStep(group.step, true);
+    this.postHistoryReplaced('undo');
+    this.recaptureCheckpointIfDue(hadCheckpointAtStep);
+  }
+
+  /** Redoes the most recently undone crust-edit group. */
+  private redoEdit(): void {
+    const group = this.redoStack.pop();
+    if (group === undefined) {
+      throw new RangeError('やり直せる編集がありません');
+    }
+    const step = group[0]!.step;
+    this.editLog.push(...group);
+    this.running = false;
+    this.seekJob = null;
+    this.seekQueue = [];
+    const hadCheckpointAtStep = this.recomputeMainToStep(step, true);
+    this.postHistoryReplaced('redo');
+    this.recaptureCheckpointIfDue(hadCheckpointAtStep);
   }
 
   /**
@@ -498,15 +955,28 @@ export class SimulationWorkerEngine {
     sim: SimState,
     targetStep: number,
     process: SimulationProcessSettings,
+    startIncludesCrust = true,
   ): SimulationProcessSettings {
     let current = process;
+    const startStep = sim.step;
     while (sim.step < targetStep) {
       for (const entry of this.editLog) {
-        if (entry.step === sim.step) {
-          current = this.applyEdit(sim, entry.edit, current);
+        if (entry.step !== sim.step) continue;
+        // A restored checkpoint already includes crust edits
+        // at its step; a regenerated base state does not.
+        if (
+          entry.edit.kind === 'crust' &&
+          sim.step === startStep &&
+          startIncludesCrust
+        ) {
+          continue;
         }
+        current = this.applyEdit(sim, entry.edit, current);
       }
       stepSimulation(sim);
+    }
+    if (targetStep > startStep || !startIncludesCrust) {
+      current = this.applyArrivalEdits(sim, targetStep, current);
     }
     return current;
   }
@@ -923,8 +1393,18 @@ export class SimulationWorkerEngine {
     this.checkpointIntervalSteps = result.suggestedIntervalSteps;
     this.scratch = null;
     this.scratchCheckpointStep = -1;
-    this.editLog = this.editLog.filter((entry) => entry.step < data.step);
+    // Crust edits at the checkpoint step are included in
+    // the checkpoint state and stay in the log for replay
+    // from earlier checkpoints; process edits at the step
+    // were not yet in force and are dropped.
+    this.editLog = this.editLog.filter(
+      (entry) =>
+        entry.step < data.step ||
+        (entry.step === data.step && entry.edit.kind === 'crust'),
+    );
     this.editPointer = this.editLog.length;
+    this.redoStack = [];
+    this.updateUndoFloor();
     this.status = data.step >= this.totalSteps ? 'complete' : 'paused';
     this.syncProcessFromConfig();
     const frame = captureFrame(sim);
@@ -984,31 +1464,17 @@ export class SimulationWorkerEngine {
     this.seekJob = null;
     this.seekQueue = [];
     if (step < sim.step) {
-      const checkpoint = this.checkpoints!.atOrBefore(step);
-      if (checkpoint === null) {
-        throw new RangeError(
-          `No retained checkpoint at or before step ${step}`,
-        );
-      }
-      const scratch = this.createScratchState(checkpoint);
-      restoreCheckpoint(scratch, checkpoint);
-      this.stepWithEditLog(
-        scratch,
-        step,
-        this.processBeforeStep(checkpoint.step),
+      this.recomputeMainToStep(step, false);
+    } else {
+      this.checkpoints!.truncateAfter(step);
+      this.editPointer = this.editLog.findIndex(
+        (entry) => entry.step >= step,
       );
-      // Move the recomputed state into the main state via a
-      // checkpoint round-trip (exact, all cross-step state).
-      restoreCheckpoint(sim, captureCheckpoint(scratch));
-      this.scratch = null;
-      this.scratchCheckpointStep = -1;
+      if (this.editPointer < 0) this.editPointer = this.editLog.length;
+      this.process = this.processBeforeStep(step);
+      this.syncProcessFromConfig();
+      this.status = step >= this.totalSteps ? 'complete' : 'paused';
     }
-    this.checkpoints!.truncateAfter(step);
-    this.editPointer = this.editLog.findIndex((entry) => entry.step >= step);
-    if (this.editPointer < 0) this.editPointer = this.editLog.length;
-    this.process = this.processBeforeStep(step);
-    this.syncProcessFromConfig();
-    this.status = step >= this.totalSteps ? 'complete' : 'paused';
     const frame = captureFrame(sim);
     this.post(
       {
@@ -1018,9 +1484,12 @@ export class SimulationWorkerEngine {
         metadata: this.metadata(),
         frame,
         completedSteps: sim.step,
+        canUndo: this.canUndo(),
+        canRedo: this.redoStack.length > 0,
       },
       frameTransferables(frame),
     );
+    this.postCheckpointInfo();
     this.postEventLog(true);
     this.postProgress();
   }
@@ -1064,7 +1533,34 @@ export class SimulationWorkerEngine {
     this.seekQueue = [];
     this.totalSteps = command.totalSteps;
     this.frameIntervalSteps = command.frameIntervalSteps;
-    this.editLog = command.editLog.map((entry) => ({ ...entry }));
+    if (command.initParams !== undefined) {
+      this.initParams = {
+        seed: command.initParams.seed,
+        subdivision: command.initParams.subdivision,
+        initialConfig: structuredClone(command.initParams.initialConfig),
+        process: { ...command.process },
+        durationMyr: command.totalSteps * sim.config.dtMyr,
+        dtMyr: command.initParams.dtMyr,
+        radiusKm: command.initParams.radiusKm,
+        seaLevelM: command.initParams.seaLevelM,
+        manualCrustLayer: command.initParams.manualCrustLayer
+          ? {
+              elevationM:
+                command.initParams.manualCrustLayer.elevationM?.slice(),
+              crustType:
+                command.initParams.manualCrustLayer.crustType?.slice(),
+            }
+          : undefined,
+      };
+      this.seed = command.initParams.seed;
+      this.subdivision = command.initParams.subdivision;
+    }
+    this.redoStack = [];
+    this.editLog = command.editLog.map((entry) => ({
+      step: entry.step,
+      edit: structuredClone(entry.edit),
+    }));
+    this.updateUndoFloor();
     this.editPointer = this.editLog.findIndex(
       (entry) => entry.step >= command.targetStep,
     );
@@ -1141,14 +1637,35 @@ export class SimulationWorkerEngine {
           this.editLog[this.editPointer]!.step === sim.step
         ) {
           const entry = this.editLog[this.editPointer]!;
+          this.editPointer += 1;
+          // Crust edits at the current step are already part
+          // of the state (applied on arrival / at edit time).
+          if (entry.edit.kind === 'crust') continue;
           const previous = this.process!;
           this.process = this.applyEdit(sim, entry.edit, previous);
           if (entry.edit.kind === 'frameInterval') {
             this.frameIntervalSteps = entry.edit.intervalSteps;
           }
-          this.editPointer += 1;
         }
         stepSimulation(sim);
+        // Arrival at the new step: crust edits recorded at
+        // this step (project load replay) become part of the
+        // state before its frame/checkpoint are captured.
+        {
+          const lastCrust = this.lastCrustIndexAtStep(sim.step);
+          if (lastCrust >= this.editPointer) {
+            while (this.editPointer <= lastCrust) {
+              const entry = this.editLog[this.editPointer]!;
+              this.editPointer += 1;
+              if (entry.step !== sim.step) continue;
+              const previous = this.process!;
+              this.process = this.applyEdit(sim, entry.edit, previous);
+              if (entry.edit.kind === 'frameInterval') {
+                this.frameIntervalSteps = entry.edit.intervalSteps;
+              }
+            }
+          }
+        }
         if (
           sim.step % this.frameIntervalSteps === 0 ||
           sim.step === this.totalSteps

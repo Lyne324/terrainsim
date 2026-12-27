@@ -38,6 +38,7 @@ import {
 import type { InitialGenerationConfig } from '../core/init/types.ts';
 import type {
   EditLogEntry,
+  ManualCrustLayer,
   SimulationProcessSettings,
   WorkerEdit,
 } from '../worker/protocol.ts';
@@ -64,6 +65,18 @@ export interface ProjectRuntime {
   checkpointMemoryBudgetBytes: number;
   /** Applicable edit-log entries, ascending by step. */
   editLog: EditLogEntry[];
+  /** Initial crust mode (spec 4.1): manual layers apply. */
+  crustMode: 'auto' | 'manual';
+  /**
+   * Decoded manual crust layer, present only in manual
+   * mode with a usable layer. Layers vs generation
+   * parameters (stage B policy): in manual mode the layer
+   * is authoritative for initial crust and parameters
+   * supply plates/motion; in auto mode parameters are
+   * authoritative and layers are a preserved snapshot.
+   * Crust edits in the edit log apply on top either way.
+   */
+  manualCrustLayer?: ManualCrustLayer;
   positionMyr: number;
   completedSteps: number;
   view: JsonRecord;
@@ -91,8 +104,11 @@ export interface BuildProjectInput {
   positionMyr: number;
   completedSteps: number;
   view: JsonRecord;
-  /** Large arrays to store in layers (spec 9.2). */
+  /** Large arrays to store in layers (spec 9.2). Merged
+   * over preserved layers so custom layers survive. */
   layers?: Record<string, LayerData>;
+  /** Initial crust mode; defaults to the preserved mode. */
+  crustMode?: 'auto' | 'manual';
   /**
    * Previously loaded project whose unknown fields (and
    * layers, when `layers` is not given) are preserved.
@@ -162,21 +178,37 @@ export function buildProject(input: BuildProjectInput): ProjectFile {
         ...(isRecord(base.initial) && isRecord(base.initial.crust)
           ? base.initial.crust
           : {}),
-        mode: 'auto',
+        mode:
+          input.crustMode ??
+          (isRecord(base.initial) &&
+          isRecord(base.initial.crust) &&
+          base.initial.crust.mode === 'manual'
+            ? 'manual'
+            : 'auto'),
         params: { ...input.initialConfig.initial.crust },
       },
       plates: {
         ...(isRecord(base.initial) && isRecord(base.initial.plates)
           ? base.initial.plates
           : {}),
-        mode: 'auto',
+        mode:
+          isRecord(base.initial) &&
+          isRecord(base.initial.plates) &&
+          base.initial.plates.mode === 'manual'
+            ? 'manual'
+            : 'auto',
         params: { ...input.initialConfig.initial.plates },
       },
       motion: {
         ...(isRecord(base.initial) && isRecord(base.initial.motion)
           ? base.initial.motion
           : {}),
-        mode: 'auto',
+        mode:
+          isRecord(base.initial) &&
+          isRecord(base.initial.motion) &&
+          base.initial.motion.mode === 'manual'
+            ? 'manual'
+            : 'auto',
         params: { ...input.initialConfig.initial.motion },
       },
     },
@@ -203,8 +235,19 @@ export function buildProject(input: BuildProjectInput): ProjectFile {
       positionMyr: input.positionMyr,
       completedSteps: input.completedSteps,
     },
-    editLog: structuredClone(input.editLog),
-    layers: input.layers ?? (isRecord(base.layers) ? base.layers : {}),
+    editLog: input.editLog.map((entry) => ({
+      step: entry.step,
+      // Unknown edits unwrap to their preserved raw form so
+      // a load -> save round trip is verbatim.
+      edit:
+        entry.edit.kind === 'unknown'
+          ? structuredClone(entry.edit.raw)
+          : structuredClone(entry.edit),
+    })),
+    layers: {
+      ...(isRecord(base.layers) ? base.layers : {}),
+      ...(input.layers ?? {}),
+    },
     view: { ...(isRecord(base.view) ? base.view : {}), ...input.view },
   };
   const result = validateProject(project);
@@ -259,11 +302,62 @@ function editFromRecord(record: JsonRecord): WorkerEdit | null {
       omega: [x!, y!, z!],
     };
   }
-  return null;
+  if (record.kind === 'crust' && isRecord(record.crust)) {
+    const crust = record.crust;
+    const strokeId =
+      typeof record.strokeId === 'string' ? record.strokeId : undefined;
+    if (
+      crust.type === 'brush' &&
+      (crust.attribute === 'elevation' || crust.attribute === 'crustType') &&
+      Array.isArray(crust.center)
+    ) {
+      const [x, y, z] = crust.center as number[];
+      return {
+        kind: 'crust',
+        strokeId,
+        crust: {
+          type: 'brush',
+          attribute: crust.attribute,
+          center: [x!, y!, z!],
+          radiusKm: crust.radiusKm as number,
+          strength: crust.strength as number,
+          elevationM: crust.elevationM as number | undefined,
+          crustType: crust.crustType as number | undefined,
+        },
+      };
+    }
+    if (
+      crust.type === 'image' &&
+      (crust.attribute === 'elevation' ||
+        crust.attribute === 'landSeaMask') &&
+      isRecord(crust.layer)
+    ) {
+      return {
+        kind: 'crust',
+        strokeId,
+        crust: {
+          type: 'image',
+          attribute: crust.attribute,
+          layer: {
+            type: crust.layer.type as 'int16' | 'uint8',
+            length: crust.layer.length as number,
+            encoding: 'deflate+base64',
+            data: crust.layer.data as string,
+          },
+        },
+      };
+    }
+  }
+  // Unknown kinds are preserved verbatim (no-op on replay)
+  // so load -> save does not lose them.
+  return { kind: 'unknown', raw: structuredClone(record) };
 }
 
 /** Extracts runtime settings from a validated project. */
-export function projectToRuntime(project: ProjectFile): ProjectRuntime {
+export function projectToRuntime(
+  project: ProjectFile,
+  warnings: ValidationIssue[] = [],
+): ProjectRuntime {
   const record = project as unknown as JsonRecord;
   const planet = record.planet as JsonRecord;
   const thickness = planet.crustThicknessKm as JsonRecord;
@@ -276,6 +370,53 @@ export function projectToRuntime(project: ProjectFile): ProjectRuntime {
   for (const entry of project.editLog) {
     const edit = editFromRecord(entry.edit);
     if (edit !== null) editLog.push({ step: entry.step, edit });
+  }
+  const crustMode =
+    isRecord(initial.crust) && initial.crust.mode === 'manual'
+      ? 'manual'
+      : 'auto';
+  let manualCrustLayer: ManualCrustLayer | undefined;
+  if (crustMode === 'manual') {
+    const cellCount = 10 * 4 ** project.grid.subdivision + 2;
+    const layers = isRecord(record.layers) ? record.layers : {};
+    const elevationLayer = layers.initialElevationM;
+    const crustTypeLayer = layers.initialCrustType;
+    try {
+      if (
+        isRecord(elevationLayer) &&
+        elevationLayer.type === 'int16' &&
+        elevationLayer.length === cellCount
+      ) {
+        manualCrustLayer = {
+          elevationM: decodeLayer(
+            elevationLayer as unknown as LayerData,
+          ) as Int16Array,
+        };
+      } else if (
+        isRecord(crustTypeLayer) &&
+        crustTypeLayer.type === 'uint8' &&
+        crustTypeLayer.length === cellCount
+      ) {
+        manualCrustLayer = {
+          crustType: decodeLayer(
+            crustTypeLayer as unknown as LayerData,
+          ) as Uint8Array,
+        };
+      }
+    } catch (caught) {
+      warnings.push({
+        path: '$.layers',
+        message: `手動地殻レイヤーを読めません: ${caught instanceof Error ? caught.message : String(caught)}`,
+      });
+      manualCrustLayer = undefined;
+    }
+    if (manualCrustLayer === undefined) {
+      warnings.push({
+        path: '$.initial.crust.mode',
+        message:
+          'Manual crust mode but no usable initialElevationM/initialCrustType layer for this grid; auto parameters are used and the layers are preserved',
+      });
+    }
   }
   return {
     name:
@@ -316,6 +457,8 @@ export function projectToRuntime(project: ProjectFile): ProjectRuntime {
     frameMemoryBudgetBytes: playback.frameMemoryBudgetBytes as number,
     checkpointMemoryBudgetBytes: playback.checkpointMemoryBudgetBytes as number,
     editLog,
+    crustMode,
+    manualCrustLayer,
     positionMyr: playback.positionMyr as number,
     completedSteps: playback.completedSteps as number,
     view: isRecord(record.view) ? record.view : {},
@@ -351,10 +494,12 @@ export function parseProjectValue(input: unknown): ParsedProject {
         .join('\n'),
     );
   }
+  const warnings = [...result.warnings];
+  const runtime = projectToRuntime(result.project, warnings);
   return {
     project: result.project,
-    warnings: result.warnings,
-    runtime: projectToRuntime(result.project),
+    warnings,
+    runtime,
   };
 }
 

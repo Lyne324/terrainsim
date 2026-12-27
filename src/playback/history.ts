@@ -21,6 +21,7 @@
 import type { InitialGenerationConfig } from '../core/init/types.ts';
 import type {
   EditLogEntry,
+  ManualCrustLayer,
   SimEventRecord,
   SimulationProcessSettings,
 } from '../worker/protocol.ts';
@@ -52,6 +53,12 @@ export interface HistorySnapshot {
   plateCapacity: number;
   frameBudgetBytes: number;
   checkpointBudgetBytes: number;
+  /** Planet radius / fixed sea level (project planet). */
+  radiusKm?: number;
+  seaLevelM?: number;
+  /** Initial crust mode and manual layer (M7 stage B). */
+  crustMode?: 'auto' | 'manual';
+  manualCrustLayer?: ManualCrustLayer;
   /** Step computation had reached when snapshotted. */
   completedSteps: number;
   positionMyr: number;
@@ -72,6 +79,12 @@ export function cloneHistorySnapshot(
     process: { ...snapshot.process },
     editLog: structuredClone(snapshot.editLog),
     events: structuredClone(snapshot.events),
+    manualCrustLayer: snapshot.manualCrustLayer
+      ? {
+          elevationM: snapshot.manualCrustLayer.elevationM?.slice(),
+          crustType: snapshot.manualCrustLayer.crustType?.slice(),
+        }
+      : undefined,
     // Frames and checkpoint buffers are treated as immutable
     // once emitted; sharing them between snapshots is safe
     // because neither the worker nor the UI mutates them.

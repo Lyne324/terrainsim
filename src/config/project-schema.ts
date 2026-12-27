@@ -200,7 +200,7 @@ export const PROJECT_JSON_SCHEMA = {
             additionalProperties: true,
             required: ['kind'],
             properties: {
-              kind: { enum: ['process', 'frameInterval', 'plateOmega'] },
+              kind: { enum: ['process', 'frameInterval', 'plateOmega', 'crust'] },
               settings: processSettings,
               intervalSteps: integerIn(1, 1024),
               plateId: { type: 'integer', minimum: 0 },
@@ -209,6 +209,39 @@ export const PROJECT_JSON_SCHEMA = {
                 items: { type: 'number' },
                 minItems: 3,
                 maxItems: 3,
+              },
+              strokeId: { type: 'string' },
+              crust: {
+                type: 'object',
+                additionalProperties: true,
+                required: ['type', 'attribute'],
+                properties: {
+                  type: { enum: ['brush', 'image'] },
+                  attribute: {
+                    enum: ['elevation', 'crustType', 'landSeaMask'],
+                  },
+                  center: {
+                    type: 'array',
+                    items: { type: 'number' },
+                    minItems: 3,
+                    maxItems: 3,
+                  },
+                  radiusKm: numberIn(10, 3000),
+                  strength: numberIn(0, 1),
+                  elevationM: numberIn(-11000, 9000),
+                  crustType: { enum: [0, 1] },
+                  layer: {
+                    type: 'object',
+                    additionalProperties: true,
+                    required: ['type', 'length', 'encoding', 'data'],
+                    properties: {
+                      type: { enum: ['int16', 'uint8'] },
+                      length: { type: 'integer', minimum: 0 },
+                      encoding: { const: 'deflate+base64' },
+                      data: { type: 'string', contentEncoding: 'base64' },
+                    },
+                  },
+                },
               },
             },
           },

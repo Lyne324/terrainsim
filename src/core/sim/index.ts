@@ -148,6 +148,17 @@ export {
   type CheckpointData,
 } from './checkpoint.ts';
 export {
+  applyBrushCrustEdit,
+  applyImageCrustEdit,
+  deriveCrustFromElevation,
+  refreshFieldsAfterCrustEdit,
+  sampleBaseElevationM,
+  type BrushCrustEdit,
+  type CrustEditPayload,
+  type DerivedCrust,
+  type ImageCrustEdit,
+} from './edit.ts';
+export {
   heightAboveSeaLevel,
   isLand,
   landAreaFraction,

@@ -206,11 +206,15 @@ describe('project file round trip', () => {
     expect(parsed.runtime.initialConfig.initial.plates.plateCountMax).toBe(15);
     expect(parsed.runtime.initialProcess.motionAlpha).toBe(1);
     expect(parsed.runtime.initialProcess.volcanoEnabled).toBe(true);
-    // Unknown edit kind preserved in the file, not applied;
-    // malformed entries dropped.
+    // Unknown edit kind preserved in the file and carried
+    // through the runtime as a no-op (stage B: load -> save
+    // must not lose it); malformed entries dropped.
     expect(parsed.project.editLog).toHaveLength(2);
-    expect(parsed.runtime.editLog).toHaveLength(1);
-    expect(parsed.runtime.editLog[0]?.edit.kind).toBe('frameInterval');
+    expect(parsed.runtime.editLog).toHaveLength(2);
+    expect(parsed.runtime.editLog.map((entry) => entry.edit.kind)).toEqual([
+      'frameInterval',
+      'unknown',
+    ]);
     // Input object untouched.
     expect(input).toEqual(snapshot);
   });

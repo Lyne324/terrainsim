@@ -6,4 +6,5 @@ export * from './download.ts';
 export * from './export.ts';
 export * from './history.ts';
 export * from './historyFile.ts';
+export * from './importImage.ts';
 export * from './project.ts';

@@ -6,6 +6,7 @@ import {
   DirectionalLight,
   Group,
   LineBasicMaterial,
+  LineLoop,
   LineSegments,
   Mesh,
   MeshLambertMaterial,
@@ -42,11 +43,15 @@ export interface ElevationLegendEntry {
   color: string;
 }
 
+export type PaintPhase = 'hover' | 'start' | 'move' | 'end';
+
 export interface GlobeOptions {
   radiusKm: number;
   exaggeration: number;
   onFps?: (fps: number) => void;
   onSelectCell?: (cell: number) => void;
+  /** Brush point on the sphere (unit vector, z north). */
+  onPaintPoint?: (center: [number, number, number], phase: PaintPhase) => void;
 }
 
 export interface Globe {
@@ -59,6 +64,8 @@ export interface Globe {
   setExaggeration(exaggeration: number): void;
   /** Moves the camera to face a lat/lon (event markers). */
   focusOn(latitudeDeg: number, longitudeDeg: number): void;
+  /** Hand-drawing mode: drag paints instead of rotating. */
+  setPaintMode(enabled: boolean, brushRadiusKm: number): void;
   dispose(): void;
 }
 
@@ -432,6 +439,58 @@ export function createGlobe(
   const arrowLines = new LineSegments(arrowGeometry, arrowMaterial);
   arrowLines.frustumCulled = false;
   overlayGroup.add(arrowLines);
+  // Brush preview circle (spec 8.4): a small circle of the
+  // geodesic brush radius on the sphere, preallocated.
+  const brushCirclePoints = 65;
+  const brushPositions = new Float32Array(brushCirclePoints * 3);
+  const brushGeometry = new BufferGeometry();
+  const brushPositionAttribute = new BufferAttribute(brushPositions, 3);
+  brushGeometry.setAttribute('position', brushPositionAttribute);
+  const brushMaterial = new LineBasicMaterial({ color: '#ffffff' });
+  const brushCircle = new LineLoop(brushGeometry, brushMaterial);
+  brushCircle.frustumCulled = false;
+  brushCircle.visible = false;
+  overlayGroup.add(brushCircle);
+  let paintMode = false;
+  let brushRadiusKm = 300;
+  let painting = false;
+  const updateBrushCircle = (
+    center: [number, number, number] | null,
+  ): void => {
+    if (center === null || !paintMode) {
+      brushCircle.visible = false;
+      return;
+    }
+    const [cx, cy, cz] = center;
+    // Orthonormal basis around the centre.
+    const helper: [number, number, number] =
+      Math.abs(cz) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    let ux = cy * helper[2] - cz * helper[1];
+    let uy = cz * helper[0] - cx * helper[2];
+    let uz = cx * helper[1] - cy * helper[0];
+    const uLength = Math.hypot(ux, uy, uz) || 1;
+    ux /= uLength; uy /= uLength; uz /= uLength;
+    const vx = cy * uz - cz * uy;
+    const vy = cz * ux - cx * uz;
+    const vz = cx * uy - cy * ux;
+    const angular = brushRadiusKm / options.radiusKm;
+    const cosA = Math.cos(angular);
+    const sinA = Math.sin(angular);
+    const lift = 1.02;
+    for (let index = 0; index < brushCirclePoints; index += 1) {
+      const theta = (index / (brushCirclePoints - 1)) * Math.PI * 2;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const x = (cx * cosA + (ux * cosT + vx * sinT) * sinA) * lift;
+      const y = (cy * cosA + (uy * cosT + vy * sinT) * sinA) * lift;
+      const z = (cz * cosA + (uz * cosT + vz * sinT) * sinA) * lift;
+      brushPositions[index * 3] = x;
+      brushPositions[index * 3 + 1] = z;
+      brushPositions[index * 3 + 2] = -y;
+    }
+    brushPositionAttribute.needsUpdate = true;
+    brushCircle.visible = true;
+  };
   const arrowCentroids = new Float64Array(
     SIMULATION_PROCESS_DEFAULTS.plateCapacity * 3,
   );
@@ -748,17 +807,9 @@ export function createGlobe(
     selectionMarker.visible = true;
   };
 
-  const pointerDown = (event: PointerEvent): void => {
-    pointerStartX = event.clientX;
-    pointerStartY = event.clientY;
-  };
-  const pointerUp = (event: PointerEvent): void => {
-    if (
-      Math.hypot(event.clientX - pointerStartX, event.clientY - pointerStartY) >
-      4
-    ) {
-      return;
-    }
+  const pickPoint = (
+    event: PointerEvent,
+  ): [number, number, number] | null => {
     const bounds = renderer.domElement.getBoundingClientRect();
     pointer.set(
       ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
@@ -766,12 +817,55 @@ export function createGlobe(
     );
     raycaster.setFromCamera(pointer, camera);
     const intersection = raycaster.intersectObject(mesh, false)[0];
-    if (intersection === undefined) return;
+    if (intersection === undefined) return null;
     const point = intersection.point;
-    const cell = findNearestCell(grid, point.x, -point.z, point.y);
+    const length = Math.hypot(point.x, point.y, point.z) || 1;
+    // Three.js (x, y-up, z) -> grid (x, -z, y), z north.
+    return [point.x / length, -point.z / length, point.y / length];
+  };
+  const pointerDown = (event: PointerEvent): void => {
+    pointerStartX = event.clientX;
+    pointerStartY = event.clientY;
+    if (paintMode) {
+      const center = pickPoint(event);
+      if (center !== null) {
+        painting = true;
+        renderer.domElement.setPointerCapture(event.pointerId);
+        updateBrushCircle(center);
+        options.onPaintPoint?.(center, 'start');
+      }
+    }
+  };
+  const pointerMove = (event: PointerEvent): void => {
+    if (!paintMode) return;
+    const center = pickPoint(event);
+    updateBrushCircle(center);
+    if (center !== null) {
+      options.onPaintPoint?.(center, painting ? 'move' : 'hover');
+    }
+  };
+  const pointerUp = (event: PointerEvent): void => {
+    if (paintMode) {
+      if (painting) {
+        painting = false;
+        const center = pickPoint(event);
+        if (center !== null) options.onPaintPoint?.(center, 'end');
+      }
+      return;
+    }
+    if (
+      Math.hypot(event.clientX - pointerStartX, event.clientY - pointerStartY) >
+      4
+    ) {
+      return;
+    }
+    const center = pickPoint(event);
+    if (center === null) return;
+    const cell = findNearestCell(grid, center[0], center[1], center[2]);
     options.onSelectCell?.(cell);
   };
   renderer.domElement.addEventListener('pointerdown', pointerDown);
+  renderer.domElement.addEventListener('pointermove', pointerMove);
   renderer.domElement.addEventListener('pointerup', pointerUp);
 
   updateGeometry();
@@ -846,6 +940,15 @@ export function createGlobe(
       camera.lookAt(0, 0, 0);
       controls.update();
     },
+    setPaintMode(enabled, nextBrushRadiusKm): void {
+      paintMode = enabled;
+      brushRadiusKm = nextBrushRadiusKm;
+      controls.enabled = !enabled;
+      if (!enabled) {
+        painting = false;
+        brushCircle.visible = false;
+      }
+    },
     setExaggeration(nextExaggeration): void {
       assertExaggeration(nextExaggeration);
       exaggeration = nextExaggeration;
@@ -856,6 +959,7 @@ export function createGlobe(
     dispose(): void {
       renderer.setAnimationLoop(null);
       renderer.domElement.removeEventListener('pointerdown', pointerDown);
+      renderer.domElement.removeEventListener('pointermove', pointerMove);
       renderer.domElement.removeEventListener('pointerup', pointerUp);
       resizeObserver.disconnect();
       controls.dispose();
@@ -873,6 +977,8 @@ export function createGlobe(
       }
       arrowGeometry.dispose();
       arrowMaterial.dispose();
+      brushGeometry.dispose();
+      brushMaterial.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     },
