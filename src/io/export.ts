@@ -410,10 +410,10 @@ export interface HeightmapOptions extends RasterOptions {
   elevationMinM?: number;
   elevationMaxM?: number;
   /**
-   * 'elevation' (default): the smoothed surface elevation,
+   * 'elevation' (default): the surface elevation,
    * unchanged from M7 stage A. 'base' (M7-C1 trial): the
-   * base elevation e_base before transition smoothing,
-   * trench deepening and volcanic/sediment composition,
+   * base elevation e_base before trench deepening and
+   * volcanic/sediment composition,
    * exported as a separate re-import kind distinguished by
    * filename and metadata. Re-importing it re-derives crust
    * from e_base and re-applies smoothing once, instead of
@@ -514,8 +514,8 @@ export async function exportHeightmapPng16(
           : 'tectosim-heightmap-png16',
       ),
       elevationSource: reimport
-        ? 'base elevation e_base before transition smoothing, trench deepening and volcanic/sediment composition (re-import trial, M7-C1)'
-        : 'smoothed surface elevation',
+        ? 'base elevation e_base before trench deepening and volcanic/sediment composition (re-import trial, M7-C1)'
+        : 'surface elevation',
       width: options.width,
       height: options.height,
       projection: 'equirectangular',

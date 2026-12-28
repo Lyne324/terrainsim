@@ -410,7 +410,6 @@ export interface SimWorkBuffers {
   bfsDistance: Int32Array;
   bfsGeneration: number;
   elevationBase: Float32Array;
-  elevationSmooth: Float32Array;
   componentId: Int32Array;
   componentSizes: Int32Array;
   componentPlates: Int32Array;
@@ -1209,7 +1208,6 @@ export function createSimState(
       bfsDistance: new Int32Array(cellCount),
       bfsGeneration: 0,
       elevationBase: new Float32Array(cellCount),
-      elevationSmooth: new Float32Array(cellCount),
       componentId: new Int32Array(cellCount),
       componentSizes: new Int32Array(cellCount),
       componentPlates: new Int32Array(cellCount),

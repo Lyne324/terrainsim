@@ -31,6 +31,12 @@
 // integrity-0 hashes and seed 2 are unchanged, as expected
 // for a change inside the continent-integrity step.
 
+// Hashes updated 2026-12-28 for the removal of elevation
+// transition smoothing (smooth0): the elevation field itself
+// is hashed and changes at every crust-transition cell, and
+// the erosion/deposition trajectory follows, so all hashes
+// in this file changed.
+
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
 import {
@@ -115,12 +121,12 @@ function configWithIntegrity(
 }
 
 const EXPECTED_HASHES: Record<string, string> = {
-  '1:0': 'fdf3fcb71229392e',
-  '2:0': '5b2129e415233374',
-  '3:0': '7cacea79582aecca',
-  '1:default': 'cab8cfa290e9a31d',
-  '2:default': 'e7a76e0006591aad',
-  '3:default': 'fba751623a92ece6',
+  '1:0': 'bfc5fdc26ee8a6c5',
+  '2:0': 'a0817f0ac09e8af8',
+  '3:0': '46617f819f54be1a',
+  '1:default': '0dd5cad7b2e2b650',
+  '2:default': '054e8046698e9435',
+  '3:default': '2138cd29b4ab1e6b',
 };
 
 describe('sim golden hashes (M4 volcano + erosion on)', () => {
@@ -175,6 +181,6 @@ describe('sim golden hash (M5 stage (7) new defaults)', () => {
     for (let step = 0; step < 50; step += 1) {
       stepSimulation(state);
     }
-    expect(hashState(state)).toBe('35ca3997cf4a4521');
+    expect(hashState(state)).toBe('a36a5be0e8230479');
   }, 60_000);
 });

@@ -133,12 +133,16 @@ export function diffuseContinentalCrust(state: SimState): void {
   }
 }
 
-// (j) Elevation from e_base (6.5) with trench deepening and one
-// smoothing pass over crust-transition cells, composed as
-// e_base + 1000 * volcanic + sedimentElevationMPerKm * sediment
+// (j) Elevation from e_base (6.5) with trench deepening, composed
+// as e_base + 1000 * volcanic + sedimentElevationMPerKm * sediment
 // (spec 6.8; 300 m/km since the M4 final fix, from
 // SEDIMENT_ELEVATION_M_PER_KM in defaults, the same constant the
-// deposition accommodation capacity derives from).
+// deposition accommodation capacity derives from). No transition
+// smoothing: the M3-era pass that averaged crust-transition cells
+// with their neighbours erased the continental shelf (-500..0 m)
+// that initial generation builds, which pinned keepLandFraction
+// sea level at the -500 m clamp from step 1 (diag-shelf,
+// 2026-12-28). Spec 6.8 has no smoothing term.
 export function computeElevation(state: SimState): void {
   const { grid, fields, work, config } = state;
   computeBaseElevation(
@@ -182,29 +186,5 @@ export function computeElevation(state: SimState): void {
         (1 - boundaryDistanceKm[cell]! / config.trenchWidthKm);
     }
     elevation[cell] = composed;
-  }
-  const elevationSmooth = work.elevationSmooth;
-  elevationSmooth.set(elevation);
-  const neighborOffsets = grid.neighborOffsets;
-  const neighborIndices = grid.neighborIndices;
-  for (let cell = 0; cell < grid.cellCount; cell += 1) {
-    const start = neighborOffsets[cell]!;
-    const end = neighborOffsets[cell + 1]!;
-    const cellCrust = crustType[cell]!;
-    let transition = false;
-    for (let edge = start; edge < end; edge += 1) {
-      if (crustType[neighborIndices[edge]!] !== cellCrust) {
-        transition = true;
-        break;
-      }
-    }
-    if (!transition) {
-      continue;
-    }
-    let sum = elevationSmooth[cell]!;
-    for (let edge = start; edge < end; edge += 1) {
-      sum += elevationSmooth[neighborIndices[edge]!]!;
-    }
-    elevation[cell] = sum / (1 + (end - start));
   }
 }

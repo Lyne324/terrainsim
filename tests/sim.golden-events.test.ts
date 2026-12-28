@@ -1,15 +1,23 @@
 // Golden hash over an interval in which plate ownership
 // actually changes (M6 ownership-coordinate fix): n=5,
-// seed 5, 260 steps at all defaults contains collision
+// seed 28, 260 steps at all defaults contains collision
 // locks, a small-plate merge and a continental rift
 // (asserted below from the event log), so the hash pins the
 // local = Q[new]^-1 * world conversion on all three paths.
 // The scenario moved from seed 3 to seed 5 on 2026-12-28:
 // the initial plate-boundary collapse fix changed seed 3's
 // initial shapes and its 260 steps no longer contain a
-// continental rift (lock 3, merge 1, rift 0); seed 5 is the
+// continental rift (lock 3, merge 1, rift 0); seed 5 was the
 // only seed in 1-10 containing all three kinds (lock 6,
 // merge 1, rift 1).
+// The scenario moved again from seed 5 to seed 28 on
+// 2026-12-28 when the elevation transition smoothing was
+// removed (smooth0): seed 5's 260 steps then contain no
+// continental rift (lock 4, merge 1, rift 0), and no seed in
+// 1-20 contains all three kinds; seed 28 is the first seed
+// in a 1-100 scan that does (lock 4, merge 1, rift 1). The
+// hash changes because the elevation field is hashed and
+// changes at every crust-transition cell.
 // Hash updated 2026-12-26 when the collision-lock minimum
 // contact length default became 1000 km (was 0): the
 // interval still contains all three event kinds, and the
@@ -99,14 +107,14 @@ function eventCount(state: SimState, type: number): number {
 }
 
 describe('sim golden hash (merge/split interval, all defaults)', () => {
-  it('n=5 seed=5 260 steps with lock, small merge and rift', () => {
+  it('n=5 seed=28 260 steps with lock, small merge and rift', () => {
     const grid = createSphereGrid(5);
     const initial = generateInitialState(
       grid,
       DEFAULT_INITIAL_GENERATION_CONFIG,
-      5,
+      28,
     );
-    const state = createSimState(initial, grid, {}, 5);
+    const state = createSimState(initial, grid, {}, 28);
     for (let step = 0; step < 260; step += 1) {
       stepSimulation(state);
     }
@@ -117,6 +125,6 @@ describe('sim golden hash (merge/split interval, all defaults)', () => {
     expect(
       eventCount(state, EVENT_CONTINENTAL_RIFT),
     ).toBeGreaterThanOrEqual(1);
-    expect(hashState(state)).toBe('fac843df3e636348');
+    expect(hashState(state)).toBe('007f86e377a8dc8f');
   }, 180_000);
 });

@@ -1120,8 +1120,7 @@ describe('image import (spec 9.5)', () => {
       );
       const values = new Int16Array(grid.cellCount);
       for (let cell = 0; cell < grid.cellCount; cell += 1) {
-        // Smooth and everywhere continental, so no crust
-        // transition smoothing is involved (spec 9.7e).
+        // Smooth and everywhere continental (spec 9.7e).
         values[cell] = Math.round(
           1500 +
             800 * Math.sin(grid.lat[cell]! * 2) * Math.cos(grid.lon[cell]!),

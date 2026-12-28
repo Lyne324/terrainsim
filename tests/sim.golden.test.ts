@@ -22,6 +22,12 @@
 // integrity-0 hashes and seed 2 are unchanged, as expected
 // for a change inside the continent-integrity step.
 
+// Hashes updated 2026-12-28 for the removal of elevation
+// transition smoothing (smooth0): the elevation field itself
+// is hashed and changes at every crust-transition cell, and
+// the erosion/deposition trajectory follows, so all hashes
+// in this file changed.
+
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
 import {
@@ -106,12 +112,12 @@ function configWithIntegrity(
 }
 
 const EXPECTED_HASHES: Record<string, string> = {
-  '1:0': 'aff5d67206fded35',
-  '2:0': 'ab2c0e6974abaf03',
-  '3:0': '116767f66d492bea',
-  '1:default': '5d3e635c4668fcfd',
-  '2:default': 'ec28a0399d3e2913',
-  '3:default': '52c725b0f0a486fa',
+  '1:0': '15af2315554622ad',
+  '2:0': '0142c5f1b9d95565',
+  '3:0': 'a487be2c6239230e',
+  '1:default': '27032b3b4a72ff8f',
+  '2:default': 'b6b68fdf8577fadc',
+  '3:default': '10b178c675c59a66',
 };
 
 describe('sim golden hashes (pre-refactor behaviour)', () => {
