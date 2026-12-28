@@ -14,6 +14,13 @@
 // crustType, thickness, age, volcanic, sediment, boundaryType)
 // and, in alive-list order, each alive sample's local position,
 // plate, crustType, thickness and age.
+//
+// Hashes updated 2026-12-28 for the initial plate-boundary
+// collapse fix (landmass-move fill guard + rebalance safety
+// valve): only the default-integrity seed 1 and 3 hashes
+// changed, because their initial plate shapes changed. The
+// integrity-0 hashes and seed 2 are unchanged, as expected
+// for a change inside the continent-integrity step.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -102,9 +109,9 @@ const EXPECTED_HASHES: Record<string, string> = {
   '1:0': 'aff5d67206fded35',
   '2:0': 'ab2c0e6974abaf03',
   '3:0': '116767f66d492bea',
-  '1:default': 'a32e817a88d8a111',
+  '1:default': '5d3e635c4668fcfd',
   '2:default': 'ec28a0399d3e2913',
-  '3:default': '11574a32c8ced3af',
+  '3:default': '52c725b0f0a486fa',
 };
 
 describe('sim golden hashes (pre-refactor behaviour)', () => {

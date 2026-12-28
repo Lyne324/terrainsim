@@ -23,6 +23,13 @@
 // crustType, thickness, age, volcanic, sediment, boundaryType)
 // and, in alive-list order, each alive sample's local position,
 // plate, crustType, thickness and age.
+//
+// Hashes updated 2026-12-28 for the initial plate-boundary
+// collapse fix (landmass-move fill guard + rebalance safety
+// valve): only the default-integrity seed 1 and 3 hashes
+// changed, because their initial plate shapes changed. The
+// integrity-0 hashes and seed 2 are unchanged, as expected
+// for a change inside the continent-integrity step.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -111,9 +118,9 @@ const EXPECTED_HASHES: Record<string, string> = {
   '1:0': 'fdf3fcb71229392e',
   '2:0': '5b2129e415233374',
   '3:0': '7cacea79582aecca',
-  '1:default': '0ff1810242b86457',
+  '1:default': 'cab8cfa290e9a31d',
   '2:default': 'e7a76e0006591aad',
-  '3:default': 'de47cba08c424041',
+  '3:default': 'fba751623a92ece6',
 };
 
 describe('sim golden hashes (M4 volcano + erosion on)', () => {
@@ -168,6 +175,6 @@ describe('sim golden hash (M5 stage (7) new defaults)', () => {
     for (let step = 0; step < 50; step += 1) {
       stepSimulation(state);
     }
-    expect(hashState(state)).toBe('0a44e84c2317f453');
+    expect(hashState(state)).toBe('35ca3997cf4a4521');
   }, 60_000);
 });

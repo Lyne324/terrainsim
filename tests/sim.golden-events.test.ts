@@ -1,9 +1,15 @@
 // Golden hash over an interval in which plate ownership
 // actually changes (M6 ownership-coordinate fix): n=5,
-// seed 3, 260 steps at all defaults contains a collision
-// lock, small-plate merges and a continental rift (asserted
-// below from the event log), so the hash pins the
+// seed 5, 260 steps at all defaults contains collision
+// locks, a small-plate merge and a continental rift
+// (asserted below from the event log), so the hash pins the
 // local = Q[new]^-1 * world conversion on all three paths.
+// The scenario moved from seed 3 to seed 5 on 2026-12-28:
+// the initial plate-boundary collapse fix changed seed 3's
+// initial shapes and its 260 steps no longer contain a
+// continental rift (lock 3, merge 1, rift 0); seed 5 is the
+// only seed in 1-10 containing all three kinds (lock 6,
+// merge 1, rift 1).
 // Hash updated 2026-12-26 when the collision-lock minimum
 // contact length default became 1000 km (was 0): the
 // interval still contains all three event kinds, and the
@@ -93,14 +99,14 @@ function eventCount(state: SimState, type: number): number {
 }
 
 describe('sim golden hash (merge/split interval, all defaults)', () => {
-  it('n=5 seed=3 260 steps with lock, small merge and rift', () => {
+  it('n=5 seed=5 260 steps with lock, small merge and rift', () => {
     const grid = createSphereGrid(5);
     const initial = generateInitialState(
       grid,
       DEFAULT_INITIAL_GENERATION_CONFIG,
-      3,
+      5,
     );
-    const state = createSimState(initial, grid, {}, 3);
+    const state = createSimState(initial, grid, {}, 5);
     for (let step = 0; step < 260; step += 1) {
       stepSimulation(state);
     }
@@ -111,6 +117,6 @@ describe('sim golden hash (merge/split interval, all defaults)', () => {
     expect(
       eventCount(state, EVENT_CONTINENTAL_RIFT),
     ).toBeGreaterThanOrEqual(1);
-    expect(hashState(state)).toBe('48d601a11589a257');
+    expect(hashState(state)).toBe('fac843df3e636348');
   }, 180_000);
 });

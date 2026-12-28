@@ -731,6 +731,23 @@ export const INITIAL_GENERATION_DEFAULTS = {
     continentIntegrityAreaMinimumRatio: 0.7,
     continentIntegrityAreaCorrectionTargetRatio: 1,
     continentIntegrityAreaCorrectionPasses: 64,
+    // Safety valve for the oceanic rebalance (initial-boundary
+    // collapse diagnosis, 2026-12-27): a cell may move only
+    // when at least this many of its neighbours already belong
+    // to the receiver (was 2; with 2, roughening the boundary
+    // created more movable cells and the loop fed on itself,
+    // collapsing some seeds to a checkerboard), and the
+    // rebalance stops after moving this fraction of all cells
+    // even if a plate is still outside the band. The
+    // landmass-move fill guard keeps fills inside the band
+    // before rebalancing, so the cap is a backstop against
+    // unknown seeds, not the mechanism that fixes the areas.
+    // The cap is 10% of all cells: a 2% cap measurably hurt
+    // plate areas (n=6/7 seed 14 area deviation 0.33/0.38,
+    // back within +/-30% at 10%), while the collapse it
+    // guards against moved ~29x all cells on seed 17.
+    continentIntegrityAreaCorrectionMinReceiverNeighbors: 3,
+    continentIntegrityAreaCorrectionMaxMovedFraction: 0.1,
     minimumAcceptedAreaRatio: 0.8,
     areaCorrectionTargetRatio: 0.9,
     maximumAreaCorrectionPasses: 8,
