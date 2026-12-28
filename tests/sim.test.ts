@@ -480,7 +480,7 @@ describe('M3 simple scenarios (n=5)', () => {
       ),
     ).toBe(true);
     // Trench deepening on the oceanic side (6.5): below the e_base
-    // floor of about -5.43 km, even after transition smoothing.
+    // floor of about -5.43 km.
     let minimumElevation = Infinity;
     for (let cell = 0; cell < grid.cellCount; cell += 1) {
       minimumElevation = Math.min(

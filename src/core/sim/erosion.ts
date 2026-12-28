@@ -339,7 +339,7 @@ export function buildErosionFlowTree(state: SimState): void {
  *
  * Consolidation (M4 final fix): after erosion and deposition,
  * sediment on cells above sea level (judged by the exact final
- * elevation composition, trench and transition smoothing
+ * elevation composition and trench deepening
  * included) is converted to crust thickness every step.
  * Continental cells add it to thickness up to maxThicknessKm
  * (any excess over the cap stays as sediment). Oceanic cells
@@ -491,7 +491,7 @@ export function applyErosion(state: SimState): void {
   // deposition so far. Computed from the unsmoothed elevation
   // components (e_base + 1000 * volcanic +
   // sedimentElevationMPerKm * sediment, spec 6.8), not
-  // fields.elevation: the transition smoothing and trench term
+  // fields.elevation: the trench term
   // in computeElevation can hold fields.elevation far below the
   // composed value, which let sediment stack tens of km past
   // sea level when capacity was judged from it. elevationBase
@@ -749,7 +749,7 @@ export function applyErosion(state: SimState): void {
 
   // Consolidation of above-sea sediment (see the process
   // comment). Judged on the exact final elevation composition
-  // so a cell that the transition smoothing lifts above sea
+  // so a cell that the final composition lifts above sea
   // level consolidates too; elevationBase is first recomputed
   // from the post-erosion thickness/age. Cells are processed
   // in index order with immediate field updates: conversion

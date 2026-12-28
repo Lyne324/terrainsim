@@ -320,8 +320,8 @@ describe('implicit erosion and deposition (6.6)', () => {
     expect(state.diagnostics.sedimentConsolidatedVolumeKm3).toBeGreaterThan(0);
     expect(state.diagnostics.sedimentConsolidatedCells).toBeGreaterThan(0);
     // Interior continental cells (final elevation above sea
-    // level even after transition smoothing) consolidate fully;
-    // coastal cells the smoothing holds below sea level keep
+    // level in the final composition) consolidate fully;
+    // coastal cells held below sea level keep
     // their sediment, by the above-sea rule.
     let interiorCells = 0;
     for (let cell = 0; cell < grid.cellCount; cell += 1) {
