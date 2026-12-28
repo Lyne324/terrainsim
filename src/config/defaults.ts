@@ -132,6 +132,28 @@ export const SEDIMENT_ELEVATION_M_PER_KM = 300;
 export const SEDIMENT_MAX_KM = 6;
 export const SEDIMENT_BYPASS_RADIUS_KM = 1000;
 
+// Deposition distribution loop guards (2026-12-28 infinite-loop
+// fix). A cell filled exactly to its accommodation cap can keep
+// a floating-point residue of capacity (measured 5.9e-18 km on
+// the reference layout at step 410): it still counts as having
+// capacity and weight, but one pass then distributes a
+// negligible volume, so the remaining volume never shrinks and
+// the loop never ends. A pass that distributes at most this
+// fraction of the source volume is therefore treated as no
+// progress and the remainder goes to the existing overflow
+// (bypass/outflow) path instead. The value matches the
+// pre-existing remainder tolerance (remaining <= volume * 1e-12
+// counts as fully distributed), so normal distribution, where
+// a pass either finishes or caps at least one cell with a
+// macroscopic share, never triggers it. The iteration cap is a
+// pure safety valve: each productive pass caps at least one
+// recipient cell, and recipients within depositionRadiusKm
+// number in the hundreds even at n=8, so 10000 passes is far
+// beyond any legitimate distribution; hitting it also sends
+// the remainder to overflow.
+export const DEPOSITION_PROGRESS_TOLERANCE_RELATIVE = 1e-12;
+export const DEPOSITION_MAX_ITERATIONS = 10_000;
+
 // Volcanic bodies on continental crust (M5 stage (0), spec
 // appendix C.5 handoff): capped at 2.5 km in total, whichever
 // process built them. The effective cap in applyVolcano is the

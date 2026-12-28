@@ -27,7 +27,11 @@
 // entry point and is a no-op when erosion is disabled, which
 // keeps the M3 golden hashes exact with volcano+erosion off.
 
-import { INITIAL_GENERATION_DEFAULTS } from '../../config/defaults.ts';
+import {
+  DEPOSITION_MAX_ITERATIONS,
+  DEPOSITION_PROGRESS_TOLERANCE_RELATIVE,
+  INITIAL_GENERATION_DEFAULTS,
+} from '../../config/defaults.ts';
 import { UniformClimate } from '../climate.ts';
 import { computeBaseElevation } from '../isostasy.ts';
 import {
@@ -570,7 +574,14 @@ export function applyErosion(state: SimState): void {
     // (fill to sea level); iterate because capped cells hand
     // their share back to the rest.
     let remainingKm3 = volumeKm3;
+    let distributionIterations = 0;
     while (remainingKm3 > 0) {
+      distributionIterations += 1;
+      if (distributionIterations > DEPOSITION_MAX_ITERATIONS) {
+        // Safety valve only (see defaults.ts): leave the
+        // remainder to the overflow path below.
+        break;
+      }
       // Capacity is cached for this iteration: a cell's own
       // delta is the only thing that changes its capacity, and
       // it is written once below, after the cache is read.
@@ -602,14 +613,26 @@ export function applyErosion(state: SimState): void {
         depositionDeltaKm[cell] = depositionDeltaKm[cell]! + deltaKm;
         distributedKm3 += deltaKm * cellAreaKm2;
       }
-      if (distributedKm3 <= 0) {
-        break;
-      }
       remainingKm3 -= distributedKm3;
       depositedVolumeKm3 += distributedKm3;
+      if (
+        distributedKm3 <=
+        volumeKm3 * DEPOSITION_PROGRESS_TOLERANCE_RELATIVE
+      ) {
+        // No meaningful progress: the only capacity left is a
+        // floating-point residue on cells already filled to
+        // their cap (see defaults.ts). Without this break the
+        // loop spins forever distributing ~0 per pass. The
+        // remainder goes to the overflow (bypass/outflow)
+        // path below, so the volume balance still closes.
+        break;
+      }
       // One pass distributes everything unless a cap bound;
       // the loop then redistributes only the capped excess.
-      if (remainingKm3 <= volumeKm3 * 1e-12) {
+      if (
+        remainingKm3 <=
+        volumeKm3 * DEPOSITION_PROGRESS_TOLERANCE_RELATIVE
+      ) {
         remainingKm3 = 0;
       }
     }
