@@ -1010,6 +1010,7 @@ function applyIntegrityVariant(
     eligibleLandmasses: 0,
     selectedLandmasses: 0,
     skippedErasingPlate: 0,
+    skippedFillGuard: 0,
     movedCells: 0,
     rebalancedCells: 0,
   };
@@ -1161,6 +1162,7 @@ function applyIntegrityVariant(
         }
       }
       if (outOfBand) {
+        stats.skippedFillGuard += 1;
         if (guardStats !== undefined) guardStats.skippedByGuard += 1;
         continue;
       }

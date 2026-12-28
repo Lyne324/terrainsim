@@ -512,6 +512,9 @@ export function snapReferenceContinents(
     initial.plateCount,
     initial.crustType,
     initial.targetFractions,
+    // No safety valve: manual layout, integrity 0 (see
+    // rebalancePlateAreasOceanic).
+    false,
   );
   before = Uint16Array.from(initial.plateId);
   connectPlatesPreservingContinents(

@@ -656,12 +656,36 @@ const CRUST_CONTINENTAL_CELL = 1;
 // aggressive correction disconnected plates and the connectivity
 // merge then wrecked the areas). Phases prefer taking from the
 // most oversized plates first.
+//
+// Safety valve (boundary-collapse diagnosis, 2026-12-27): the
+// loop used to run all phases x passes whenever the band was
+// unreachable (a plate whose continental cells alone exceed
+// the band), and each move roughened the boundary, creating
+// more movable cells -- a positive feedback that collapsed
+// some seeds to a checkerboard (boundary-cell fraction 61%,
+// millions of cell moves). Two stop conditions now bound it
+// structurally: a cell moves only if at least
+// continentIntegrityAreaCorrectionMinReceiverNeighbors of its
+// neighbours already belong to the receiver, and the whole
+// rebalance returns once it has moved
+// continentIntegrityAreaCorrectionMaxMovedFraction of all
+// cells, even if a plate remains outside the band. The
+// landmass-move fill guard in applyContinentIntegrity keeps
+// fills in band beforehand, so in practice neither bound is
+// what achieves the +/-30% areas.
 export function rebalancePlateAreasOceanic(
   grid: SphereGrid,
   plateId: Uint16Array,
   plateCount: number,
   crustType: Uint8Array,
   targetFractions: Float32Array,
+  // The safety valve bounds the continent-integrity rebalance,
+  // where unreachable fills caused the boundary collapse. The
+  // reference preset's manual layout (integrity 0) keeps the
+  // original behaviour: its plate areas are calibrated
+  // against the stronger rebalance (spec 5.6a) and no landmass
+  // move can push its fills out of band.
+  safetyValve = true,
 ): number {
   const totalArea = grid.areas.reduce((sum, area) => sum + area, 0);
   const assignedAreas = new Float64Array(plateCount);
@@ -769,6 +793,15 @@ export function rebalancePlateAreasOceanic(
   };
 
   let moved = 0;
+  const maxMoved = safetyValve
+    ? Math.floor(
+        grid.cellCount *
+          PLATE_DEFAULTS.continentIntegrityAreaCorrectionMaxMovedFraction,
+      )
+    : Infinity;
+  const minReceiverNeighbors = safetyValve
+    ? PLATE_DEFAULTS.continentIntegrityAreaCorrectionMinReceiverNeighbors
+    : 2;
   // Source fill-after floors, most oversized sources first.
   const sourceFloors = [maximumRatio, targetRatio, 0.85, minimumRatio];
   for (const sourceFloor of sourceFloors) {
@@ -813,12 +846,14 @@ export function rebalancePlateAreasOceanic(
           }
         }
         if (receiver < 0) continue;
-        // Boundary-smoothness guard: only move cells already
-        // touching the receiver in at least two places, so
-        // rebalancing does not nibble single-cell tendrils into
-        // the plate shapes (diagnosis: unrestricted rebalancing
-        // lengthened boundaries enough to make n=7 steps ~30%
-        // slower than integrity 0 in the same session).
+        // Boundary-smoothness guard / safety valve: only move
+        // cells already touching the receiver in at least
+        // continentIntegrityAreaCorrectionMinReceiverNeighbors
+        // places, so rebalancing smooths boundaries instead of
+        // nibbling tendrils into the plate shapes (with the old
+        // threshold of 2, roughening created more movable cells
+        // and the loop collapsed some seeds entirely; see the
+        // safety-valve note above).
         let receiverNeighbors = 0;
         for (
           let edge = grid.neighborOffsets[cell]!;
@@ -829,13 +864,18 @@ export function rebalancePlateAreasOceanic(
             receiverNeighbors += 1;
           }
         }
-        if (receiverNeighbors < 2) continue;
+        if (receiverNeighbors < minReceiverNeighbors) {
+          continue;
+        }
         if (!removalKeepsConnected(cell, source)) continue;
         plateId[cell] = receiver;
         assignedAreas[source] = assignedAreas[source]! - cellArea;
         assignedAreas[receiver] = assignedAreas[receiver]! + cellArea;
         moved += 1;
         changed = true;
+        if (moved >= maxMoved) {
+          return moved;
+        }
       }
       if (!changed) break;
     }
@@ -865,11 +905,23 @@ export function rebalancePlateAreasOceanic(
 // this step does not perturb any other module's random sequence.
 // A landmass move that would erase a plate entirely is skipped
 // (the plate would have no cells left for its omega).
+// Fill guard (G1, boundary-collapse diagnosis, 2026-12-27): a
+// move is also skipped when it would push the receiving
+// plate's fill ratio above the rebalance band
+// (2 - continentIntegrityAreaMinimumRatio) or any donor
+// plate's fill below the band minimum. Without it, moves left
+// fills far outside the band -- sometimes unreachable, since
+// continental cells never move in the rebalance -- and the
+// oceanic rebalance then destroyed the boundary shapes trying
+// to compensate. The guard is evaluated after the selection
+// draw, so the RNG stream is unchanged; skipped moves are
+// counted in stats.skippedFillGuard.
 export interface ContinentIntegrityStats {
   landmasses: number;
   eligibleLandmasses: number;
   selectedLandmasses: number;
   skippedErasingPlate: number;
+  skippedFillGuard: number;
   movedCells: number;
   rebalancedCells: number;
 }
@@ -893,6 +945,7 @@ export function applyContinentIntegrity(
     eligibleLandmasses: 0,
     selectedLandmasses: 0,
     skippedErasingPlate: 0,
+    skippedFillGuard: 0,
     movedCells: 0,
     rebalancedCells: 0,
   };
@@ -909,9 +962,12 @@ export function applyContinentIntegrity(
   let distanceGeneration = 0;
   const overlapArea = new Float64Array(plateCount);
   const plateCellCounts = new Uint32Array(plateCount);
+  const assignedAreas = new Float64Array(plateCount);
   for (let cell = 0; cell < cellCount; cell += 1) {
     plateCellCounts[plateId[cell]!] =
       plateCellCounts[plateId[cell]!]! + 1;
+    assignedAreas[plateId[cell]!] =
+      assignedAreas[plateId[cell]!]! + grid.areas[cell]!;
   }
 
   // Collect landmasses and decide selection against the original
@@ -1038,6 +1094,42 @@ export function applyContinentIntegrity(
     if (erasesPlate) {
       stats.skippedErasingPlate += 1;
       continue;
+    }
+    // Fill guard (G1): skip the move if it would push the
+    // receiver above the rebalance band or any donor below it.
+    const minimumRatio = PLATE_DEFAULTS.continentIntegrityAreaMinimumRatio;
+    const maximumRatio = 2 - minimumRatio;
+    const areaDeltas = new Float64Array(plateCount);
+    for (const cells of [move.cells, marginCells]) {
+      for (const cell of cells) {
+        if (plateId[cell] !== move.plate) {
+          areaDeltas[plateId[cell]!] =
+            areaDeltas[plateId[cell]!]! - grid.areas[cell]!;
+          areaDeltas[move.plate] =
+            areaDeltas[move.plate]! + grid.areas[cell]!;
+        }
+      }
+    }
+    let breaksBand = false;
+    for (let plate = 0; plate < plateCount; plate += 1) {
+      if (areaDeltas[plate] === 0) continue;
+      const fillAfter =
+        (assignedAreas[plate]! + areaDeltas[plate]!) /
+        (totalArea * targetFractions[plate]!);
+      if (
+        (plate === move.plate && fillAfter > maximumRatio) ||
+        (plate !== move.plate && fillAfter < minimumRatio)
+      ) {
+        breaksBand = true;
+        break;
+      }
+    }
+    if (breaksBand) {
+      stats.skippedFillGuard += 1;
+      continue;
+    }
+    for (let plate = 0; plate < plateCount; plate += 1) {
+      assignedAreas[plate] = assignedAreas[plate]! + areaDeltas[plate]!;
     }
     for (const cells of [move.cells, marginCells]) {
       for (const cell of cells) {

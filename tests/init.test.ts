@@ -124,37 +124,52 @@ describe('initial state generation', () => {
     }
   }, 120_000);
 
-  it('initial plate boundaries stay within measured quality bounds', () => {
+  it('initial plate boundaries stay within absolute quality bounds', () => {
     // Regression guard for the initial plate shapes (spec 4.4,
     // continentIntegrity at its default 0.8 and
-    // INTEGRITY_MAX_LANDMASS_FRACTION = 0.10), seeds 1-10 as in
-    // bench/continent-integrity.ts, step 0. Measured maxima at
-    // the current defaults:
-    //   n=6: boundary-cell fraction 0.16772 (seed 1),
-    //        boundary complexity 15.771 (seed 1),
-    //        plate-area deviation 0.299976 (seed 5)
-    //   n=7: boundary-cell fraction 0.11693 (seed 1),
-    //        boundary complexity 23.610 (seed 1),
-    //        plate-area deviation 0.291934 (seed 5)
-    // Boundary complexity is, per plate, boundary cells divided
-    // by sqrt(plate cells); its bound is 1.5x the measured
-    // maximum (23.7 at n=6, 35.5 at n=7, rounded up). The
-    // boundary-cell fraction bound is ~1.2x the measured
-    // maximum: a flat 5% bound is unattainable at these
-    // resolutions (even with continentIntegrity 0 the maxima
-    // are 0.10012 at n=6 and 0.05128 at n=7, seeds 1-10), so
-    // the measured values are used instead. Seed 1 is the
-    // outlier at both resolutions (next-highest complexity is
-    // ~10.5), i.e. rebalancing already leaves one convoluted
-    // boundary there. Raising the landmass threshold to 0.20
-    // fails this test (area deviation ~1.04; see defaults.ts).
+    // INTEGRITY_MAX_LANDMASS_FRACTION = 0.10), step 0.
+    //
+    // The bounds are absolute values taken from the healthy
+    // distribution after the boundary-collapse fix (landmass-
+    // move fill guard G1 + rebalance safety valve, 2026-12-28),
+    // NOT multiples of a measured maximum: the previous bounds
+    // (boundary 0.20/0.14, complexity 23.7/35.5 at n=6/7) were
+    // 1.2-1.5x maxima measured on already-collapsed shapes
+    // (seed 1: 0.16772/0.11693, complexity 15.771/23.610) and
+    // covered seeds 1-10 only, so seed 17 (boundary fraction
+    // 0.6127, complexity 119.6 at n=7) collapsed undetected.
+    //
+    // Healthy reference, seeds 1-100 at the defaults after the
+    // fix (bench/boundary-fix-measure.ts): boundary fraction
+    // mean 8.49% / max 11.51% at n=6 and mean 4.38% / max
+    // 6.14% at n=7; max complexity 11.80 at n=6 and 13.28 at
+    // n=7; with continentIntegrity 0 (no landmass moves at
+    // all) the same 100 seeds give boundary mean 8.60% / max
+    // 12.05% at n=6 and mean 4.52% / max 6.48% at n=7, so the
+    // bounds also sit above the no-integrity healthy maxima.
+    // The boundary fraction scales with resolution (a
+    // flat 6% bound is above the n=7 healthy mean but below
+    // the healthy n=6 mean), so each resolution gets its own
+    // absolute bound with a small margin over the healthy
+    // 100-seed maximum, still far below any collapsed shape.
+    // Coverage: n=6 seeds 1-20 and n=7 seeds 1-10 plus the
+    // known collapse seeds 17 and 18. Plate areas stay within
+    // the +/-30% acceptance bound and each plate stays a
+    // single connected region (assertConnected below).
     const bounds: Record<number, { boundary: number; complexity: number }> = {
-      6: { boundary: 0.2, complexity: 23.7 },
-      7: { boundary: 0.14, complexity: 35.5 },
+      6: { boundary: 0.13, complexity: 14 },
+      7: { boundary: 0.07, complexity: 16 },
     };
-    for (const subdivision of [6, 7]) {
+    const cases: { subdivision: number; seeds: number[] }[] = [
+      {
+        subdivision: 6,
+        seeds: Array.from({ length: 20 }, (_, index) => index + 1),
+      },
+      { subdivision: 7, seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 18] },
+    ];
+    for (const { subdivision, seeds } of cases) {
       const grid = createSphereGrid(subdivision);
-      for (let seed = 1; seed <= 10; seed += 1) {
+      for (const seed of seeds) {
         const state = generateInitialState(
           grid,
           DEFAULT_INITIAL_GENERATION_CONFIG,
@@ -303,9 +318,17 @@ describe('initial state generation', () => {
     // components per plate 1, max area deviation 0.300 / 0.292.
     // The 0.20 threshold reached pair ratios 0.158 / 0.150 but
     // was not adopted (area deviation 1.043 / 1.026, convoluted
-    // boundaries; see defaults.ts). This test pins the measured
-    // behaviour at n=6, seeds 1-3 (pair ratios 0.043, 0.845,
-    // 0.687; aggregate 0.499).
+    // boundaries; see defaults.ts). The boundary-collapse fix
+    // (2026-12-28) weakened the effect: the landmass-move fill
+    // guard skips moves that would push fills out of the
+    // rebalance band, so fewer landmasses unify. Measured
+    // aggregate pair ratio over seeds 1-100 is now 0.768 at
+    // n=6 and 0.748 at n=7 (was 0.527 / 0.506), in exchange
+    // for boundary shapes that no longer collapse. This test
+    // pins the measured behaviour at n=6, seeds 1-20
+    // (aggregate 0.755) with a 0.80 bound; the old seeds 1-3
+    // sample (aggregate 0.877 after the fix) is too small to
+    // pin a ratio this variable.
     const grid = createSphereGrid(6);
     const config = DEFAULT_INITIAL_GENERATION_CONFIG;
     const internalPairs = (
@@ -334,7 +357,7 @@ describe('initial state generation', () => {
     };
     let pairsZero = 0;
     let pairsIntegrity = 0;
-    for (const seed of [1, 2, 3]) {
+    for (let seed = 1; seed <= 20; seed += 1) {
       const make = (continentIntegrity: number) =>
         generateInitialState(
           grid,
@@ -354,7 +377,7 @@ describe('initial state generation', () => {
       assertConnected(grid, unified.plateId, unified.plateCount);
     }
     expect(pairsZero).toBeGreaterThan(0);
-    expect(pairsIntegrity / pairsZero).toBeLessThanOrEqual(0.65);
+    expect(pairsIntegrity / pairsZero).toBeLessThanOrEqual(0.8);
   }, 120_000);
 
   it('is deterministic for a seed and changes when the seed changes', () => {

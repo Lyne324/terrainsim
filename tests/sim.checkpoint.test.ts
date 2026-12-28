@@ -97,10 +97,14 @@ function resumeMatches(
 }
 
 describe('checkpoint resume identity (spec 7.8b)', () => {
-  it('n=5 seed=3 260 steps, many resume points, lock/merge/rift', () => {
+  // Scenario seed moved 3 -> 5 on 2026-12-28 with the
+  // initial plate-boundary collapse fix: seed 3's 260 steps
+  // no longer contain a continental rift, seed 5 contains
+  // lock, merge and rift (see sim.golden-events.test.ts).
+  it('n=5 seed=5 260 steps, many resume points, lock/merge/rift', () => {
     const through = resumeMatches(
       5,
-      3,
+      5,
       260,
       [0, 1, 7, 50, 51, 100, 137, 200, 259],
     );
