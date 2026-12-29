@@ -104,10 +104,14 @@ describe('checkpoint resume identity (spec 7.8b)', () => {
   // Moved again 5 -> 28 the same day when the elevation
   // transition smoothing was removed (smooth0): seed 5 then
   // has no rift, seed 28 has lock, merge and rift.
-  it('n=5 seed=28 260 steps, many resume points, lock/merge/rift', () => {
+  // Moved 28 -> 10 on 2026-12-29 with the trial motion
+  // defaults (adopt-motion commit 1): seed 28 then has no
+  // small-plate merge, seed 10 has lock, merge and rift
+  // (see sim.golden-events.test.ts).
+  it('n=5 seed=10 260 steps, many resume points, lock/merge/rift', () => {
     const through = resumeMatches(
       5,
-      28,
+      10,
       260,
       [0, 1, 7, 50, 51, 100, 137, 200, 259],
     );

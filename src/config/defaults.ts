@@ -474,8 +474,16 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // frozen); alpha = 1 targets the force-balance equilibrium
   // omega_eq. tau is the relaxation time. One step may change a
   // plate's maximum surface speed by at most 0.5 cm/yr.
+  // Trial default (adopt-motion, 2026-12-29): tau 8 -> 40 Myr.
+  // The combination diagnosis (diag-combo) measured direction
+  // reversals falling from 79 to 5 (5 seeds, 1000 Myr) at
+  // tau 40, at a land/sea-level cost that the C_cr increase
+  // below and the land parameters partly offset. Note spec
+  // 5.2 still states the old default of 8 Myr (range 1-50);
+  // the spec is read-only, so the discrepancy is reported,
+  // not edited.
   motionAlpha: 1.0,
-  motionRelaxationTauMyr: 8,
+  motionRelaxationTauMyr: 40,
   // Scales the spin component (about the plate centroid) of
   // omega_eq. Stage (6) diagnostics: 0.2 nearly eliminates
   // spin edge speed; adopted as default in stage (7).
@@ -512,9 +520,14 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // combination against terrestrial target speed ranges,
   // top 3 re-scored after 50 steps) adopted 0.8/0.1 with
   // mu slope 1 and kappa 5.737688 (bench/calibrate.ts).
+  // Trial default (adopt-motion, 2026-12-29): C_cr 0.1 ->
+  // 0.3. At tau 40 the combination diagnosis measured land
+  // 8.8 -> 10.5% and sea-level clamp steps 690 -> 561 with
+  // reversals nearly unchanged (5 -> 6); C_cr 1.0 broke the
+  // speed range. kappa is unchanged.
   slabPullCoefficient: 1.0,
   ridgePushCoefficient: 0.8,
-  collisionResistanceCoefficient: 0.1,
+  collisionResistanceCoefficient: 0.3,
   slabPullAgeReferenceMyr: 100,
   collisionReferenceThicknessKm: 35,
   // Basal-drag resistance mu (5.3d): oceanic 1.0, continental

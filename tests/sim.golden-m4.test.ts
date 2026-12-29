@@ -36,6 +36,13 @@
 // is hashed and changes at every crust-transition cell, and
 // the erosion/deposition trajectory follows, so all hashes
 // in this file changed.
+//
+// Trial defaults (adopt-motion commit 1, 2026-12-29):
+// motionRelaxationTauMyr 8 -> 40 and
+// collisionResistanceCoefficient 0.1 -> 0.3. The six
+// alpha = 0 / events-off hashes are unchanged (omega is
+// frozen, so neither value can act); only the all-defaults
+// hash at the bottom changed.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -181,6 +188,6 @@ describe('sim golden hash (M5 stage (7) new defaults)', () => {
     for (let step = 0; step < 50; step += 1) {
       stepSimulation(state);
     }
-    expect(hashState(state)).toBe('a36a5be0e8230479');
+    expect(hashState(state)).toBe('e302a60aa599dce8');
   }, 60_000);
 });

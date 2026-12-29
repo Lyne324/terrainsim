@@ -1,6 +1,6 @@
 // Golden hash over an interval in which plate ownership
 // actually changes (M6 ownership-coordinate fix): n=5,
-// seed 28, 260 steps at all defaults contains collision
+// seed 10, 260 steps at all defaults contains collision
 // locks, a small-plate merge and a continental rift
 // (asserted below from the event log), so the hash pins the
 // local = Q[new]^-1 * world conversion on all three paths.
@@ -23,6 +23,13 @@
 // interval still contains all three event kinds, and the
 // alpha = 0 / events-off goldens and the 50-step
 // all-defaults hash were unchanged.
+// The scenario moved again from seed 28 to seed 10 on
+// 2026-12-29 with the trial motion defaults (adopt-motion
+// commit 1: tau 8 -> 40, C_cr 0.1 -> 0.3): seed 28 then has
+// lock 2, rift 1 but no small-plate merge; seed 10 is the
+// first seed in a 1-60 scan containing all three kinds
+// (lock 1, merge 1, rift 1). The alpha = 0 / events-off
+// goldens are unchanged by this commit.
 // The older golden files (sim.golden.test.ts,
 // sim.golden-m4.test.ts) never merge or split within their
 // 50 steps and cannot see this behaviour. Hash definition
@@ -107,14 +114,14 @@ function eventCount(state: SimState, type: number): number {
 }
 
 describe('sim golden hash (merge/split interval, all defaults)', () => {
-  it('n=5 seed=28 260 steps with lock, small merge and rift', () => {
+  it('n=5 seed=10 260 steps with lock, small merge and rift', () => {
     const grid = createSphereGrid(5);
     const initial = generateInitialState(
       grid,
       DEFAULT_INITIAL_GENERATION_CONFIG,
-      28,
+      10,
     );
-    const state = createSimState(initial, grid, {}, 28);
+    const state = createSimState(initial, grid, {}, 10);
     for (let step = 0; step < 260; step += 1) {
       stepSimulation(state);
     }
@@ -125,6 +132,6 @@ describe('sim golden hash (merge/split interval, all defaults)', () => {
     expect(
       eventCount(state, EVENT_CONTINENTAL_RIFT),
     ).toBeGreaterThanOrEqual(1);
-    expect(hashState(state)).toBe('007f86e377a8dc8f');
+    expect(hashState(state)).toBe('0528220a3d95de9f');
   }, 180_000);
 });
