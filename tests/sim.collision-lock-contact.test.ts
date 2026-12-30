@@ -6,11 +6,15 @@
 // (2026-12-26); 0 reproduces the original behaviour in
 // which any contact length can lock.
 //
-// n=6 seed 2 locks at step 23 at 0 (and still locks with a
-// 100 km minimum), which makes it a compact fixture. The
-// fixture seed moved 3 -> 2 on 2026-12-28: the initial
+// n=6 seed 8 locks at step 27 at 0 (and still locks with a
+// 100 km minimum); at step 20 the locking timer is already
+// at 8 Myr, which the reset test below relies on. The
+// fixture seed moved 3 -> 2 on 2026-12-28 (the initial
 // plate-boundary collapse fix changed seed 3's initial
-// shapes and it no longer locks within 40 steps.
+// shapes and it no longer locks within 40 steps), then
+// 2 -> 8 on 2026-12-30: adopting the motion defaults
+// tau 40 / C_cr 0.3 stopped seed 2 locking within 40 steps,
+// while seed 8 keeps the same timing shape.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -28,10 +32,10 @@ import {
 function makeState(minContactKm: number): SimState {
   const grid = createSphereGrid(6);
   return createSimState(
-    generateInitialState(grid, DEFAULT_INITIAL_GENERATION_CONFIG, 2),
+    generateInitialState(grid, DEFAULT_INITIAL_GENERATION_CONFIG, 8),
     grid,
     { collisionLockMinContactKm: minContactKm },
-    2,
+    8,
   );
 }
 
@@ -70,7 +74,7 @@ describe('collisionLockMinContactKm', () => {
   it('resets a running timer below the minimum contact', () => {
     const state = makeState(0);
     for (let step = 0; step < 20; step += 1) stepSimulation(state);
-    // The step-23 lock pair's timer is already running.
+    // The step-27 lock pair's timer is already running.
     expect(maxLockTimer(state)).toBeGreaterThan(0);
     state.config.collisionLockMinContactKm = 100_000;
     stepSimulation(state);
