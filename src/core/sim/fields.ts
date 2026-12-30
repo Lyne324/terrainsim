@@ -128,7 +128,17 @@ export function diffuseContinentalCrust(state: SimState): void {
         delta[cell]! +
         config.crustDiffusionWritebackRelaxation *
           (thickness[cell]! - (sampleThickness[sample]! + delta[cell]!));
-      sampleThickness[sample] = relaxed;
+      // Clamp at the crust cap: a sample already at the cap
+      // receiving a positive diffusion delta exceeds it when
+      // the write-back relaxation is small (at relaxation 0
+      // the full delta is added). The field update itself is
+      // a convex combination and never crosses the cap; only
+      // this sample write-back could. The truncated amount
+      // is not counted as cap-truncation diagnostics: the
+      // delta is redistribution inflow whose volume the
+      // field update already conserved, so counting it would
+      // double-count in the volume-plus-cap accounting.
+      sampleThickness[sample] = Math.min(config.maxThicknessKm, relaxed);
     }
   }
 }
