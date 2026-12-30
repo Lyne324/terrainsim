@@ -337,8 +337,13 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   // n=6 (seeds 1-2); quarter transfer represents gravity-collapse
   // loss of over-thickened collision crust (6.4 cap simplification)
   // and brought volume to +3/+2% on seeds 1-2 (-22% on seed 3,
-  // where continental area also fell most).
-  continentalThicknessTransferFraction: 0.25,
+  // where continental area also fell most). Raised to 0.5 on
+  // 2026-12-30 (diag-land2, with write-back relaxation 0.25
+  // below): at n=6/seeds 1-5/1000 Myr land held 21.8% (initial
+  // 22.8%, versus 10.5% at 0.75/0.25) while the volume-balance
+  // test stayed within bounds (volume+cap 0.73-0.86); transfer
+  // 1.0 at the same relaxation broke that balance (1.31-1.38).
+  continentalThicknessTransferFraction: 0.5,
   // M3 finishing: gravity-driven lateral diffusion of continental
   // thickness within a plate, km^2/Myr. The explicit update caps
   // the effective coefficient so D*dt/h^2 stays below the stability
@@ -356,15 +361,21 @@ export const SIMULATION_PROCESS_DEFAULTS = {
   crustDiffusionStabilityLimit: 0.15,
   // Sample write-back relaxation: sample += delta + r * (field -
   // sample) after diffusion. r=1 (set to field) erases the same
-  // step's overlap-transfer thickening, which the field does not
-  // yet reflect; r=0 (delta only) preserves transfer but lets
-  // sample outliers persist (roughness 2.2-3.6% and volume
+  // step's overlap-transfer thickening, which the field does
+  // not yet reflect; r=0 (delta only) preserves transfer but
+  // lets sample outliers persist (roughness 2.2-3.6% and volume
   // +7 to +22% at n=6/300 steps). r=0.75 measured roughness
   // 0.57-0.74% and volume +6.1/+7.0/+7.5% on seeds 1-3, while
   // r=1 gave roughness 0.33-0.55% but erased collision
-  // thickening in the n=5 scenario test. See
+  // thickening in the n=5 scenario test. Lowered to 0.25 on
+  // 2026-12-30 (diag-land2, with transfer fraction 0.5 above):
+  // the 0.75 write-back pulled collision-thickened samples
+  // back toward the diffused field and land fell to 10.5% by
+  // 1000 Myr at n=6/seeds 1-5; r=0.25 held land at 21.8% and
+  // collision-band peaks near 3800 m with no cap exceedance
+  // (the write-back is clamped at the cap). See
   // diffuseContinentalCrust.
-  crustDiffusionWritebackRelaxation: 0.75,
+  crustDiffusionWritebackRelaxation: 0.25,
   // Convergence thickening kernel (M3 finishing): 0 = BFS hop
   // distance to the nearest convergent segment with a hard
   // 150-300 km arc band (pre-finishing behaviour, kept for the

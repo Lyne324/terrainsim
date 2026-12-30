@@ -43,6 +43,13 @@
 // alpha = 0 / events-off hashes are unchanged (omega is
 // frozen, so neither value can act); only the all-defaults
 // hash at the bottom changed.
+//
+// Hashes updated 2026-12-30 for the land defaults
+// (adopt-land): crustDiffusionWritebackRelaxation 0.75 ->
+// 0.25 and continentalThicknessTransferFraction 0.25 ->
+// 0.5 (diag-land2 calibration). Unlike the motion values,
+// both act under alpha = 0 / events off, so all seven
+// hashes in this file changed.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -128,12 +135,12 @@ function configWithIntegrity(
 }
 
 const EXPECTED_HASHES: Record<string, string> = {
-  '1:0': 'bfc5fdc26ee8a6c5',
-  '2:0': 'a0817f0ac09e8af8',
-  '3:0': '46617f819f54be1a',
-  '1:default': '0dd5cad7b2e2b650',
-  '2:default': '054e8046698e9435',
-  '3:default': '2138cd29b4ab1e6b',
+  '1:0': 'c0c4fbbc17f1b481',
+  '2:0': '44964864e9dc704d',
+  '3:0': 'cde549bee939b589',
+  '1:default': '40ee87fda07eb6d0',
+  '2:default': 'f6e6562ad66d97aa',
+  '3:default': 'bf677236aeb6ddd8',
 };
 
 describe('sim golden hashes (M4 volcano + erosion on)', () => {
@@ -188,6 +195,6 @@ describe('sim golden hash (M5 stage (7) new defaults)', () => {
     for (let step = 0; step < 50; step += 1) {
       stepSimulation(state);
     }
-    expect(hashState(state)).toBe('e302a60aa599dce8');
+    expect(hashState(state)).toBe('372d734b20d2be51');
   }, 60_000);
 });

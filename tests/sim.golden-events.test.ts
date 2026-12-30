@@ -30,6 +30,13 @@
 // first seed in a 1-60 scan containing all three kinds
 // (lock 1, merge 1, rift 1). The alpha = 0 / events-off
 // goldens are unchanged by this commit.
+// Hash updated 2026-12-30 for the land defaults
+// (adopt-land): crustDiffusionWritebackRelaxation 0.75 ->
+// 0.25 and continentalThicknessTransferFraction 0.25 ->
+// 0.5 (diag-land2 calibration). Seed 10 still contains all
+// three event kinds in 260 steps (lock 2, small merge 1,
+// rift 1), so the scenario and its asserts are unchanged;
+// only the trajectory, and therefore the hash, changed.
 // The older golden files (sim.golden.test.ts,
 // sim.golden-m4.test.ts) never merge or split within their
 // 50 steps and cannot see this behaviour. Hash definition
@@ -132,6 +139,6 @@ describe('sim golden hash (merge/split interval, all defaults)', () => {
     expect(
       eventCount(state, EVENT_CONTINENTAL_RIFT),
     ).toBeGreaterThanOrEqual(1);
-    expect(hashState(state)).toBe('0528220a3d95de9f');
+    expect(hashState(state)).toBe('663d3e392edd3458');
   }, 180_000);
 });

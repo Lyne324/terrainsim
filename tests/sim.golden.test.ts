@@ -27,6 +27,14 @@
 // is hashed and changes at every crust-transition cell, and
 // the erosion/deposition trajectory follows, so all hashes
 // in this file changed.
+//
+// Hashes updated 2026-12-30 for the land defaults
+// (adopt-land): crustDiffusionWritebackRelaxation 0.75 ->
+// 0.25 and continentalThicknessTransferFraction 0.25 ->
+// 0.5 (diag-land2 calibration). Both values act in every
+// step of these cases (diffusion write-back and overlap
+// transfer are not disabled by alpha = 0 / events off), so
+// all hashes in this file changed.
 
 import { describe, expect, it } from 'vitest';
 import { createSphereGrid } from '../src/core/grid.ts';
@@ -112,12 +120,12 @@ function configWithIntegrity(
 }
 
 const EXPECTED_HASHES: Record<string, string> = {
-  '1:0': '15af2315554622ad',
-  '2:0': '0142c5f1b9d95565',
-  '3:0': 'a487be2c6239230e',
-  '1:default': '27032b3b4a72ff8f',
-  '2:default': 'b6b68fdf8577fadc',
-  '3:default': '10b178c675c59a66',
+  '1:0': 'c85699b0f4c86179',
+  '2:0': 'ce2de81738b28e80',
+  '3:0': '841d2a415e1b1ec1',
+  '1:default': '82f5dec01b524c87',
+  '2:default': '5160f88777b44699',
+  '3:default': '813c6caaffc21ef1',
 };
 
 describe('sim golden hashes (pre-refactor behaviour)', () => {
