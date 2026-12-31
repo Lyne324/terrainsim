@@ -865,7 +865,17 @@ describe('M3 finishing (roughness, rift, oceanic thickness)', () => {
       ageOf: () => 0,
       omega: [[0, 0, 0]],
     });
-    const state = createSimState(init, grid, {}, 7);
+    // Pin the write-back relaxation to 0.75 in this test only:
+    // the offset expectation below is derived from that value,
+    // while the production default is 0.25 since 2026-12-30
+    // (adopt-land). The config is per-state, so nothing leaks
+    // into other tests.
+    const state = createSimState(
+      init,
+      grid,
+      { crustDiffusionWritebackRelaxation: 0.75 },
+      7,
+    );
     // Checkerboard-ish gradient: thickness alternates with longitude
     // sign so neighbours differ by 20 km.
     for (let cell = 0; cell < grid.cellCount; cell += 1) {
@@ -911,8 +921,9 @@ describe('M3 finishing (roughness, rift, oceanic thickness)', () => {
     ).toBeLessThan(1e-6 * volumeBefore * RADIUS_KM ** 2);
     expect(roughness()).toBeLessThan(roughnessBefore);
     // Write-back adds the diffusion delta and relaxes toward the
-    // field (default relaxation 0.75): samples started at 38 km
-    // while fields were 48/28 km, so the sample-field offset
+    // field (relaxation pinned to 0.75 above): samples started
+    // at 38 km while fields were 48/28 km, so the sample-field
+    // offset
     // (-10/+10 km) shrinks to -2.5/+2.5 km.
     for (let index = 0; index < state.samples.aliveCount; index += 1) {
       const sample = state.samples.aliveList[index]!;
